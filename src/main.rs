@@ -1,0 +1,327 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod config;
+mod downloader;
+mod manager;
+mod native_host;
+mod portable;
+mod server;
+
+use clap::{Parser, Subcommand};
+use config::AppConfig;
+use downloader::{run_download, DownloadRequest, ProgressSnapshot};
+use manager::DownloadManager;
+use native_host::DEFAULT_EXTENSION_ID;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+#[derive(Parser)]
+#[command(
+    name = "turbo-dl",
+    version,
+    about = "TurboDL portable single-file downloader (Rust HTTP/1.1 engine + embedded Chrome/Edge MV3 extension)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// 一键可移植安装：释放内置浏览器扩展 + 注册 Chrome/Edge 宿主机 + 静默启动引擎
+    Install {
+        /// 本地监听端口（仅绑定 127.0.0.1）
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// 静默模式（不弹出安装引导对话框）
+        #[arg(long)]
+        silent: bool,
+    },
+    /// 干净卸载：停止后台引擎并移除 Chrome / Edge 本机消息注册表项
+    Uninstall,
+    /// 启动本地静默后台服务（无 cmd 窗口，供浏览器扩展调用）
+    Serve {
+        /// 本地监听端口（仅绑定 127.0.0.1）
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// 默认保存目录
+        #[arg(short, long)]
+        dir: Option<String>,
+        /// 默认并发线程数 (1-64)
+        #[arg(short, long)]
+        threads: Option<usize>,
+    },
+    /// 仅注册 Chrome / Edge Native Messaging 宿主机
+    RegisterHost {
+        /// 允许连接的浏览器扩展 ID（可多次传入，默认已包含固定 ID）
+        #[arg(short, long)]
+        extension_id: Vec<String>,
+    },
+    /// 命令行直接高速下载单个 URL
+    Get {
+        /// 下载链接
+        url: String,
+        /// 输出文件路径或目录
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// 并发线程数 (1-64)
+        #[arg(short, long)]
+        threads: Option<usize>,
+        /// 自定义 User-Agent
+        #[arg(long)]
+        ua: Option<String>,
+        /// 自定义 Referer
+        #[arg(long)]
+        referer: Option<String>,
+        /// 自定义 Cookie
+        #[arg(long)]
+        cookie: Option<String>,
+        /// 禁用系统代理直连
+        #[arg(long)]
+        no_proxy: bool,
+    },
+}
+
+/// On Windows GUI-subsystem builds, attach to an existing parent console only for explicit CLI commands
+/// so stdout/stderr appear in PowerShell/cmd, while double-clicking or `serve` never flashes a cmd window.
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_cli() {}
+
+fn main() {
+    // Detect Chrome / Edge Native Messaging launch BEFORE clap argument parsing:
+    // Chrome/Edge passes `chrome-extension://<id>/` (and on Windows `--parent-window=<hwnd>`) as args.
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_native_host = raw_args
+        .iter()
+        .any(|a| a.starts_with("chrome-extension://") || a == "--native-host");
+    if is_native_host {
+        native_host::run_native_host();
+        return;
+    }
+
+    // Only attach to parent console if user explicitly invokes CLI subcommands / help flags.
+    let wants_console = raw_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "get" | "install" | "uninstall" | "register-host" | "-h" | "--help" | "-V" | "--version"
+        )
+    });
+    if wants_console {
+        attach_parent_console_if_cli();
+    }
+
+    let cli = Cli::parse();
+    let mut cfg = AppConfig::load();
+
+    match cli.command {
+        // Double-clicking the portable single-file executable (no arguments):
+        // auto-extract embedded extension, register Native Host, silently start engine, and show native guide dialog.
+        None => match portable::perform_portable_install(None) {
+            Ok(outcome) => {
+                portable::show_portable_setup_guide(&outcome);
+            }
+            Err(e) => {
+                portable::show_error_dialog("TurboDL 安装失败", &e);
+                std::process::exit(1);
+            }
+        },
+        Some(Commands::Install { port, silent }) => match portable::perform_portable_install(port) {
+            Ok(outcome) => {
+                println!("TurboDL 可移植安装完成！");
+                println!("  扩展目录   : {}", outcome.extension_dir.display());
+                println!("  宿主机清单 : {}", outcome.manifest_path.display());
+                println!(
+                    "  引擎状态   : {} (127.0.0.1:{})",
+                    if outcome.engine_running { "运行中" } else { "未就绪" },
+                    outcome.port
+                );
+                if outcome.already_installed_here {
+                    println!("  说明       : 已同步更新扩展文件与当前路径注册表。");
+                }
+                if !silent {
+                    portable::show_portable_setup_guide(&outcome);
+                }
+            }
+            Err(e) => {
+                eprintln!("安装失败: {}", e);
+                if !silent {
+                    portable::show_error_dialog("TurboDL 安装失败", &e);
+                }
+                std::process::exit(1);
+            }
+        },
+        Some(Commands::Uninstall) => match portable::perform_uninstall() {
+            Ok(()) => {
+                println!("TurboDL 已卸载：已停止后台引擎并清理 Chrome / Edge Native Messaging 注册表项。");
+            }
+            Err(e) => {
+                eprintln!("卸载失败: {}", e);
+                std::process::exit(1);
+            }
+        },
+        Some(Commands::RegisterHost { mut extension_id }) => {
+            if !extension_id.iter().any(|id| id == DEFAULT_EXTENSION_ID) {
+                extension_id.insert(0, DEFAULT_EXTENSION_ID.to_string());
+            }
+            match native_host::register_native_host(&extension_id) {
+                Ok(manifest_path) => {
+                    println!("Native Messaging Host 注册成功！");
+                    println!("  清单路径 : {}", manifest_path.display());
+                    println!("  允许扩展 : {}", extension_id.join(", "));
+                }
+                Err(e) => {
+                    eprintln!("注册失败: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::Serve { port, dir, threads }) => {
+            if let Some(p) = port {
+                cfg.port = p;
+            }
+            if let Some(d) = dir {
+                cfg.download_dir = d;
+            }
+            if let Some(t) = threads {
+                cfg.default_threads = t.clamp(1, 64);
+            }
+            cfg.sanitize();
+            let port = cfg.port;
+            let mgr = DownloadManager::new(cfg);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+            if let Err(e) = rt.block_on(server::run_server(mgr, port)) {
+                eprintln!("[Error] {}", e);
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Get {
+            url,
+            output,
+            threads,
+            ua,
+            referer,
+            cookie,
+            no_proxy,
+        }) => {
+            if no_proxy {
+                cfg.proxy_mode = "none".to_string();
+            }
+            let (save_dir, filename) = match output {
+                Some(p) if p.is_dir() => (p, None),
+                Some(p) => (
+                    p.parent()
+                        .filter(|par| !par.as_os_str().is_empty())
+                        .map(|par| par.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                    p.file_name().map(|n| n.to_string_lossy().to_string()),
+                ),
+                None => (PathBuf::from(&cfg.download_dir), None),
+            };
+            let req = DownloadRequest {
+                url,
+                filename,
+                save_dir,
+                max_threads: threads.unwrap_or(cfg.default_threads).clamp(1, 64),
+                user_agent: ua,
+                referer,
+                cookie,
+                speed_limit_bps: cfg.speed_limit_bps,
+            };
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+            rt.block_on(run_cli_get(req, cfg));
+        }
+    }
+}
+
+async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
+    let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("cli".to_string(), &req)));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let started = Instant::now();
+
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = cancel_tx.send(true);
+        }
+    });
+
+    let snap_printer = snapshot.clone();
+    let printer = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let s = snap_printer.lock().unwrap().clone();
+            let pct = s
+                .total_size
+                .filter(|&t| t > 0)
+                .map(|t| format!("{:5.1}%", (s.downloaded as f64 / t as f64) * 100.0))
+                .unwrap_or_else(|| "  ?.?%".to_string());
+            print!(
+                "\r[{}] {} / {} | {}/s | 线程 {}/{} | 分片 {}   ",
+                pct,
+                fmt_bytes(s.downloaded),
+                s.total_size.map(fmt_bytes).unwrap_or_else(|| "?".to_string()),
+                fmt_bytes(s.speed_bps),
+                s.active_threads,
+                s.max_threads,
+                s.segments.len()
+            );
+            let _ = std::io::stdout().flush();
+        }
+    });
+
+    match run_download("cli".to_string(), req, cfg, snapshot.clone(), cancel_rx).await {
+        Ok(path) => {
+            printer.abort();
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let s = snapshot.lock().unwrap().clone();
+            let avg = ((s.downloaded as f64) / elapsed).round() as u64;
+            println!(
+                "\n完成！保存至: {}\n大小: {} | 耗时: {:.2}s | 平均速度: {}/s | 分片数: {}",
+                path.display(),
+                fmt_bytes(s.downloaded),
+                elapsed,
+                fmt_bytes(avg),
+                s.segments.len()
+            );
+        }
+        Err(e) => {
+            printer.abort();
+            eprintln!("\n下载失败: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if b == 0 {
+        return "0 B".to_string();
+    }
+    let idx = ((b as f64).log(1024.0).floor() as usize).min(UNITS.len() - 1);
+    let val = (b as f64) / 1024_f64.powi(idx as i32);
+    if idx == 0 {
+        format!("{} B", b)
+    } else {
+        format!("{:.2} {}", val, UNITS[idx])
+    }
+}

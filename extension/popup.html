@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>TurboDL</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">⚡</span>
+      <div>
+        <div class="brand-name">TurboDL</div>
+        <div id="subStatus" class="brand-sub">正在检测本地引擎...</div>
+      </div>
+    </div>
+    <div class="engine-ctrl">
+      <span id="enginePill" class="pill offline">未启动</span>
+      <button id="toggleEngineBtn" class="btn-start">▶ 启动引擎</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="tasks">📥 下载任务</button>
+    <button class="tab" data-tab="settings">⚙ 引擎与接管设置</button>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Tab 1: Downloads -->
+  <section id="tab-tasks" class="tab-pane active">
+    <div class="card">
+      <div class="row gap6">
+        <input id="manualUrl" class="grow" placeholder="粘贴下载链接（如 GitHub Release 直链）..." />
+        <button id="goBtn" class="btn-primary">下载</button>
+      </div>
+      <div class="row gap6" style="margin-top:6px">
+        <input id="manualName" class="grow" placeholder="自定义文件名（可选）" />
+        <label class="inline-label">
+          线程
+          <input id="manualThreads" type="number" min="1" max="64" value="32" style="width:58px" />
+        </label>
+      </div>
+    </div>
+
+    <div class="list-header">
+      <span id="taskSummary">暂无任务</span>
+      <button id="clearFinishedBtn" class="link-btn">清空已结束</button>
+    </div>
+
+    <div id="offlineBox" class="offline-box hidden">
+      <div class="offline-icon">🚀</div>
+      <div class="offline-title">本地 Rust 下载引擎未运行</div>
+      <div class="offline-desc">点击下方按钮直接后台静默启动（不弹 cmd 窗口），所有任务与分片进度将直接显示在此小窗口中。</div>
+      <button id="bigStartBtn" class="btn-start-lg">▶ 一键启动下载引擎</button>
+      <div id="nativeErrBox" class="err-box hidden"></div>
+    </div>
+
+    <div id="taskList" class="tasks"></div>
+  </section>
+
+  <!-- Tab 2: All Settings Consolidated -->
+  <section id="tab-settings" class="tab-pane">
+    <div class="card">
+      <div class="card-title">浏览器接管设置</div>
+      <div class="row between item">
+        <span>自动接管浏览器下载</span>
+        <label class="switch">
+          <input type="checkbox" id="enabled" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row between item">
+        <span>接管时若引擎未启动则自动静默唤醒</span>
+        <label class="switch">
+          <input type="checkbox" id="autoStartOnDownload" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row between item">
+        <span>接管范围</span>
+        <select id="interceptMode">
+          <option value="domains">仅指定域名（默认 GitHub）</option>
+          <option value="all">全部大文件 (≥ 1 MB)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>接管域名白名单（每行一个）</label>
+        <textarea id="domains" rows="3"></textarea>
+      </div>
+      <div class="row between item">
+        <span>本地 RPC 端口</span>
+        <input id="extPort" type="number" min="1024" max="65535" value="17890" style="width:88px" />
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between" style="margin-bottom:6px">
+        <div class="card-title" style="margin:0">Rust 下载引擎设置</div>
+        <span id="cfgEngineHint" class="muted-small">引擎在线时可编辑</span>
+      </div>
+      <div class="field">
+        <label>默认保存目录</label>
+        <input id="cfgDir" placeholder="例如 C:\Users\xxx\Downloads" />
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>默认并发线程 (1-64)</label>
+          <input id="cfgThreads" type="number" min="1" max="64" value="32" />
+        </div>
+        <div class="field">
+          <label>全局限速 (MB/s，0 不限)</label>
+          <input id="cfgSpeed" type="number" min="0" step="0.5" value="0" />
+        </div>
+      </div>
+      <div class="field">
+        <label>代理模式</label>
+        <select id="cfgProxyMode" style="width:100%">
+          <option value="system">跟随 Windows 系统代理</option>
+          <option value="none">直连（禁用代理）</option>
+          <option value="custom">自定义代理</option>
+        </select>
+      </div>
+      <div class="field" id="customProxyWrap">
+        <label>自定义代理地址</label>
+        <input id="cfgCustomProxy" placeholder="http://127.0.0.1:7890" />
+      </div>
+    </div>
+
+    <button id="saveAllBtn" class="btn-primary" style="width:100%;padding:9px">保存全部设置</button>
+    <div id="extIdInfo" class="ext-meta"></div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

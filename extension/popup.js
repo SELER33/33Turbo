@@ -1,0 +1,365 @@
+const DEFAULTS = {
+  enabled: true,
+  autoStartOnDownload: true,
+  port: 17890,
+  interceptMode: "domains",
+  domains: [
+    "github.com",
+    "githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com"
+  ],
+  threads: 32
+};
+
+let currentPort = 17890;
+let engineOnline = false;
+let engineBusy = false;
+let cachedEngineConfig = null;
+
+const endpoint = () => `http://127.0.0.1:${currentPort}`;
+
+const fmtBytes = (b) => {
+  if (!b || b <= 0) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(Math.floor(Math.log(b) / Math.log(1024)), u.length - 1);
+  return (b / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2) + " " + u[i];
+};
+
+const esc = (s) =>
+  String(s || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+
+let toastTimer = null;
+function showToast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = isErr ? "toast err" : "toast";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+}
+
+function sendBg(msg) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(msg, (resp) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      if (!resp || !resp.ok) {
+        reject(new Error(resp?.error || "操作失败"));
+        return;
+      }
+      resolve(resp);
+    });
+  });
+}
+
+function updateEngineHeaderUI(online, subText) {
+  engineOnline = online;
+  const pill = document.getElementById("enginePill");
+  const btn = document.getElementById("toggleEngineBtn");
+  const sub = document.getElementById("subStatus");
+  const offlineBox = document.getElementById("offlineBox");
+  const hint = document.getElementById("cfgEngineHint");
+
+  if (engineBusy) {
+    pill.textContent = "处理中";
+    pill.className = "pill busy";
+    btn.disabled = true;
+    return;
+  }
+
+  btn.disabled = false;
+  if (online) {
+    pill.textContent = "运行中";
+    pill.className = "pill online";
+    btn.textContent = "⏹ 停止";
+    btn.className = "btn-stop";
+    sub.textContent = subText || `127.0.0.1:${currentPort} · 后台静默运行`;
+    offlineBox.classList.add("hidden");
+    hint.textContent = "🟢 引擎在线 · 实时同步";
+    setEngineConfigInputsDisabled(false);
+  } else {
+    pill.textContent = "未启动";
+    pill.className = "pill offline";
+    btn.textContent = "▶ 启动引擎";
+    btn.className = "btn-start";
+    sub.textContent = "点击右侧按钮一键后台启动";
+    offlineBox.classList.remove("hidden");
+    hint.textContent = "⚪ 请先启动引擎后修改";
+    setEngineConfigInputsDisabled(true);
+  }
+}
+
+function setEngineConfigInputsDisabled(disabled) {
+  for (const id of ["cfgDir", "cfgThreads", "cfgSpeed", "cfgProxyMode", "cfgCustomProxy"]) {
+    document.getElementById(id).disabled = disabled;
+  }
+}
+
+async function loadExtensionSettings() {
+  const s = { ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) };
+  currentPort = Number(s.port) || 17890;
+  document.getElementById("enabled").checked = !!s.enabled;
+  document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
+  document.getElementById("interceptMode").value = s.interceptMode;
+  document.getElementById("domains").value = (s.domains || []).join("\n");
+  document.getElementById("extPort").value = currentPort;
+  document.getElementById("manualThreads").value = s.threads || 32;
+  document.getElementById("extIdInfo").textContent = `扩展 ID: ${chrome.runtime.id} · Native Host: com.turbodl.host`;
+}
+
+async function loadEngineConfig() {
+  try {
+    const cfg = await fetch(`${endpoint()}/api/config`).then((r) => r.json());
+    cachedEngineConfig = cfg;
+    document.getElementById("cfgDir").value = cfg.download_dir || "";
+    document.getElementById("cfgThreads").value = cfg.default_threads || 32;
+    document.getElementById("cfgSpeed").value = cfg.speed_limit_bps ? (cfg.speed_limit_bps / 1048576).toFixed(1) : 0;
+    document.getElementById("cfgProxyMode").value = cfg.proxy_mode || "system";
+    document.getElementById("cfgCustomProxy").value = cfg.custom_proxy || "";
+    toggleCustomProxyVisibility();
+  } catch {
+    cachedEngineConfig = null;
+  }
+}
+
+function toggleCustomProxyVisibility() {
+  const mode = document.getElementById("cfgProxyMode").value;
+  document.getElementById("customProxyWrap").classList.toggle("hidden", mode !== "custom");
+}
+
+function renderSegments(t) {
+  if (!t.total_size || t.total_size <= 0) {
+    const w = t.status === "finished" ? 100 : 35;
+    return `<div class="seg-bar seg-${t.status === "finished" ? "finished" : "downloading"}" style="left:0;width:${w}%"></div>`;
+  }
+  if (!t.segments || t.segments.length === 0) {
+    const w = Math.min(100, (t.downloaded / t.total_size) * 100);
+    return `<div class="seg-bar seg-downloading" style="left:0;width:${w}%"></div>`;
+  }
+  return t.segments
+    .map((s) => {
+      const left = (s.start / t.total_size) * 100;
+      const width = Math.max(0.5, (s.done / t.total_size) * 100);
+      return `<div class="seg-bar seg-${s.state}" style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%"></div>`;
+    })
+    .join("");
+}
+
+async function refresh() {
+  const listEl = document.getElementById("taskList");
+  const summaryEl = document.getElementById("taskSummary");
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    const healthRes = await fetch(`${endpoint()}/api/health`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!healthRes.ok) throw new Error("offline");
+
+    const wasOffline = !engineOnline;
+    const tasks = await fetch(`${endpoint()}/api/tasks`).then((r) => r.json());
+    const running = tasks.filter((t) => t.status === "running");
+    const totalSpeed = running.reduce((acc, t) => acc + (t.speed_bps || 0), 0);
+    const totalThreads = running.reduce((acc, t) => acc + (t.active_threads || 0), 0);
+
+    const subText =
+      running.length > 0
+        ? `${fmtBytes(totalSpeed)}/s · ${totalThreads} 并发连接`
+        : `待命 · 127.0.0.1:${currentPort}`;
+    updateEngineHeaderUI(true, subText);
+    if (wasOffline || !cachedEngineConfig) {
+      loadEngineConfig();
+    }
+
+    summaryEl.textContent = `运行中 ${running.length} 个 · 共 ${tasks.length} 个任务`;
+
+    if (!tasks.length) {
+      listEl.innerHTML = '<div class="empty">引擎已就绪。在上方粘贴链接，或在 GitHub 直接点击下载。</div>';
+      return;
+    }
+
+    const stLabel = { queued: "排队", running: "下载中", finished: "已完成", failed: "失败", cancelled: "已取消" };
+    listEl.innerHTML = tasks
+      .map((t) => {
+        const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
+        const rangeTxt = t.supports_range === false ? "单线程" : t.supports_range === true ? "206 多线程" : "探测中";
+        return `
+          <div class="task">
+            <div class="task-head">
+              <div class="task-title">
+                <span class="st-tag st-${t.status}">${stLabel[t.status] || t.status}</span>
+                <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
+              </div>
+              <div class="actions">
+                ${t.status === "running" || t.status === "queued" ? `<button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${t.status === "failed" || t.status === "cancelled" ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
+                ${t.status === "finished" ? `<button class="btn-mini" data-act="open" data-id="${t.id}">打开目录</button>` : ""}
+                <button class="btn-mini" data-act="delete" data-id="${t.id}">删除</button>
+              </div>
+            </div>
+            <div class="bar-wrap">${renderSegments(t)}</div>
+            <div class="task-meta">
+              <span>${fmtBytes(t.downloaded)} / ${t.total_size ? fmtBytes(t.total_size) : "?"} (${pct})</span>
+              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : `${rangeTxt} · ${t.segments.length}片`}</span>
+            </div>
+            ${t.error ? `<div class="task-err">${esc(t.error)}</div>` : ""}
+          </div>
+        `;
+      })
+      .join("");
+  } catch {
+    updateEngineHeaderUI(false);
+    summaryEl.textContent = "引擎未启动";
+    listEl.innerHTML = "";
+  }
+}
+
+async function startEngine() {
+  if (engineBusy) return;
+  engineBusy = true;
+  updateEngineHeaderUI(false);
+  const errBox = document.getElementById("nativeErrBox");
+  errBox.classList.add("hidden");
+  try {
+    await sendBg({ type: "START_ENGINE", port: currentPort });
+    showToast("下载引擎已在后台静默启动（无黑窗）");
+  } catch (err) {
+    const msg = String(err.message || err);
+    errBox.textContent = `启动失败：${msg}。如移动过目录，请运行一次 turbo-dl.exe register-host --extension-id ${chrome.runtime.id}`;
+    errBox.classList.remove("hidden");
+    showToast("启动引擎失败", true);
+  } finally {
+    engineBusy = false;
+    await refresh();
+  }
+}
+
+async function stopEngine() {
+  if (engineBusy) return;
+  engineBusy = true;
+  updateEngineHeaderUI(true);
+  try {
+    await sendBg({ type: "STOP_ENGINE", port: currentPort });
+    cachedEngineConfig = null;
+    showToast("下载引擎已停止");
+  } catch (err) {
+    showToast(`停止失败：${err.message || err}`, true);
+  } finally {
+    engineBusy = false;
+    await refresh();
+  }
+}
+
+// Tab switching
+for (const tabBtn of document.querySelectorAll(".tab")) {
+  tabBtn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+    tabBtn.classList.add("active");
+    document.getElementById(`tab-${tabBtn.dataset.tab}`).classList.add("active");
+  });
+}
+
+document.getElementById("toggleEngineBtn").addEventListener("click", () => {
+  if (engineOnline) stopEngine();
+  else startEngine();
+});
+document.getElementById("bigStartBtn").addEventListener("click", startEngine);
+document.getElementById("cfgProxyMode").addEventListener("change", toggleCustomProxyVisibility);
+
+document.getElementById("goBtn").addEventListener("click", async () => {
+  const urlInput = document.getElementById("manualUrl");
+  const nameInput = document.getElementById("manualName");
+  const url = urlInput.value.trim();
+  if (!url) return;
+  const filename = nameInput.value.trim() || null;
+  const threads = Math.max(1, Math.min(64, parseInt(document.getElementById("manualThreads").value, 10) || 32));
+
+  try {
+    if (!engineOnline) {
+      await startEngine();
+      if (!engineOnline) return;
+    }
+    const res = await fetch(`${endpoint()}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, filename, threads, user_agent: navigator.userAgent })
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      showToast(e.error || "创建任务失败", true);
+      return;
+    }
+    urlInput.value = "";
+    nameInput.value = "";
+    showToast("已开始多线程高速下载");
+    refresh();
+  } catch (err) {
+    showToast(`请求失败：${err.message || err}`, true);
+  }
+});
+
+document.getElementById("clearFinishedBtn").addEventListener("click", async () => {
+  if (!engineOnline) return;
+  await fetch(`${endpoint()}/api/tasks/clear`, { method: "POST" }).catch(() => {});
+  refresh();
+});
+
+document.getElementById("taskList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const { id, act } = btn.dataset;
+  if (act === "cancel") await fetch(`${endpoint()}/api/tasks/${id}/cancel`, { method: "POST" });
+  else if (act === "retry") await fetch(`${endpoint()}/api/tasks/${id}/retry`, { method: "POST" });
+  else if (act === "open") await fetch(`${endpoint()}/api/tasks/${id}/open-folder`, { method: "POST" });
+  else if (act === "delete") await fetch(`${endpoint()}/api/tasks/${id}`, { method: "DELETE" });
+  refresh();
+});
+
+document.getElementById("saveAllBtn").addEventListener("click", async () => {
+  const enabled = document.getElementById("enabled").checked;
+  const autoStartOnDownload = document.getElementById("autoStartOnDownload").checked;
+  const interceptMode = document.getElementById("interceptMode").value;
+  const domains = document
+    .getElementById("domains")
+    .value.split(/\r?\n/)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  const port = Math.max(1024, Math.min(65535, parseInt(document.getElementById("extPort").value, 10) || 17890));
+  const threads = Math.max(1, Math.min(64, parseInt(document.getElementById("cfgThreads").value, 10) || 32));
+
+  currentPort = port;
+  document.getElementById("manualThreads").value = threads;
+  await chrome.storage.local.set({ enabled, autoStartOnDownload, interceptMode, domains, port, threads });
+
+  if (engineOnline && cachedEngineConfig) {
+    const nextCfg = {
+      ...cachedEngineConfig,
+      port,
+      download_dir: document.getElementById("cfgDir").value.trim(),
+      default_threads: threads,
+      speed_limit_bps: Math.round((parseFloat(document.getElementById("cfgSpeed").value) || 0) * 1048576),
+      proxy_mode: document.getElementById("cfgProxyMode").value,
+      custom_proxy: document.getElementById("cfgCustomProxy").value.trim()
+    };
+    const res = await fetch(`${endpoint()}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(nextCfg)
+    });
+    if (!res.ok) {
+      showToast("扩展设置已保存，但引擎配置保存失败", true);
+      return;
+    }
+    cachedEngineConfig = await res.json();
+  }
+  showToast("全部设置已保存");
+  refresh();
+});
+
+loadExtensionSettings().then(() => {
+  refresh();
+  setInterval(refresh, 600);
+});
