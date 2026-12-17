@@ -1,4 +1,8 @@
 const NATIVE_HOST = "com.turbodl.host";
+// Record when this Service Worker booted to filter out historical downloads replayed on startup/reinstall.
+const SW_BOOT_TIME = Date.now();
+const handledDownloadIds = new Set();
+let startingEnginePromise = null;
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -39,6 +43,29 @@ function matchesDomain(urlStr, domains) {
   }
 }
 
+/**
+ * Determine whether a chrome.downloads.onCreated item is a brand-new active download
+ * rather than a historical download replayed by Chrome/Edge on startup or extension install/reload.
+ */
+function isFreshActiveDownload(item, nowMs = Date.now(), bootTimeMs = SW_BOOT_TIME) {
+  if (!item || typeof item.id !== "number") return false;
+  // Historical items replayed on startup/reinstall have state === "complete" or "interrupted".
+  if (item.state !== "in_progress") return false;
+  if (item.endTime) return false;
+  if (item.paused) return false;
+
+  if (item.startTime) {
+    const startedMs = Date.parse(item.startTime);
+    if (Number.isFinite(startedMs)) {
+      // Ignore anything that started more than 15s ago.
+      if (nowMs - startedMs > 15_000) return false;
+      // Ignore anything started well before this Service Worker booted (allow 3s wake-up grace).
+      if (startedMs < bootTimeMs - 3_000) return false;
+    }
+  }
+  return true;
+}
+
 async function isEngineOnline(port) {
   try {
     const ctrl = new AbortController();
@@ -69,8 +96,18 @@ function callNativeHost(payload) {
 
 async function ensureEngineRunning(port) {
   if (await isEngineOnline(port)) return true;
-  const resp = await callNativeHost({ action: "start", port });
-  return !!resp.running;
+  if (startingEnginePromise) {
+    return await startingEnginePromise;
+  }
+  startingEnginePromise = (async () => {
+    try {
+      const resp = await callNativeHost({ action: "start", port });
+      return !!resp.running;
+    } finally {
+      startingEnginePromise = null;
+    }
+  })();
+  return await startingEnginePromise;
 }
 
 async function buildCookieHeader(url) {
@@ -120,102 +157,118 @@ function notify(title, message) {
   });
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const cur = await chrome.storage.local.get(null);
-  if (cur.enabled === undefined) {
-    await chrome.storage.local.set(DEFAULT_SETTINGS);
-  }
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: "turbo-dl-link",
-      title: "使用 TurboDL 多线程高速下载",
-      contexts: ["link"]
-    });
-  });
-});
-
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || !msg.type) return false;
-  (async () => {
-    const settings = await getSettings();
-    const port = Number(msg.port) || settings.port;
-    if (msg.type === "START_ENGINE") {
-      const resp = await callNativeHost({ action: "start", port });
-      sendResponse({ ok: true, resp });
-    } else if (msg.type === "STOP_ENGINE") {
-      try {
-        await fetch(`${endpointOf(port)}/api/shutdown`, { method: "POST" });
-        sendResponse({ ok: true });
-      } catch {
-        const resp = await callNativeHost({ action: "stop", port });
-        sendResponse({ ok: true, resp });
-      }
-    } else {
-      sendResponse({ ok: false, error: "未知消息类型" });
+if (typeof chrome !== "undefined" && chrome.runtime) {
+  chrome.runtime.onInstalled.addListener(async () => {
+    const cur = await chrome.storage.local.get(null);
+    if (cur.enabled === undefined) {
+      await chrome.storage.local.set(DEFAULT_SETTINGS);
     }
-  })().catch((err) => {
-    sendResponse({ ok: false, error: String(err.message || err) });
-  });
-  return true;
-});
-
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== "turbo-dl-link" || !info.linkUrl) return;
-  const settings = await getSettings();
-  try {
-    await ensureEngineRunning(settings.port);
-    const task = await dispatchToEngine({
-      url: info.linkUrl,
-      filename: null,
-      referer: tab?.url || info.pageUrl || null,
-      threads: settings.threads,
-      port: settings.port
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({
+        id: "turbo-dl-link",
+        title: "使用 TurboDL 多线程高速下载",
+        contexts: ["link"]
+      });
     });
-    notify("TurboDL 已开始高速下载", `${task.filename}（最多 ${task.max_threads} 线程）`);
-  } catch (err) {
-    notify("TurboDL 启动或派发失败", String(err.message || err));
-  }
-});
+  });
 
-chrome.downloads.onCreated.addListener(async (item) => {
-  const targetUrl = item.finalUrl || item.url;
-  if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
-    return;
-  }
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+    (async () => {
+      const settings = await getSettings();
+      const port = Number(msg.port) || settings.port;
+      if (msg.type === "START_ENGINE") {
+        const resp = await callNativeHost({ action: "start", port });
+        sendResponse({ ok: true, resp });
+      } else if (msg.type === "STOP_ENGINE") {
+        try {
+          await fetch(`${endpointOf(port)}/api/shutdown`, { method: "POST" });
+          sendResponse({ ok: true });
+        } catch {
+          const resp = await callNativeHost({ action: "stop", port });
+          sendResponse({ ok: true, resp });
+        }
+      } else {
+        sendResponse({ ok: false, error: "未知消息类型" });
+      }
+    })().catch((err) => {
+      sendResponse({ ok: false, error: String(err.message || err) });
+    });
+    return true;
+  });
 
-  const settings = await getSettings();
-  if (!settings.enabled) return;
-
-  const shouldTakeOver =
-    settings.interceptMode === "all"
-      ? item.fileSize <= 0 || item.fileSize >= settings.minSizeBytes
-      : matchesDomain(targetUrl, settings.domains);
-
-  if (!shouldTakeOver) return;
-
-  let online = await isEngineOnline(settings.port);
-  if (!online && settings.autoStartOnDownload) {
+  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (info.menuItemId !== "turbo-dl-link" || !info.linkUrl) return;
+    const settings = await getSettings();
     try {
-      online = await ensureEngineRunning(settings.port);
+      await ensureEngineRunning(settings.port);
+      const task = await dispatchToEngine({
+        url: info.linkUrl,
+        filename: null,
+        referer: tab?.url || info.pageUrl || null,
+        threads: settings.threads,
+        port: settings.port
+      });
+      notify("TurboDL 已开始高速下载", `${task.filename}（最多 ${task.max_threads} 线程）`);
     } catch (err) {
-      console.warn("[TurboDL] 自动拉起引擎失败，回退浏览器下载:", err);
+      notify("TurboDL 启动或派发失败", String(err.message || err));
+    }
+  });
+
+  chrome.downloads.onCreated.addListener(async (item) => {
+    // CRITICAL: Never re-download historical browser items replayed on startup or extension reinstall!
+    if (!isFreshActiveDownload(item)) return;
+    if (handledDownloadIds.has(item.id)) return;
+
+    const targetUrl = item.finalUrl || item.url;
+    if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
       return;
     }
-  }
-  if (!online) return;
 
-  try {
-    const task = await dispatchToEngine({
-      url: targetUrl,
-      filename: extractBaseName(item.filename),
-      referer: item.referrer || null,
-      threads: settings.threads,
-      port: settings.port
-    });
-    await chrome.downloads.cancel(item.id).catch(() => {});
-    await chrome.downloads.erase({ id: item.id }).catch(() => {});
-    notify("TurboDL 已接管高速下载", `${task.filename}（最多 ${task.max_threads} 并发连接）`);
-  } catch (err) {
-    console.warn("[TurboDL] 接管失败，回退浏览器下载:", err);
-  }
-});
+    const settings = await getSettings();
+    if (!settings.enabled) return;
+
+    const shouldTakeOver =
+      settings.interceptMode === "all"
+        ? item.fileSize <= 0 || item.fileSize >= settings.minSizeBytes
+        : matchesDomain(targetUrl, settings.domains);
+
+    if (!shouldTakeOver) return;
+
+    handledDownloadIds.add(item.id);
+    if (handledDownloadIds.size > 500) {
+      const oldest = handledDownloadIds.values().next().value;
+      handledDownloadIds.delete(oldest);
+    }
+
+    let online = await isEngineOnline(settings.port);
+    if (!online && settings.autoStartOnDownload) {
+      try {
+        online = await ensureEngineRunning(settings.port);
+      } catch (err) {
+        console.warn("[TurboDL] 自动拉起引擎失败，回退浏览器下载:", err);
+        return;
+      }
+    }
+    if (!online) return;
+
+    try {
+      const task = await dispatchToEngine({
+        url: targetUrl,
+        filename: extractBaseName(item.filename),
+        referer: item.referrer || null,
+        threads: settings.threads,
+        port: settings.port
+      });
+      await chrome.downloads.cancel(item.id).catch(() => {});
+      await chrome.downloads.erase({ id: item.id }).catch(() => {});
+      notify("TurboDL 已接管高速下载", `${task.filename}（最多 ${task.max_threads} 并发连接）`);
+    } catch (err) {
+      console.warn("[TurboDL] 接管失败，回退浏览器下载:", err);
+    }
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { isFreshActiveDownload, matchesDomain };
+}

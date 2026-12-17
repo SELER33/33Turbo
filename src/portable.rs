@@ -75,7 +75,8 @@ pub fn resolve_portable_extension_dir() -> PathBuf {
         .join("extension")
 }
 
-/// Extract all embedded browser extension files to `target_dir`.
+/// Extract all embedded browser extension files to `target_dir` idempotently and atomically.
+/// Unchanged files are never rewritten so Chrome/Edge never observes a truncated manifest.json.
 pub fn extract_extension_to(target_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(target_dir)
         .map_err(|e| format!("创建扩展目录失败 ({}): {}", target_dir.display(), e))?;
@@ -85,8 +86,19 @@ pub fn extract_extension_to(target_dir: &Path) -> Result<(), String> {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("创建子目录失败 ({}): {}", parent.display(), e))?;
         }
-        fs::write(&dest, asset.bytes)
-            .map_err(|e| format!("写入扩展文件失败 ({}): {}", dest.display(), e))?;
+        if let Ok(existing) = fs::read(&dest) {
+            if existing == asset.bytes {
+                continue;
+            }
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+        fs::write(&tmp, asset.bytes)
+            .map_err(|e| format!("写入临时扩展文件失败 ({}): {}", tmp.display(), e))?;
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp, &dest)
+            .map_err(|e| format!("原子更新扩展文件失败 ({}): {}", dest.display(), e))?;
     }
     Ok(())
 }

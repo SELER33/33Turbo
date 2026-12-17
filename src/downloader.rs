@@ -20,6 +20,9 @@ const MAX_CONNECT_TIMEOUT_MS: u64 = 25_000;
 /// Chunk read stall timeout (6s) & slow-stream circuit breaker (>1.5s and <1 KB/s).
 const CHUNK_READ_TIMEOUT_MS: u64 = 6_000;
 const SLOW_CIRCUIT_MIN_MS: u64 = 1_500;
+/// Per-segment max retry count & initial probe max retries (prevents infinite tight retry storms).
+const MAX_SEGMENT_RETRIES: u32 = 6;
+const MAX_INITIAL_PROBE_FAILS: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
@@ -141,6 +144,7 @@ struct Segment {
     done: u64,
     state: SegmentState,
     fail_count: u32,
+    next_retry_at: Option<Instant>,
     generation: u64,
 }
 
@@ -315,6 +319,7 @@ pub async fn run_download(
             done: 0,
             state: SegmentState::Pending,
             fail_count: 0,
+            next_retry_at: None,
             generation: 0,
         }],
         next_segment_id: 1,
@@ -434,42 +439,68 @@ pub async fn run_download(
                     // Wait for all worker tasks to drop their cloned Arc<File> before renaming on Windows.
                     None
                 }
-            } else if st.consecutive_failures >= max_failures && st.active_workers == 0 {
+            } else if (st.file.is_none()
+                && st.consecutive_failures >= MAX_INITIAL_PROBE_FAILS
+                && st.active_workers == 0)
+                || (st.consecutive_failures >= max_failures && st.active_workers == 0)
+                || (st
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.state == SegmentState::Error && st.segment_undone(i) > 0 && s.fail_count >= MAX_SEGMENT_RETRIES)
+                    && st.active_workers == 0)
+            {
                 let detail = st
                     .last_error
                     .as_deref()
                     .unwrap_or("未知网络错误");
                 Some(Err(format!(
-                    "连续失败 {} 次，最后错误: {}",
-                    st.consecutive_failures, detail
+                    "重试 {} 次后仍失败，最后错误: {}",
+                    st.consecutive_failures.max(1),
+                    detail
                 )))
             } else {
                 // Only schedule extra/recovery workers after initial metadata (file + total_size or retry of seg 0) is ready.
                 let has_metadata = st.file.is_some();
 
                 if !has_metadata {
-                    // Initial probe failed — retry segment 0 if no worker is running
+                    // Initial probe failed — retry segment 0 after backoff if no worker is running
                     if st.active_workers == 0 {
                         if let Some(seg0) = st.segments.get_mut(0) {
-                            if seg0.state == SegmentState::Error {
+                            let ready = seg0
+                                .next_retry_at
+                                .map(|t| now >= t)
+                                .unwrap_or(true);
+                            if seg0.state == SegmentState::Error
+                                && seg0.fail_count < MAX_SEGMENT_RETRIES
+                                && ready
+                            {
                                 seg0.generation += 1;
                                 seg0.state = SegmentState::Pending;
+                                seg0.next_retry_at = None;
                                 to_spawn.push((seg0.id, seg0.generation, true));
                             }
                         }
                     }
                 } else {
-                    // 1) Priority 1: Resume any errored segment with undone > 0
+                    // 1) Priority 1: Resume any errored segment with undone > 0 (respecting exponential backoff & retry cap)
                     let mut idx = 0;
                     while idx < st.segments.len() && st.active_workers + to_spawn.len() < max_threads
                     {
+                        let retry_ready = st.segments[idx]
+                            .next_retry_at
+                            .map(|t| now >= t)
+                            .unwrap_or(true);
                         if st.segments[idx].state == SegmentState::Error
                             && st.segment_undone(idx) > 0
+                            && st.segments[idx].fail_count < MAX_SEGMENT_RETRIES
+                            && retry_ready
                         {
                             if st.segments[idx].done == 0 {
                                 let is_first = st.segments[idx].start == 0 && st.total_size.is_none();
                                 st.segments[idx].generation += 1;
                                 st.segments[idx].state = SegmentState::Pending;
+                                st.segments[idx].next_retry_at = None;
                                 to_spawn.push((
                                     st.segments[idx].id,
                                     st.segments[idx].generation,
@@ -480,6 +511,7 @@ pub async fn run_download(
                                 let resume_start = st.segments[idx].start + st.segments[idx].done;
                                 let prev_fails = st.segments[idx].fail_count;
                                 st.segments[idx].state = SegmentState::Finished;
+                                st.segments[idx].next_retry_at = None;
                                 let new_id = st.next_segment_id;
                                 st.next_segment_id += 1;
                                 st.segments.insert(
@@ -490,6 +522,7 @@ pub async fn run_download(
                                         done: 0,
                                         state: SegmentState::Pending,
                                         fail_count: prev_fails,
+                                        next_retry_at: None,
                                         generation: 0,
                                     },
                                 );
@@ -561,6 +594,7 @@ pub async fn run_download(
                                             done: 0,
                                             state: SegmentState::Pending,
                                             fail_count: 0,
+                                            next_retry_at: None,
                                             generation: 0,
                                         },
                                     );
@@ -1012,6 +1046,9 @@ fn mark_segment_error(
         if st.segments[idx].state != SegmentState::Finished {
             st.segments[idx].state = SegmentState::Error;
             st.segments[idx].fail_count += 1;
+            let shift = st.segments[idx].fail_count.saturating_sub(1).min(4);
+            let backoff_ms = (500u64 << shift).min(5_000);
+            st.segments[idx].next_retry_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
         }
     }
 }

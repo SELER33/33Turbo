@@ -10,8 +10,11 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+static SESSION_SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
 #[derive(Clone)]
 struct ServerState {
@@ -47,6 +50,8 @@ struct ApiError {
 
 pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), String> {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let _ = SESSION_SHUTDOWN_TX.set(shutdown_tx.clone());
+    spawn_windows_shutdown_listener(manager.clone());
     let state = ServerState {
         manager,
         shutdown_tx,
@@ -265,3 +270,142 @@ async fn update_config_handler(
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
     }
 }
+
+/// Listen for Windows WM_QUERYENDSESSION / WM_ENDSESSION on a hidden top-level window
+/// so rebooting/logging off while the engine is running shuts down cleanly without blocking or corrupting state.
+#[cfg(windows)]
+fn spawn_windows_shutdown_listener(manager: DownloadManager) {
+    static MANAGER_REF: OnceLock<DownloadManager> = OnceLock::new();
+    let _ = MANAGER_REF.set(manager);
+
+    std::thread::spawn(|| {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+
+        #[repr(C)]
+        struct WndClassExW {
+            cb_size: u32,
+            style: u32,
+            lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+            cb_cls_extra: i32,
+            cb_wnd_extra: i32,
+            h_instance: isize,
+            h_icon: isize,
+            h_cursor: isize,
+            hbr_background: isize,
+            lpsz_menu_name: *const u16,
+            lpsz_class_name: *const u16,
+            h_icon_sm: isize,
+        }
+
+        #[repr(C)]
+        struct Msg {
+            hwnd: isize,
+            message: u32,
+            w_param: usize,
+            l_param: isize,
+            time: u32,
+            pt_x: i32,
+            pt_y: i32,
+        }
+
+        extern "system" {
+            fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+            fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+            fn CreateWindowExW(
+                dw_ex_style: u32,
+                lp_class_name: *const u16,
+                lp_window_name: *const u16,
+                dw_style: u32,
+                x: i32,
+                y: i32,
+                n_width: i32,
+                n_height: i32,
+                h_wnd_parent: isize,
+                h_menu: isize,
+                h_instance: isize,
+                lp_param: *mut core::ffi::c_void,
+            ) -> isize;
+            fn GetMessageW(lp_msg: *mut Msg, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+            fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+            fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        }
+
+        unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+            const WM_QUERYENDSESSION: u32 = 0x0011;
+            const WM_ENDSESSION: u32 = 0x0016;
+            match msg {
+                WM_QUERYENDSESSION => 1,
+                WM_ENDSESSION => {
+                    if w_param != 0 {
+                        if let Some(mgr) = MANAGER_REF.get() {
+                            for t in mgr.list_tasks() {
+                                mgr.cancel_task(&t.id);
+                            }
+                        }
+                        if let Some(tx) = SESSION_SHUTDOWN_TX.get() {
+                            let _ = tx.send(true);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        std::process::exit(0);
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+            }
+        }
+
+        let class_name: Vec<u16> = OsStr::new("TurboDLHiddenShutdownClass")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let win_name: Vec<u16> = OsStr::new("TurboDLShutdownWatcher")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+
+        unsafe {
+            let h_inst = GetModuleHandleW(null());
+            let wc = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: 0,
+                lpfn_wnd_proc: wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: h_inst,
+                h_icon: 0,
+                h_cursor: 0,
+                hbr_background: 0,
+                lpsz_menu_name: null(),
+                lpsz_class_name: class_name.as_ptr(),
+                h_icon_sm: 0,
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                win_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                h_inst,
+                null_mut(),
+            );
+            if hwnd == 0 {
+                return;
+            }
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_windows_shutdown_listener(_manager: DownloadManager) {}
