@@ -71,7 +71,7 @@
         </label>
       </div>
       <div class="row between item">
-        <span>接管时若引擎未启动则自动静默唤醒</span>
+        <span>探测到任何下载自动静默启动引擎</span>
         <label class="switch">
           <input type="checkbox" id="autoStartOnDownload" />
           <span class="slider"></span>
@@ -80,8 +80,8 @@
       <div class="row between item">
         <span>接管范围</span>
         <select id="interceptMode">
-          <option value="domains">仅指定域名（默认 GitHub）</option>
-          <option value="all">全部大文件 (≥ 1 MB)</option>
+          <option value="all">全部大文件 (≥ 1 MB，默认)</option>
+          <option value="domains">仅指定域名（GitHub 等）</option>
         </select>
       </div>
       <div class="field">

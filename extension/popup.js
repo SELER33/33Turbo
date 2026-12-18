@@ -1,8 +1,11 @@
+const SETTINGS_VERSION = 2;
+
 const DEFAULTS = {
+  settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
   port: 17890,
-  interceptMode: "domains",
+  interceptMode: "all",
   domains: [
     "github.com",
     "githubusercontent.com",
@@ -332,7 +335,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
 
   currentPort = port;
   document.getElementById("manualThreads").value = threads;
-  await chrome.storage.local.set({ enabled, autoStartOnDownload, interceptMode, domains, port, threads });
+  await chrome.storage.local.set({ settingsVersion: SETTINGS_VERSION, enabled, autoStartOnDownload, interceptMode, domains, port, threads });
 
   if (engineOnline && cachedEngineConfig) {
     const nextCfg = {

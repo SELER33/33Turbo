@@ -4,11 +4,14 @@ const SW_BOOT_TIME = Date.now();
 const handledDownloadIds = new Set();
 let startingEnginePromise = null;
 
+const SETTINGS_VERSION = 2;
+
 const DEFAULT_SETTINGS = {
+  settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
   port: 17890,
-  interceptMode: "domains", // "domains" | "all"
+  interceptMode: "all", // "all" (大文件类型，默认) | "domains"
   domains: [
     "github.com",
     "githubusercontent.com",
@@ -162,6 +165,13 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     const cur = await chrome.storage.local.get(null);
     if (cur.enabled === undefined) {
       await chrome.storage.local.set(DEFAULT_SETTINGS);
+    } else if ((cur.settingsVersion || 0) < SETTINGS_VERSION) {
+      // Migrate existing installs to v0.2.2 defaults: interceptMode="all" & autoStartOnDownload=true
+      await chrome.storage.local.set({
+        settingsVersion: SETTINGS_VERSION,
+        interceptMode: "all",
+        autoStartOnDownload: true
+      });
     }
     chrome.contextMenus.removeAll(() => {
       chrome.contextMenus.create({
@@ -228,6 +238,17 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     const settings = await getSettings();
     if (!settings.enabled) return;
 
+    // 探测到任何新下载时，直接自动静默启动下载引擎
+    let online = await isEngineOnline(settings.port);
+    if (!online && settings.autoStartOnDownload) {
+      try {
+        online = await ensureEngineRunning(settings.port);
+      } catch (err) {
+        console.warn("[TurboDL] 自动拉起引擎失败，回退浏览器下载:", err);
+        return;
+      }
+    }
+
     const shouldTakeOver =
       settings.interceptMode === "all"
         ? item.fileSize <= 0 || item.fileSize >= settings.minSizeBytes
@@ -241,15 +262,6 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       handledDownloadIds.delete(oldest);
     }
 
-    let online = await isEngineOnline(settings.port);
-    if (!online && settings.autoStartOnDownload) {
-      try {
-        online = await ensureEngineRunning(settings.port);
-      } catch (err) {
-        console.warn("[TurboDL] 自动拉起引擎失败，回退浏览器下载:", err);
-        return;
-      }
-    }
     if (!online) return;
 
     try {
