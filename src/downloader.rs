@@ -34,6 +34,8 @@ pub struct DownloadRequest {
     pub referer: Option<String>,
     pub cookie: Option<String>,
     pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub browser_handover: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +43,7 @@ pub struct DownloadRequest {
 pub enum TaskStatus {
     Queued,
     Running,
+    Handover,
     Finished,
     Failed,
     Cancelled,
@@ -82,6 +85,10 @@ pub struct ProgressSnapshot {
     pub error: Option<String>,
     pub segments: Vec<SegmentView>,
     pub created_at: u64,
+    #[serde(default)]
+    pub handover_pending: bool,
+    #[serde(default)]
+    pub staging_path: Option<String>,
 }
 
 impl ProgressSnapshot {
@@ -111,6 +118,8 @@ impl ProgressSnapshot {
             error: None,
             segments: Vec::new(),
             created_at: now,
+            handover_pending: false,
+            staging_path: None,
         }
     }
 }
@@ -612,8 +621,17 @@ pub async fn run_download(
             match res {
                 Ok(final_path) => {
                     let mut snap = snapshot_lock.lock().unwrap();
-                    snap.status = TaskStatus::Finished;
-                    snap.save_path = final_path.to_string_lossy().to_string();
+                    let path_str = final_path.to_string_lossy().to_string();
+                    if req.browser_handover {
+                        snap.status = TaskStatus::Handover;
+                        snap.handover_pending = true;
+                        snap.staging_path = Some(path_str.clone());
+                    } else {
+                        snap.status = TaskStatus::Finished;
+                        snap.handover_pending = false;
+                        snap.staging_path = None;
+                    }
+                    snap.save_path = path_str;
                     snap.active_threads = 0;
                     snap.speed_bps = 0;
                     let st = shared.lock().unwrap();
@@ -812,7 +830,14 @@ async fn worker_run(
                 .or_else(|| content_disp.as_deref().and_then(parse_content_disposition))
                 .unwrap_or_else(|| infer_filename_from_url(&final_url));
             let safe_name = sanitize_filename(&resolved_name);
-            let final_path = unique_target_path(&req.save_dir, &safe_name);
+            let target_dir = if req.browser_handover {
+                req.save_dir
+                    .join(".turbodl-staging")
+                    .join(uuid::Uuid::new_v4().to_string()[..8].to_string())
+            } else {
+                req.save_dir.clone()
+            };
+            let final_path = unique_target_path(&target_dir, &safe_name);
             let final_filename = final_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -1255,7 +1280,7 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn unique_target_path(dir: &Path, filename: &str) -> PathBuf {
+pub(crate) fn unique_target_path(dir: &Path, filename: &str) -> PathBuf {
     let base = dir.join(filename);
     if !base.exists() && !PathBuf::from(format!("{}.turbodl", base.display())).exists() {
         return base;
@@ -1373,6 +1398,7 @@ mod tests {
             referer: None,
             cookie: None,
             speed_limit_bps: 0,
+            browser_handover: false,
         };
         let mut cfg = AppConfig::default();
         cfg.proxy_mode = "none".to_string();

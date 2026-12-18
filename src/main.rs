@@ -243,6 +243,7 @@ fn main() {
                 referer,
                 cookie,
                 speed_limit_bps: cfg.speed_limit_bps,
+                browser_handover: false,
             };
 
             let rt = tokio::runtime::Builder::new_multi_thread()

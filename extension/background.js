@@ -1,15 +1,21 @@
 const NATIVE_HOST = "com.turbodl.host";
+const HANDOVER_ALARM = "turbodl-handover-check";
 // Record when this Service Worker booted to filter out historical downloads replayed on startup/reinstall.
 const SW_BOOT_TIME = Date.now();
 const handledDownloadIds = new Set();
+const startedHandoverTaskIds = new Set();
+// Map<browserDownloadId, { taskId: string, port: number }>
+const activeBrowserHandovers = new Map();
 let startingEnginePromise = null;
+let handoverPollTimer = null;
 
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
 
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
+  syncToBrowserDownloads: true,
   port: 17890,
   interceptMode: "all", // "all" (大文件类型，默认) | "domains"
   domains: [
@@ -34,6 +40,15 @@ function endpointOf(port) {
   return `http://127.0.0.1:${port || 17890}`;
 }
 
+function isLocalhostUrl(urlStr) {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 function matchesDomain(urlStr, domains) {
   try {
     const host = new URL(urlStr).hostname.toLowerCase();
@@ -46,13 +61,21 @@ function matchesDomain(urlStr, domains) {
   }
 }
 
+function sanitizeChromeFilename(name) {
+  if (!name) return "download.bin";
+  const cleaned = String(name)
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  return cleaned || "download.bin";
+}
+
 /**
  * Determine whether a chrome.downloads.onCreated item is a brand-new active download
  * rather than a historical download replayed by Chrome/Edge on startup or extension install/reload.
  */
 function isFreshActiveDownload(item, nowMs = Date.now(), bootTimeMs = SW_BOOT_TIME) {
   if (!item || typeof item.id !== "number") return false;
-  // Historical items replayed on startup/reinstall have state === "complete" or "interrupted".
   if (item.state !== "in_progress") return false;
   if (item.endTime) return false;
   if (item.paused) return false;
@@ -60,9 +83,7 @@ function isFreshActiveDownload(item, nowMs = Date.now(), bootTimeMs = SW_BOOT_TI
   if (item.startTime) {
     const startedMs = Date.parse(item.startTime);
     if (Number.isFinite(startedMs)) {
-      // Ignore anything that started more than 15s ago.
       if (nowMs - startedMs > 15_000) return false;
-      // Ignore anything started well before this Service Worker booted (allow 3s wake-up grace).
       if (startedMs < bootTimeMs - 3_000) return false;
     }
   }
@@ -130,7 +151,7 @@ function extractBaseName(pathStr) {
   return last && last.trim() ? last.trim() : null;
 }
 
-async function dispatchToEngine({ url, filename, referer, threads, port }) {
+async function dispatchToEngine({ url, filename, referer, threads, port, browserHandover }) {
   const cookie = await buildCookieHeader(url);
   const res = await fetch(`${endpointOf(port)}/api/tasks`, {
     method: "POST",
@@ -141,14 +162,19 @@ async function dispatchToEngine({ url, filename, referer, threads, port }) {
       threads: threads || 32,
       referer: referer || null,
       cookie: cookie || null,
-      user_agent: navigator.userAgent
+      user_agent: navigator.userAgent,
+      browser_handover: !!browserHandover
     })
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `HTTP ${res.status}`);
   }
-  return await res.json();
+  const task = await res.json();
+  if (browserHandover) {
+    startHandoverWatcher(port);
+  }
+  return task;
 }
 
 function notify(title, message) {
@@ -160,17 +186,91 @@ function notify(title, message) {
   });
 }
 
+async function triggerBrowserHandover(task, port) {
+  if (startedHandoverTaskIds.has(task.id)) return;
+  startedHandoverTaskIds.add(task.id);
+
+  const fileUrl = `${endpointOf(port)}/api/tasks/${encodeURIComponent(task.id)}/file`;
+  const safeName = sanitizeChromeFilename(task.filename);
+  try {
+    const dlId = await chrome.downloads.download({
+      url: fileUrl,
+      filename: safeName,
+      conflictAction: "uniquify",
+      saveAs: false
+    });
+    if (typeof dlId === "number") {
+      activeBrowserHandovers.set(dlId, { taskId: task.id, port });
+    } else {
+      throw new Error("未获得有效的浏览器下载 ID");
+    }
+  } catch (err) {
+    console.warn("[TurboDL] 回传至浏览器下载列表失败，直接落盘兜底:", err);
+    startedHandoverTaskIds.delete(task.id);
+    await fetch(`${endpointOf(port)}/api/tasks/${encodeURIComponent(task.id)}/handover-fallback`, {
+      method: "POST"
+    }).catch(() => {});
+  }
+}
+
+async function checkPendingHandovers(portOverride) {
+  const settings = await getSettings();
+  const port = Number(portOverride) || settings.port;
+  try {
+    const res = await fetch(`${endpointOf(port)}/api/tasks`);
+    if (!res.ok) return false;
+    const tasks = await res.json();
+    let hasActiveOrHandover = false;
+    for (const t of tasks) {
+      if (t.status === "queued" || t.status === "running" || t.status === "handover") {
+        hasActiveOrHandover = true;
+      }
+      if (t.status === "handover" && t.handover_pending && !startedHandoverTaskIds.has(t.id)) {
+        triggerBrowserHandover(t, port);
+      }
+    }
+    if (!hasActiveOrHandover && activeBrowserHandovers.size === 0) {
+      stopHandoverWatcher();
+    }
+    return hasActiveOrHandover;
+  } catch {
+    stopHandoverWatcher();
+    return false;
+  }
+}
+
+function startHandoverWatcher(port) {
+  if (chrome.alarms) {
+    chrome.alarms.create(HANDOVER_ALARM, { periodInMinutes: 0.5 });
+  }
+  if (handoverPollTimer) return;
+  handoverPollTimer = setInterval(() => {
+    checkPendingHandovers(port);
+  }, 1000);
+  checkPendingHandovers(port);
+}
+
+function stopHandoverWatcher() {
+  if (handoverPollTimer) {
+    clearInterval(handoverPollTimer);
+    handoverPollTimer = null;
+  }
+  if (chrome.alarms) {
+    chrome.alarms.clear(HANDOVER_ALARM);
+  }
+}
+
 if (typeof chrome !== "undefined" && chrome.runtime) {
   chrome.runtime.onInstalled.addListener(async () => {
     const cur = await chrome.storage.local.get(null);
     if (cur.enabled === undefined) {
       await chrome.storage.local.set(DEFAULT_SETTINGS);
     } else if ((cur.settingsVersion || 0) < SETTINGS_VERSION) {
-      // Migrate existing installs to v0.2.2 defaults: interceptMode="all" & autoStartOnDownload=true
       await chrome.storage.local.set({
         settingsVersion: SETTINGS_VERSION,
-        interceptMode: "all",
-        autoStartOnDownload: true
+        interceptMode: cur.settingsVersion < 2 ? "all" : (cur.interceptMode || "all"),
+        autoStartOnDownload: true,
+        syncToBrowserDownloads: true
       });
     }
     chrome.contextMenus.removeAll(() => {
@@ -182,6 +282,48 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     });
   });
 
+  if (chrome.alarms) {
+    chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name === HANDOVER_ALARM) {
+        checkPendingHandovers();
+      }
+    });
+  }
+
+  chrome.downloads.onChanged.addListener(async (delta) => {
+    const meta = activeBrowserHandovers.get(delta.id);
+    if (!meta || !delta.state || !delta.state.current) return;
+
+    if (delta.state.current === "complete") {
+      activeBrowserHandovers.delete(delta.id);
+      let browserPath = null;
+      try {
+        const found = await chrome.downloads.search({ id: delta.id });
+        if (found && found[0] && found[0].filename) {
+          browserPath = found[0].filename;
+        }
+      } catch {}
+      await fetch(
+        `${endpointOf(meta.port)}/api/tasks/${encodeURIComponent(meta.taskId)}/handover-complete`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ browser_path: browserPath })
+        }
+      ).catch(() => {});
+      startedHandoverTaskIds.delete(meta.taskId);
+      checkPendingHandovers(meta.port);
+    } else if (delta.state.current === "interrupted") {
+      activeBrowserHandovers.delete(delta.id);
+      await fetch(
+        `${endpointOf(meta.port)}/api/tasks/${encodeURIComponent(meta.taskId)}/handover-fallback`,
+        { method: "POST" }
+      ).catch(() => {});
+      startedHandoverTaskIds.delete(meta.taskId);
+      checkPendingHandovers(meta.port);
+    }
+  });
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return false;
     (async () => {
@@ -191,6 +333,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         const resp = await callNativeHost({ action: "start", port });
         sendResponse({ ok: true, resp });
       } else if (msg.type === "STOP_ENGINE") {
+        stopHandoverWatcher();
         try {
           await fetch(`${endpointOf(port)}/api/shutdown`, { method: "POST" });
           sendResponse({ ok: true });
@@ -198,6 +341,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           const resp = await callNativeHost({ action: "stop", port });
           sendResponse({ ok: true, resp });
         }
+      } else if (msg.type === "WATCH_HANDOVER") {
+        startHandoverWatcher(port);
+        sendResponse({ ok: true });
       } else {
         sendResponse({ ok: false, error: "未知消息类型" });
       }
@@ -217,7 +363,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         filename: null,
         referer: tab?.url || info.pageUrl || null,
         threads: settings.threads,
-        port: settings.port
+        port: settings.port,
+        browserHandover: settings.syncToBrowserDownloads !== false
       });
       notify("TurboDL 已开始高速下载", `${task.filename}（最多 ${task.max_threads} 线程）`);
     } catch (err) {
@@ -234,6 +381,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
       return;
     }
+    // CRITICAL: Never intercept TurboDL's own loopback handover stream!
+    if (isLocalhostUrl(targetUrl)) return;
 
     const settings = await getSettings();
     if (!settings.enabled) return;
@@ -270,11 +419,12 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         filename: extractBaseName(item.filename),
         referer: item.referrer || null,
         threads: settings.threads,
-        port: settings.port
+        port: settings.port,
+        browserHandover: settings.syncToBrowserDownloads !== false
       });
       await chrome.downloads.cancel(item.id).catch(() => {});
       await chrome.downloads.erase({ id: item.id }).catch(() => {});
-      notify("TurboDL 已接管高速下载", `${task.filename}（最多 ${task.max_threads} 并发连接）`);
+      notify("TurboDL 已接管高速下载", `${task.filename}（完成后将同步到浏览器下载列表）`);
     } catch (err) {
       console.warn("[TurboDL] 接管失败，回退浏览器下载:", err);
     }
@@ -282,5 +432,5 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { isFreshActiveDownload, matchesDomain };
+  module.exports = { isFreshActiveDownload, matchesDomain, isLocalhostUrl, sanitizeChromeFilename };
 }

@@ -1,9 +1,10 @@
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
 
 const DEFAULTS = {
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
+  syncToBrowserDownloads: true,
   port: 17890,
   interceptMode: "all",
   domains: [
@@ -106,6 +107,7 @@ async function loadExtensionSettings() {
   currentPort = Number(s.port) || 17890;
   document.getElementById("enabled").checked = !!s.enabled;
   document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
+  document.getElementById("syncToBrowserDownloads").checked = s.syncToBrowserDownloads !== false;
   document.getElementById("interceptMode").value = s.interceptMode;
   document.getElementById("domains").value = (s.domains || []).join("\n");
   document.getElementById("extPort").value = currentPort;
@@ -183,7 +185,7 @@ async function refresh() {
       return;
     }
 
-    const stLabel = { queued: "排队", running: "下载中", finished: "已完成", failed: "失败", cancelled: "已取消" };
+    const stLabel = { queued: "排队", running: "下载中", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
     listEl.innerHTML = tasks
       .map((t) => {
         const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
@@ -198,7 +200,7 @@ async function refresh() {
               <div class="actions">
                 ${t.status === "running" || t.status === "queued" ? `<button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
                 ${t.status === "failed" || t.status === "cancelled" ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
-                ${t.status === "finished" ? `<button class="btn-mini" data-act="open" data-id="${t.id}">打开目录</button>` : ""}
+                ${t.status === "finished" ? `<button class="btn-mini" data-act="open-file" data-id="${t.id}">打开</button><button class="btn-mini" data-act="open" data-id="${t.id}">目录</button>` : ""}
                 <button class="btn-mini" data-act="delete" data-id="${t.id}">删除</button>
               </div>
             </div>
@@ -285,15 +287,25 @@ document.getElementById("goBtn").addEventListener("click", async () => {
       await startEngine();
       if (!engineOnline) return;
     }
+    const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
     const res = await fetch(`${endpoint()}/api/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, filename, threads, user_agent: navigator.userAgent })
+      body: JSON.stringify({
+        url,
+        filename,
+        threads,
+        user_agent: navigator.userAgent,
+        browser_handover: syncBrowser
+      })
     });
     if (!res.ok) {
       const e = await res.json().catch(() => ({}));
       showToast(e.error || "创建任务失败", true);
       return;
+    }
+    if (syncBrowser) {
+      sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
     }
     urlInput.value = "";
     nameInput.value = "";
@@ -316,6 +328,7 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   const { id, act } = btn.dataset;
   if (act === "cancel") await fetch(`${endpoint()}/api/tasks/${id}/cancel`, { method: "POST" });
   else if (act === "retry") await fetch(`${endpoint()}/api/tasks/${id}/retry`, { method: "POST" });
+  else if (act === "open-file") await fetch(`${endpoint()}/api/tasks/${id}/open-file`, { method: "POST" });
   else if (act === "open") await fetch(`${endpoint()}/api/tasks/${id}/open-folder`, { method: "POST" });
   else if (act === "delete") await fetch(`${endpoint()}/api/tasks/${id}`, { method: "DELETE" });
   refresh();
@@ -324,6 +337,7 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
 document.getElementById("saveAllBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("enabled").checked;
   const autoStartOnDownload = document.getElementById("autoStartOnDownload").checked;
+  const syncToBrowserDownloads = document.getElementById("syncToBrowserDownloads").checked;
   const interceptMode = document.getElementById("interceptMode").value;
   const domains = document
     .getElementById("domains")
@@ -335,7 +349,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
 
   currentPort = port;
   document.getElementById("manualThreads").value = threads;
-  await chrome.storage.local.set({ settingsVersion: SETTINGS_VERSION, enabled, autoStartOnDownload, interceptMode, domains, port, threads });
+  await chrome.storage.local.set({ settingsVersion: SETTINGS_VERSION, enabled, autoStartOnDownload, syncToBrowserDownloads, interceptMode, domains, port, threads });
 
   if (engineOnline && cachedEngineConfig) {
     const nextCfg = {

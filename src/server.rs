@@ -32,6 +32,13 @@ pub struct CreateTaskPayload {
     pub referer: Option<String>,
     pub cookie: Option<String>,
     pub speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub browser_handover: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct HandoverCompletePayload {
+    pub browser_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +77,10 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
         .route("/api/tasks/:id/cancel", post(cancel_task_handler))
         .route("/api/tasks/:id/retry", post(retry_task_handler))
         .route("/api/tasks/:id/open-folder", post(open_folder_handler))
+        .route("/api/tasks/:id/open-file", post(open_file_handler))
+        .route("/api/tasks/:id/file", get(stream_staged_file_handler))
+        .route("/api/tasks/:id/handover-complete", post(handover_complete_handler))
+        .route("/api/tasks/:id/handover-fallback", post(handover_fallback_handler))
         .route(
             "/api/config",
             get(get_config_handler).post(update_config_handler),
@@ -221,6 +232,7 @@ async fn create_task_handler(
         referer: payload.referer,
         cookie: payload.cookie,
         speed_limit_bps: payload.speed_limit_bps.unwrap_or(cfg.speed_limit_bps),
+        browser_handover: payload.browser_handover,
     };
 
     let snapshot = st.manager.add_task(req);
@@ -255,6 +267,105 @@ async fn open_folder_handler(State(st): State<ServerState>, Path(id): Path<Strin
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
     }
+}
+
+async fn open_file_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.manager.open_file(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn stream_staged_file_handler(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let (path, filename) = match st.manager.begin_handover_stream(&id) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::NOT_FOUND, Json(ApiError { error: e })).into_response();
+        }
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: format!("打开暂存文件失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+
+    // High-throughput 256 KiB loopback stream to browser native download manager
+    let stream = futures_util::stream::unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 256 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+
+    let encoded_name = percent_encode_rfc5987(&filename);
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let disp = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback, encoded_name
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CONTENT_DISPOSITION, disp)
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handover_complete_handler(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+    payload: Option<Json<HandoverCompletePayload>>,
+) -> Response {
+    let browser_path = payload.and_then(|p| p.0.browser_path);
+    match st.manager.complete_handover(&id, browser_path) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn handover_fallback_handler(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    match st.manager.fallback_handover(&id) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+fn percent_encode_rfc5987(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 async fn get_config_handler(State(st): State<ServerState>) -> Json<AppConfig> {
