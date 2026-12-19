@@ -1,11 +1,11 @@
 [package]
 name = "turbo-dl"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "PCL2 ModNet-inspired high-speed multi-connection HTTP/1.1 downloader with Chrome/Edge MV3 extension"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn", "http2", "stream", "gzip", "deflate"] }
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -13,7 +13,14 @@ serde_json = "1"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 dirs = "5"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
