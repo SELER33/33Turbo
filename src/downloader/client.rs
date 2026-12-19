@@ -1,0 +1,348 @@
+use super::storage::percent_decode;
+use crate::config::{resolve_proxy_url, AppConfig};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT};
+use reqwest::{Client, Proxy, StatusCode};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Build an HTTP/1.1-only reqwest client so each concurrent worker opens a real independent TCP/TLS connection.
+/// Using HTTP/2 would multiplex all range requests onto a single TCP stream, defeating mainland China speedup.
+pub fn build_http_client(cfg: &AppConfig) -> Result<Client, String> {
+    build_http_client_inner(cfg, true)
+}
+
+/// Build an ALPN-capable HTTP/2 + HTTP/1.1 fallback client for servers that explicitly reject HTTP/1.1.
+pub fn build_http2_client(cfg: &AppConfig) -> Result<Client, String> {
+    build_http_client_inner(cfg, false)
+}
+
+fn build_http_client_inner(cfg: &AppConfig, http1_only: bool) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .pool_max_idle_per_host(256)
+        .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::limited(10));
+
+    if http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder.http2_adaptive_window(true);
+    }
+
+    if let Some(proxy_url) = resolve_proxy_url(cfg) {
+        let proxy = Proxy::all(&proxy_url)
+            .map_err(|e| format!("无效代理地址 ({}): {}", proxy_url, e))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {}", e))
+}
+
+pub(super) fn version_label(v: reqwest::Version) -> String {
+    match v {
+        reqwest::Version::HTTP_09 => "HTTP/0.9".to_string(),
+        reqwest::Version::HTTP_10 => "HTTP/1.0".to_string(),
+        reqwest::Version::HTTP_11 => "HTTP/1.1".to_string(),
+        reqwest::Version::HTTP_2 => "HTTP/2".to_string(),
+        reqwest::Version::HTTP_3 => "HTTP/3".to_string(),
+        _ => "HTTP".to_string(),
+    }
+}
+
+pub(super) fn is_http2_fallback_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("http2")
+        || low.contains("http/2")
+        || low.contains("h2")
+        || low.contains("alpn")
+        || low.contains("upgrade required")
+        || low.contains("invalid http version")
+        || low.contains("protocol error")
+}
+
+
+/// Probe a replacement URL (e.g. fresh itch.io R2 / GitHub signed URL) using `Range: bytes=0-0`
+/// to verify total file size matches `expected_size` before resuming an existing checkpoint.
+pub async fn probe_replacement_url(
+    cfg: &AppConfig,
+    url: &str,
+    ua: Option<&str>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<String, String> {
+    let client = build_http_client(cfg)?;
+    let mut headers = HeaderMap::new();
+    let effective_ua = ua
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.default_user_agent);
+    if let Ok(v) = HeaderValue::from_str(effective_ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            headers.insert(COOKIE, v);
+        }
+    }
+    headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+    let mut resp = match tokio::time::timeout(
+        Duration::from_secs(12),
+        client.get(url).headers(headers.clone()).send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let detail = format_error_chain(&e);
+            if is_http2_fallback_error(&detail) {
+                let h2_client = build_http2_client(cfg)?;
+                tokio::time::timeout(
+                    Duration::from_secs(12),
+                    h2_client.get(url).headers(headers.clone()).send(),
+                )
+                .await
+                .map_err(|_| "探测新链接超时 (12s)".to_string())?
+                .map_err(|e2| format!("无法连接新链接: {}", format_error_chain(&e2)))?
+            } else {
+                return Err(format!("无法连接新链接: {}", detail));
+            }
+        }
+        Err(_) => return Err("探测新链接超时 (12s)".to_string()),
+    };
+
+    if matches!(
+        resp.status(),
+        StatusCode::UPGRADE_REQUIRED
+            | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+            | StatusCode::BAD_REQUEST
+    ) || (resp.status() == StatusCode::FORBIDDEN && !is_presigned_url_expired(url))
+    {
+        if let Ok(h2_client) = build_http2_client(cfg) {
+            if let Ok(Ok(r2)) = tokio::time::timeout(
+                Duration::from_secs(12),
+                h2_client.get(url).headers(headers).send(),
+            )
+            .await
+            {
+                if r2.status().is_success() {
+                    resp = r2;
+                }
+            }
+        }
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("新链接返回 HTTP 错误 {}", resp.status()));
+    }
+
+    let remote_total = parse_total_from_content_range(
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+    )
+    .or_else(|| {
+        if resp.status() == StatusCode::OK {
+            resp.content_length()
+        } else {
+            None
+        }
+    });
+
+    if let (Some(exp), Some(got)) = (expected_size, remote_total) {
+        if exp != got {
+            return Err(format!(
+                "新链接文件大小（{} B）与原任务（{} B）不一致，为防止文件损坏已拒绝换链",
+                got, exp
+            ));
+        }
+    }
+
+    Ok(resp.url().to_string())
+}
+
+pub(super) fn parse_total_from_content_range(header: Option<&str>) -> Option<u64> {
+    let h = header?;
+    // Format: "bytes 0-0/2755957777"
+    let (_, total_str) = h.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+pub fn should_use_browser_handover(
+    browser_handover: bool,
+    handover_max_bytes: u64,
+    file_size: Option<u64>,
+) -> bool {
+    if !browser_handover {
+        return false;
+    }
+    if handover_max_bytes == 0 {
+        return true;
+    }
+    match file_size {
+        Some(sz) => sz <= handover_max_bytes,
+        None => true,
+    }
+}
+
+pub fn is_presigned_url_expired(url: &str) -> bool {
+    parse_presigned_url_expiry(url)
+        .map(|exp| Instant::now() >= exp)
+        .unwrap_or(false)
+}
+
+/// Probe permanent `original_url` (e.g. GitHub release link) to obtain a freshly signed 302 CDN URL.
+pub(super) async fn refresh_redirected_url(
+    client: &Client,
+    original_url: &str,
+    ua: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<String> {
+    let mut headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            headers.insert(COOKIE, v);
+        }
+    }
+    headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.get(original_url).headers(headers).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let refreshed = resp.url().to_string();
+    if refreshed != original_url {
+        Some(refreshed)
+    } else {
+        None
+    }
+}
+
+/// Parse expiration Instant from common cloud pre-signed URLs:
+/// - AWS S3 / Cloudflare R2 / MinIO: `X-Amz-Date=YYYYMMDDTHHMMSSZ` + `X-Amz-Expires=<secs>`
+/// - Azure Blob SAS (GitHub release-assets): `se=YYYY-MM-DDTHH:MM:SSZ`
+/// - S3v2 / Aliyun OSS / Qiniu: `Expires=<unix_ts>` or `e=<unix_ts>`
+pub(super) fn parse_presigned_url_expiry(url: &str) -> Option<Instant> {
+    let query = url.split('?').nth(1)?;
+    let query = query.split('#').next().unwrap_or(query);
+
+    let mut amz_date: Option<String> = None;
+    let mut amz_expires: Option<u64> = None;
+    let mut unix_expires: Option<u64> = None;
+    let mut azure_se: Option<String> = None;
+
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        let key = k.to_ascii_lowercase();
+        let val = percent_decode(v);
+        match key.as_str() {
+            "x-amz-date" => amz_date = Some(val),
+            "x-amz-expires" => amz_expires = val.parse::<u64>().ok(),
+            "expires" | "e" => {
+                if let Ok(ts) = val.parse::<u64>() {
+                    if ts > 1_600_000_000 {
+                        unix_expires = Some(ts);
+                    }
+                }
+            }
+            "se" => azure_se = Some(val),
+            _ => {}
+        }
+    }
+
+    let expire_unix: u64 = if let (Some(d), Some(ttl)) = (amz_date, amz_expires) {
+        parse_compact_iso8601_utc(&d)?.saturating_add(ttl)
+    } else if let Some(se) = azure_se {
+        parse_extended_iso8601_utc(&se)?
+    } else if let Some(ts) = unix_expires {
+        ts
+    } else {
+        return None;
+    };
+
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let remaining = expire_unix.saturating_sub(now_unix);
+    Some(Instant::now() + Duration::from_secs(remaining))
+}
+
+pub(super) fn parse_compact_iso8601_utc(s: &str) -> Option<u64> {
+    // Format: YYYYMMDDTHHMMSSZ (16 chars)
+    let b = s.as_bytes();
+    if b.len() < 15 || b[8] != b'T' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[4..6].parse().ok()?;
+    let day: u32 = s[6..8].parse().ok()?;
+    let hour: u32 = s[9..11].parse().ok()?;
+    let min: u32 = s[11..13].parse().ok()?;
+    let sec: u32 = s[13..15].parse().ok()?;
+    ymd_hms_to_unix(year, month, day, hour, min, sec)
+}
+
+pub(super) fn parse_extended_iso8601_utc(s: &str) -> Option<u64> {
+    // Format: YYYY-MM-DDTHH:MM:SSZ (at least 19 chars)
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let min: u32 = s[14..16].parse().ok()?;
+    let sec: u32 = s[17..19].parse().ok()?;
+    ymd_hms_to_unix(year, month, day, hour, min, sec)
+}
+
+fn ymd_hms_to_unix(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<u64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86400 + (hour as u64) * 3600 + (min as u64) * 60 + (sec as u64))
+}
+
+pub(super) fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.last().map(|p| p == &s).unwrap_or(false) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}

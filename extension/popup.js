@@ -29,8 +29,48 @@ let openReplaceBoxTaskId = null;
 let taskFilter = "all";
 let taskSearchQuery = "";
 let batchModeOpen = false;
+let cachedAuthToken = "";
 
 const endpoint = () => `http://127.0.0.1:${currentPort}`;
+
+async function getAuthToken(force = false) {
+  if (!force && cachedAuthToken) return cachedAuthToken;
+  if (!force) {
+    try {
+      if (chrome.storage && chrome.storage.session) {
+        const s = await chrome.storage.session.get("engineSessionToken");
+        if (s && s.engineSessionToken) {
+          cachedAuthToken = s.engineSessionToken;
+          return cachedAuthToken;
+        }
+      }
+    } catch {}
+  }
+  try {
+    const resp = await sendBg({ type: "GET_TOKEN", port: currentPort, force });
+    cachedAuthToken = resp.token || "";
+    return cachedAuthToken;
+  } catch {
+    return "";
+  }
+}
+
+async function apiFetch(path, options = {}) {
+  let token = await getAuthToken(false);
+  const doReq = (tok) => {
+    const headers = { ...(options.headers || {}) };
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    return fetch(`${endpoint()}${path}`, { ...options, headers });
+  };
+  let res = await doReq(token);
+  if (res.status === 401) {
+    token = await getAuthToken(true);
+    if (token) {
+      res = await doReq(token);
+    }
+  }
+  return res;
+}
 
 const fmtBytes = (b) => {
   if (!b || b <= 0) return "0 B";
@@ -127,7 +167,7 @@ async function loadExtensionSettings() {
 
 async function loadEngineConfig() {
   try {
-    const cfg = await fetch(`${endpoint()}/api/config`).then((r) => r.json());
+    const cfg = await apiFetch("/api/config").then((r) => (r.ok ? r.json() : Promise.reject()));
     cachedEngineConfig = cfg;
     document.getElementById("cfgDir").value = cfg.download_dir || "";
     document.getElementById("cfgThreads").value = cfg.default_threads || 32;
@@ -252,14 +292,14 @@ async function refresh() {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 900);
-    const healthRes = await fetch(`${endpoint()}/api/health`, { signal: ctrl.signal });
+    const healthRes = await apiFetch("/api/health", { signal: ctrl.signal });
     clearTimeout(timer);
     if (!healthRes.ok) throw new Error("offline");
 
     const wasOffline = !engineOnline;
     const [tasks, stSnap] = await Promise.all([
-      fetch(`${endpoint()}/api/tasks`).then((r) => r.json()),
-      fetch(`${endpoint()}/api/speedtest`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+      apiFetch("/api/tasks").then((r) => r.json()),
+      apiFetch("/api/speedtest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
     ]);
     renderSpeedTest(stSnap);
     const running = tasks.filter((t) => t.status === "running");
@@ -438,7 +478,10 @@ async function startEngine() {
   const errBox = document.getElementById("nativeErrBox");
   errBox.classList.add("hidden");
   try {
-    await sendBg({ type: "START_ENGINE", port: currentPort });
+    const res = await sendBg({ type: "START_ENGINE", port: currentPort });
+    if (res && res.resp && res.resp.token) {
+      cachedAuthToken = res.resp.token;
+    }
     showToast("下载引擎已在后台静默启动（无黑窗）");
   } catch (err) {
     const msg = String(err.message || err);
@@ -457,6 +500,7 @@ async function stopEngine() {
   updateEngineHeaderUI(true);
   try {
     await sendBg({ type: "STOP_ENGINE", port: currentPort });
+    cachedAuthToken = "";
     cachedEngineConfig = null;
     showToast("下载引擎已停止");
   } catch (err) {
@@ -519,7 +563,7 @@ document.getElementById("batchGoBtn").addEventListener("click", async () => {
     }
     const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
     const directOver1GB = document.getElementById("directWriteOver1GB").checked;
-    const res = await fetch(`${endpoint()}/api/tasks/batch`, {
+    const res = await apiFetch("/api/tasks/batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -575,7 +619,7 @@ document.getElementById("goBtn").addEventListener("click", async () => {
     }
     const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
     const directOver1GB = document.getElementById("directWriteOver1GB").checked;
-    const res = await fetch(`${endpoint()}/api/tasks`, {
+    const res = await apiFetch("/api/tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -606,14 +650,14 @@ document.getElementById("goBtn").addEventListener("click", async () => {
 
 document.getElementById("clearFinishedBtn").addEventListener("click", async () => {
   if (!engineOnline) return;
-  await fetch(`${endpoint()}/api/tasks/clear`, { method: "POST" }).catch(() => {});
+  await apiFetch("/api/tasks/clear", { method: "POST" }).catch(() => {});
   refresh();
 });
 
 document.getElementById("speedTestBtn").addEventListener("click", async () => {
   try {
     if (speedTestRunning) {
-      await fetch(`${endpoint()}/api/speedtest/stop`, { method: "POST" });
+      await apiFetch("/api/speedtest/stop", { method: "POST" });
       refresh();
       return;
     }
@@ -622,7 +666,7 @@ document.getElementById("speedTestBtn").addEventListener("click", async () => {
       if (!engineOnline) return;
     }
     speedTestDismissed = false;
-    await fetch(`${endpoint()}/api/speedtest/start`, {
+    await apiFetch("/api/speedtest/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({})
@@ -636,7 +680,7 @@ document.getElementById("speedTestBtn").addEventListener("click", async () => {
 document.getElementById("stCloseBtn").addEventListener("click", async () => {
   speedTestDismissed = true;
   if (speedTestRunning && engineOnline) {
-    await fetch(`${endpoint()}/api/speedtest/stop`, { method: "POST" }).catch(() => {});
+    await apiFetch("/api/speedtest/stop", { method: "POST" }).catch(() => {});
   }
   document.getElementById("speedTestBar").classList.add("hidden");
 });
@@ -668,7 +712,7 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
     const newUrl = input ? input.value.trim() : "";
     if (!newUrl) return;
     try {
-      const res = await fetch(`${endpoint()}/api/tasks/${id}/replace-url`, {
+      const res = await apiFetch(`/api/tasks/${id}/replace-url`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: newUrl, user_agent: navigator.userAgent })
@@ -689,26 +733,26 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   }
   try {
     let res = null;
-    if (act === "pause") res = await fetch(`${endpoint()}/api/tasks/${id}/pause`, { method: "POST" });
+    if (act === "pause") res = await apiFetch(`/api/tasks/${id}/pause`, { method: "POST" });
     else if (act === "start-now") {
-      res = await fetch(`${endpoint()}/api/tasks/${id}/start-now`, { method: "POST" });
+      res = await apiFetch(`/api/tasks/${id}/start-now`, { method: "POST" });
       if (res.ok) showToast("已插队立即开始下载");
     } else if (act === "resume") {
-      res = await fetch(`${endpoint()}/api/tasks/${id}/resume`, { method: "POST" });
+      res = await apiFetch(`/api/tasks/${id}/resume`, { method: "POST" });
       if (res.ok) {
         sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
         showToast("已恢复断点续传");
       }
-    } else if (act === "cancel") res = await fetch(`${endpoint()}/api/tasks/${id}/cancel`, { method: "POST" });
+    } else if (act === "cancel") res = await apiFetch(`/api/tasks/${id}/cancel`, { method: "POST" });
     else if (act === "retry") {
-      res = await fetch(`${endpoint()}/api/tasks/${id}/retry`, { method: "POST" });
+      res = await apiFetch(`/api/tasks/${id}/retry`, { method: "POST" });
       if (res.ok) {
         sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
         showToast("已重新发起下载");
       }
-    } else if (act === "open-file") res = await fetch(`${endpoint()}/api/tasks/${id}/open-file`, { method: "POST" });
-    else if (act === "open") res = await fetch(`${endpoint()}/api/tasks/${id}/open-folder`, { method: "POST" });
-    else if (act === "delete") res = await fetch(`${endpoint()}/api/tasks/${id}`, { method: "DELETE" });
+    } else if (act === "open-file") res = await apiFetch(`/api/tasks/${id}/open-file`, { method: "POST" });
+    else if (act === "open") res = await apiFetch(`/api/tasks/${id}/open-folder`, { method: "POST" });
+    else if (act === "delete") res = await apiFetch(`/api/tasks/${id}`, { method: "DELETE" });
 
     if (res && !res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -758,13 +802,14 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
       proxy_mode: document.getElementById("cfgProxyMode").value,
       custom_proxy: document.getElementById("cfgCustomProxy").value.trim()
     };
-    const res = await fetch(`${endpoint()}/api/config`, {
+    const res = await apiFetch("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(nextCfg)
     });
     if (!res.ok) {
-      showToast("扩展设置已保存，但引擎配置保存失败", true);
+      const e = await res.json().catch(() => ({}));
+      showToast(e.error || "扩展设置已保存，但引擎配置保存失败", true);
       return;
     }
     cachedEngineConfig = await res.json();

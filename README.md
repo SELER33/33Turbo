@@ -1,6 +1,6 @@
 # ⚡ TurboDL
 
-一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件可移植下载器**（仅约 **3.89 MB**，零运行库依赖，无 cmd 黑窗）。
+一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件可移植下载器**（单文件仅约 **3.0 MB**，零运行库依赖，无 cmd 黑窗）。
 
 针对大陆网络环境下直连/加速下载 **GitHub Release** 等跨境大文件比浏览器慢一个数量级的痛点，TurboDL 复刻并增强了 PCL2 `ModNet` 的核心多线程调度算法，并将全部可视化操作集中在浏览器扩展小窗口内。
 
@@ -8,33 +8,53 @@
 
 ## 为什么比浏览器原生下载快一个数量级？
 
-1. **强制 HTTP/1.1 真多连接（核心关键）**
+1. **优先 HTTP/1.1 真多连接 + HTTP/2 自动回退**
    - 浏览器下载 `*.githubusercontent.com` 时默认走 HTTP/2，会把同域名请求折叠复用到 **1 条 TCP 连接**上；在大陆跨境高 RTT + 丢包/单流 QoS 限速环境下，单条 TCP 拥塞窗口极易暴跌。
-   - TurboDL 显式启用 `.http1_only()` + `pool_max_idle_per_host(256)`，实打实并行建立最高 **64 条独立 TCP/TLS 连接**，聚合带宽对抗单流限速与丢包。
+   - TurboDL 默认启用 `.http1_only()` + `pool_max_idle_per_host(256)`，实打实并行建立最高 **64 条独立 TCP/TLS 连接**聚合带宽；遇到明确要求 HTTP/2 的少数站点（如 `426`/`505`/协议拒绝）时，自动通过 Windows SChannel ALPN 回退至 HTTP/2。
 2. **302 最终 CDN 地址缓存**
    - 首线程不带 `Range` 直接 `GET` 探测文件大小，自动将 302 跳转后的真实 CDN 链接（如 `release-assets.githubusercontent.com`）缓存给所有后续分片线程直连，避免反复握手易阻断的 `github.com` 入口。
 3. **动态 40% 尾部窃取 + 自适应扩容**
    - 维护按起始偏移有序的分片链表：当全局速度低于历史均速 85% 且握手队列未拥堵时，自动寻找剩余量最大（最慢）的线程，从其尾部切走 **40%**（最小片 `256 KiB`）交给新连接，避免“99% 长尾卡死”。
 4. **激进的慢连接熔断与断点接力**
    - `6s~25s` 自适应首包超时 + 传输中瞬时速度 `< 1 KB/s` 立即主动断开慢连接，50ms 内在精确已下载偏移处拉起新连接接力。
-5. **相比传统分片下载器的增强**
-   - **随机偏移直写单文件**：在 Windows 上使用 `FileExt::seek_write` 直接并发写入同一 `.turbodl` 临时文件，完成后等待全部句柄释放再原子重命名，不占双倍磁盘空间，无 2 GiB 分片合并内存溢出风险；
-   - **Windows 原生 TLS（SChannel）**：自动信任 Windows 系统根证书存储，完美兼容 Watt Toolkit（Steam++）等本地 HTTPS 加速工具。
+5. **随机偏移直写单文件 + Windows 原生 TLS（SChannel）**
+   - 在 Windows 上使用 `FileExt::seek_write` 直接并发写入同一 `.turbodl` 临时文件，无 2 GiB 分片合并内存溢出风险；
+   - 自动信任 Windows 系统根证书存储，完美兼容 Watt Toolkit（Steam++）等本地 HTTPS 加速工具。
 
 ---
 
 ## 核心特性
 
-- **单文件便携**：所有浏览器扩展文件通过 `include_bytes!` 编译进单个 `turbo-dl.exe`，复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
-- **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，**全程不弹 cmd 黑窗**；也支持拦截下载时自动静默唤醒引擎。
-- **全部界面集中在浏览器扩展小窗口**：实时彩色多分片进度条、速度/线程监控、手动新建任务、保存目录、并发数（1–64）、限速、代理模式（跟随 Windows 系统代理 / 直连 / 自定义）与接管域名白名单全部集成在扩展弹窗内。
+- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `turbo-dl.exe`（约 **3.0 MB**），复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
+- **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，支持探测到下载时自动唤醒。
+- **跨重启持久化断点续传 + 过期链接换链续传**：
+  - 每 2 秒及暂停/失败/系统关机（`WM_ENDSESSION`）时原子落盘断点至 `~/.turbo-dl/checkpoints/*.json`，引擎重启后自动恢复并执行 64 KiB 安全回退与 `Content-Range` 大小校验；
+  - 限时预签名链接过期后支持一键 **「🔄 换链续传」**（自动打开原网页捕获新链接）或手动 **「贴新链」** 接着原断点继续下载。
+- **可控 1 GB 回环 / 直落磁盘**：支持切换将已完成文件同步进浏览器原生 `Ctrl+J` 下载列表，默认 `≤ 1 GB` 同步到浏览器、`> 1 GB` 直接落盘，避免大文件双倍磁盘占用。
+- **队列并发、批量导入、历史检索与磁盘预检**：支持最大同时下载任务数（1–10）排队与插队、多行/通配符（`part_[01-10].zip`）批量入队、300 条持久化历史筛选搜索、Windows `GetDiskFreeSpaceExW` 空间预检，以及弹窗内置无落盘多连接下载测速。
+
+---
+
+## 安全设计与权限说明
+
+- **本地 API 三层防护（v0.4.1+）**：
+  1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许固定扩展 ID（`cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
+  2. **严格 `Host` 与 `Origin` 校验**：精确校验 `Host` 必须为 `127.0.0.1:<port>` / `localhost:<port>`（阻断 DNS Rebinding）；精确比对 `Origin` 必须等于本扩展 ID（阻断 `localhost.evil.com` 等前缀绕过）。
+  3. **路径护栏 & 可执行文件保护**：任务 `save_dir` 限制在已配置的默认下载目录内并禁止 `..` 路径穿越；全局配置禁止设置为 Windows 系统/程序/自启动目录；点击打开 `.exe/.msi/.bat/.ps1/.lnk` 等高危可执行文件时自动降级为资源管理器定位，绝不静默执行；浏览器回环流使用单次有效、短时过期的随机 `handover_token`。
+- **扩展权限透明说明**：为支持全站大文件接管时透传登录态（如 GitHub 私有仓库、itch.io 付费包等），扩展申请了 `<all_urls>` 与 `cookies` 权限。Cookie 仅在接管下载瞬间透传给本地 `127.0.0.1` 引擎，**绝不写入断点文件、历史记录或日志文件，也不会上传至任何第三方服务器**。
+- **校验与签名说明**：每个 Release 均附带 `SHA256SUMS.txt` 校验和文件及 GitHub Actions SLSA 构建溯源证明（CI 依赖均固定至 40 位 Commit SHA）。本项目为个人开源项目，未购买商业 Authenticode 代码签名证书；如遇 Windows SmartScreen 提示，可核对 `SHA256SUMS.txt` 或自行从源码执行 `cargo build --release` 构建。
 
 ---
 
 ## 快速开始（单文件免编译）
 
-### 1. 获取 `turbo-dl.exe`
-从本仓库 [Releases](../../releases) 下载单个 `turbo-dl.exe`（约 3.89 MB），放到任意常用目录（或 U 盘）中。
+### 1. 获取 `turbo-dl.exe` 并核验校验和
+从本仓库 [Releases](../../releases) 下载 `turbo-dl.exe`（约 **3.0 MB**）与 `SHA256SUMS.txt`，放到任意常用目录（或 U 盘）中。可用 PowerShell 校验完整性：
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\turbo-dl.exe
+Get-Content .\SHA256SUMS.txt
+```
 
 ### 2. 双击 `turbo-dl.exe`（一次性便携安装）
 双击后**不会弹出黑窗**，程序会自动完成：
@@ -49,14 +69,14 @@
 1. 打开 `edge://extensions` 或 `chrome://extensions`；
 2. 开启右上角 **开发者模式**；
 3. 点击 **加载已解压的扩展程序** → `Ctrl+V` 粘贴剪贴板中的扩展路径并确认；
-4. 点击工具栏 **⚡ TurboDL** 图标即可看到引擎 **运行中**，之后点击 GitHub Release 链接将自动高速接管（本地引擎未启动时亦可自动唤醒，或回退浏览器原生下载）。
+4. 点击工具栏 **⚡ TurboDL** 图标即可看到引擎 **运行中**。
 
 ---
 
 ## 从源码构建与命令行模式
 
 ```powershell
-# 运行全部单元测试（302 + Range 40% 分片 / Native Messaging 编解码 / 内嵌扩展提取）
+# 运行全部单元测试与安全集成测试
 cargo test
 
 # 编译单文件可移植 Release 版本
@@ -83,14 +103,22 @@ cargo build --release
 ```text
 turbo-dl/
 ├── Cargo.toml
-├── .github/workflows/release.yml  # Tag 推送自动编译并发布 Release
+├── .github/workflows/release.yml  # 固定 SHA 的 CI 自动构建、SHA256 与 SLSA 溯源发布
 ├── src/
 │   ├── main.rs                    # 无黑窗入口、Native Host 路由、CLI 子命令
 │   ├── config.rs                  # 配置持久化 (~/.turbo-dl/config.json) 与 Windows 系统代理读取
-│   ├── downloader.rs              # HTTP/1.1 强制多连接 + 302 缓存 + 40% 窃取 + 慢流熔断 + seek_write
-│   ├── manager.rs                 # 任务生命周期管理、取消、重试与打开目录
-│   ├── server.rs                  # 本地 127.0.0.1 Axum RPC API 与优雅关闭
-│   ├── native_host.rs             # Chrome/Edge Native Messaging 协议与无黑窗脱离拉起
+│   ├── security.rs                # Bearer Token、常量时间校验、Host/Origin 防护、路径护栏与锁恢复
+│   ├── downloader/
+│   │   ├── mod.rs                 # 核心调度主循环（40% 窃取、断点定时落盘、H2 自动切换）
+│   │   ├── types.rs               # 请求、进度快照、断点、分片与限速器定义
+│   │   ├── client.rs              # HTTP/1.1 & ALPN HTTP/2 客户端、预签名过期解析与换链探测
+│   │   ├── storage.rs             # 磁盘空间预检、原子断点持久化、崩溃回退与 seek_write
+│   │   ├── worker.rs              # 单分片下载协程、403/慢连接熔断与零字节回收
+│   │   └── tests.rs               # 下载器单元与集成测试
+│   ├── manager.rs                 # 任务队列并发调度、历史持久化、单次 Handover Token 与安全打开
+│   ├── server.rs                  # 本地 127.0.0.1 Axum RPC API、三层安全中间件与安全测试
+│   ├── speedtest.rs               # 无落盘多连接实时下载测速
+│   ├── native_host.rs             # Chrome/Edge Native Messaging 协议与会话令牌安全下发
 │   └── portable.rs                # 内嵌扩展自解压、剪贴板/引导弹窗与一键卸载
 └── extension/                     # Chrome / Edge MV3 浏览器扩展（编译时内嵌进 exe）
     ├── manifest.json

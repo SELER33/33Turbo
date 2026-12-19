@@ -1,0 +1,744 @@
+mod client;
+mod storage;
+mod types;
+mod worker;
+#[cfg(test)]
+mod tests;
+
+pub use client::{
+    build_http2_client, build_http_client, is_presigned_url_expired, probe_replacement_url,
+    should_use_browser_handover,
+};
+pub use storage::{
+    apply_crash_rollback, check_disk_space, checkpoint_file_path,
+    checkpoints_dir, delete_checkpoint_disk, infer_filename_from_url,
+    sanitize_filename, save_checkpoint_disk,
+};
+pub(crate) use storage::unique_target_path;
+pub use types::{
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
+    SegmentState, TaskStatus,
+};
+
+use crate::config::AppConfig;
+use crate::security::lock_or_recover;
+use client::parse_presigned_url_expiry;
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use storage::{append_log, cleanup_temp_file, finalize_file, weighted_speed};
+use tokio::sync::watch;
+use types::{Segment, SharedTask, SpeedLimiter};
+use worker::spawn_worker;
+
+/// PCL2 ModNet minimum split chunk size (256 KiB).
+pub const MIN_SPLIT_SIZE: u64 = 256 * 1024;
+/// Initial adaptive speed threshold (256 KiB/s), dynamically raised to 85% of recent average.
+const INITIAL_SPEED_LOW: u64 = 256 * 1024;
+/// Base connect/header timeout (6s) and max adaptive timeout (25s), matching PCL2 ModNet.
+pub(super) const BASE_CONNECT_TIMEOUT_MS: u64 = 6_000;
+pub(super) const MAX_CONNECT_TIMEOUT_MS: u64 = 25_000;
+/// Chunk read stall timeout (6s normal, 30s when URL expired/split-locked) & slow-stream circuit breaker.
+pub(super) const CHUNK_READ_TIMEOUT_MS: u64 = 6_000;
+pub(super) const LOCKED_CHUNK_READ_TIMEOUT_MS: u64 = 30_000;
+pub(super) const SLOW_CIRCUIT_MIN_MS: u64 = 1_500;
+/// Stop creating new splits 8 seconds before a known pre-signed URL expiry.
+const EXPIRY_SPLIT_MARGIN_SECS: u64 = 8;
+/// Per-segment max retry count & initial probe max retries (prevents infinite tight retry storms).
+const MAX_SEGMENT_RETRIES: u32 = 6;
+const MAX_INITIAL_PROBE_FAILS: usize = 5;
+
+/// Default handover size threshold: 1 GiB (files > 1 GiB write directly to target dir when enabled).
+pub const DEFAULT_HANDOVER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Crash-recovery rollback window per incomplete segment (64 KiB) to guard against unflushed OS page cache.
+pub(super) const CRASH_ROLLBACK_BYTES: u64 = 64 * 1024;
+
+pub async fn run_download(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+) -> Result<DownloadOutcome, String> {
+    let mut active_client = build_http_client(&cfg)?;
+    let download_started_at = Instant::now();
+    let max_threads = req.max_threads.clamp(1, 64);
+    let ua = req
+        .user_agent
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.default_user_agent.clone());
+    let limiter = Arc::new(SpeedLimiter::new(if req.speed_limit_bps > 0 {
+        req.speed_limit_bps
+    } else {
+        cfg.speed_limit_bps
+    }));
+
+    let original_url = req
+        .original_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| req.url.clone());
+
+    let created_at = lock_or_recover(&snapshot_lock).created_at;
+    let (shared, spawn_initial_seg0) = if let Some(cp) = resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some()) {
+        // Resume from existing paused/failed checkpoint without losing already-written bytes!
+        let existing_len = fs::metadata(&cp.temp_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(total) = cp.total_size {
+            check_disk_space(&cp.save_dir, total, existing_len, false)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&cp.temp_path)
+            .map_err(|e| format!("无法重新打开断点缓存文件: {}", e))?;
+        let mut next_id = 0usize;
+        let mut restored_segs = Vec::with_capacity(cp.segments.len());
+        for sv in cp.segments {
+            next_id = next_id.max(sv.id + 1);
+            let seg_state = if sv.state == SegmentState::Finished {
+                SegmentState::Finished
+            } else {
+                SegmentState::Error
+            };
+            restored_segs.push(Segment {
+                id: sv.id,
+                start: sv.start,
+                done: sv.done,
+                state: seg_state,
+                fail_count: 0,
+                next_retry_at: None,
+                generation: 0,
+            });
+        }
+        let exp = parse_presigned_url_expiry(&cp.effective_url);
+        let use_ho = should_use_browser_handover(
+            cp.browser_handover,
+            cp.handover_max_bytes,
+            cp.total_size,
+        ) && cp
+            .final_path
+            .to_string_lossy()
+            .contains(".turbodl-staging");
+        let st = SharedTask {
+            original_url,
+            effective_url: cp.effective_url,
+            url_expires_at: exp,
+            split_locked: false,
+            split_cooldown_until: None,
+            last_url_refresh_at: None,
+            total_size: cp.total_size,
+            supports_range: cp.supports_range,
+            use_handover: use_ho,
+            http2_fallback: false,
+            request_http2_fallback: false,
+            negotiated_protocol: None,
+            etag: cp.etag,
+            last_modified: cp.last_modified,
+            downloaded: cp.downloaded,
+            segments: restored_segs,
+            next_segment_id: next_id.max(1),
+            active_workers: 0,
+            connect_total_ms: 0,
+            connect_count: 0,
+            consecutive_failures: 0,
+            total_failures: 0,
+            last_error: None,
+            fatal_error: None,
+            file: Some(Arc::new(file)),
+            temp_path: Some(cp.temp_path),
+            final_path: Some(cp.final_path),
+            filename: cp.filename,
+            unknown_size_done: false,
+        };
+        (Arc::new(Mutex::new(st)), false)
+    } else {
+        let initial_name = req
+            .filename
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_filename_from_url(&req.url));
+        let initial_expiry = parse_presigned_url_expiry(&req.url);
+        let st = SharedTask {
+            original_url,
+            effective_url: req.url.clone(),
+            url_expires_at: initial_expiry,
+            split_locked: false,
+            split_cooldown_until: None,
+            last_url_refresh_at: None,
+            total_size: None,
+            supports_range: None,
+            use_handover: req.browser_handover,
+            http2_fallback: false,
+            request_http2_fallback: false,
+            negotiated_protocol: None,
+            etag: None,
+            last_modified: None,
+            downloaded: 0,
+            segments: vec![Segment {
+                id: 0,
+                start: 0,
+                done: 0,
+                state: SegmentState::Pending,
+                fail_count: 0,
+                next_retry_at: None,
+                generation: 0,
+            }],
+            next_segment_id: 1,
+            active_workers: 0,
+            connect_total_ms: 0,
+            connect_count: 0,
+            consecutive_failures: 0,
+            total_failures: 0,
+            last_error: None,
+            fatal_error: None,
+            file: None,
+            temp_path: None,
+            final_path: None,
+            filename: initial_name,
+            unknown_size_done: false,
+        };
+        (Arc::new(Mutex::new(st)), true)
+    };
+
+    {
+        let mut snap = lock_or_recover(&snapshot_lock);
+        snap.status = TaskStatus::Running;
+        snap.error = None;
+        snap.url_expired = false;
+    }
+
+    if spawn_initial_seg0 {
+        // Spawn initial segment 0 worker (plain GET, no Range header — discovers Content-Length & 302 final URL).
+        spawn_worker(
+            0,
+            0,
+            true,
+            active_client.clone(),
+            req.clone(),
+            ua.clone(),
+            shared.clone(),
+            limiter.clone(),
+            ctrl_rx.clone(),
+        );
+    }
+
+    // PCL2-style scheduler loop (50ms tick) + weighted moving average speed & periodic checkpoint persistence.
+    let mut last_tick = Instant::now();
+    let mut last_checkpoint_save = Instant::now();
+    let mut last_downloaded: u64 = lock_or_recover(&shared).downloaded;
+    let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
+    let mut speed_limit_low: u64 = INITIAL_SPEED_LOW;
+    let mut last_split_spawn_at: Option<Instant> = None;
+    let max_failures = (max_threads * 2).max(12);
+
+    let build_checkpoint = |st: &SharedTask| -> Option<ResumeCheckpoint> {
+        let temp_path = st.temp_path.clone()?;
+        let final_path = st.final_path.clone()?;
+        if st.total_size.is_none() || st.supports_range == Some(false) {
+            return None;
+        }
+        Some(ResumeCheckpoint {
+            task_id: task_id.clone(),
+            url: req.url.clone(),
+            original_url: req.original_url.clone(),
+            effective_url: st.effective_url.clone(),
+            referer: req.referer.clone(),
+            user_agent: req.user_agent.clone(),
+            save_dir: req.save_dir.clone(),
+            total_size: st.total_size,
+            supports_range: st.supports_range,
+            downloaded: st.downloaded,
+            max_threads,
+            speed_limit_bps: req.speed_limit_bps,
+            browser_handover: req.browser_handover,
+            handover_max_bytes: req.handover_max_bytes,
+            etag: st.etag.clone(),
+            last_modified: st.last_modified.clone(),
+            created_at,
+            filename: st.filename.clone(),
+            temp_path,
+            final_path,
+            segments: st.to_segment_views(),
+        })
+    };
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let ctrl = *ctrl_rx.borrow();
+        if ctrl == ControlSignal::Cancel {
+            cleanup_temp_file(&shared);
+            delete_checkpoint_disk(&task_id);
+            let mut snap = lock_or_recover(&snapshot_lock);
+            snap.status = TaskStatus::Cancelled;
+            snap.resumable = false;
+            snap.active_threads = 0;
+            snap.speed_bps = 0;
+            return Err("下载已取消".to_string());
+        }
+        if ctrl == ControlSignal::Pause {
+            let wait_start = Instant::now();
+            while lock_or_recover(&shared).active_workers > 0
+                && wait_start.elapsed() < Duration::from_secs(3)
+            {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let cp_opt = {
+                let mut st = lock_or_recover(&shared);
+                if let Some(f) = st.file.take() {
+                    let _ = f.sync_data();
+                    drop(f);
+                }
+                build_checkpoint(&st)
+            };
+            if let Some(ref cp) = cp_opt {
+                save_checkpoint_disk(cp);
+            }
+            {
+                let st = lock_or_recover(&shared);
+                let mut snap = lock_or_recover(&snapshot_lock);
+                snap.status = TaskStatus::Paused;
+                snap.resumable = cp_opt.is_some();
+                snap.active_threads = 0;
+                snap.speed_bps = 0;
+                snap.downloaded = st.downloaded;
+                snap.total_size = st.total_size;
+                snap.segments = st.to_segment_views();
+            }
+            return match cp_opt {
+                Some(cp) => Ok(DownloadOutcome::Paused(cp)),
+                None => Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                    task_id: task_id.clone(),
+                    url: req.url.clone(),
+                    original_url: req.original_url.clone(),
+                    effective_url: req.url.clone(),
+                    referer: req.referer.clone(),
+                    user_agent: req.user_agent.clone(),
+                    save_dir: req.save_dir.clone(),
+                    total_size: None,
+                    supports_range: None,
+                    downloaded: 0,
+                    max_threads,
+                    speed_limit_bps: req.speed_limit_bps,
+                    browser_handover: req.browser_handover,
+                    handover_max_bytes: req.handover_max_bytes,
+                    etag: None,
+                    last_modified: None,
+                    created_at,
+                    filename: lock_or_recover(&snapshot_lock).filename.clone(),
+                    temp_path: PathBuf::new(),
+                    final_path: PathBuf::new(),
+                    segments: Vec::new(),
+                })),
+            };
+        }
+
+        // Periodically persist crash-proof checkpoint every 2 seconds while running
+        if last_checkpoint_save.elapsed() >= Duration::from_secs(2) {
+            last_checkpoint_save = Instant::now();
+            let cp_snap = {
+                let st = lock_or_recover(&shared);
+                if st.downloaded > 0 {
+                    build_checkpoint(&st)
+                } else {
+                    None
+                }
+            };
+            if let Some(cp) = cp_snap {
+                save_checkpoint_disk(&cp);
+            }
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f64();
+        let current_speed = {
+            let st = lock_or_recover(&shared);
+            if dt >= 0.15 {
+                let delta = st.downloaded.saturating_sub(last_downloaded);
+                let inst_speed = ((delta as f64) / dt).round() as u64;
+                last_downloaded = st.downloaded;
+                last_tick = now;
+                speed_samples.push_front(inst_speed);
+                if speed_samples.len() > 30 {
+                    speed_samples.pop_back();
+                }
+                // Raise adaptive low-speed watermark to 85% of recent 10-sample average (PCL2 algorithm).
+                if speed_samples.len() >= 10 {
+                    let avg10: u64 = speed_samples.iter().take(10).sum::<u64>() / 10;
+                    let candidate = ((avg10 as f64) * 0.85).round() as u64;
+                    if candidate > speed_limit_low {
+                        speed_limit_low = candidate;
+                    }
+                }
+            }
+            weighted_speed(&speed_samples)
+        };
+
+        // Switch to ALPN HTTP/2 client if HTTP/1.1 initial probe was rejected by an H2-required server.
+        let need_h2_switch = {
+            let mut st = lock_or_recover(&shared);
+            if st.request_http2_fallback {
+                st.request_http2_fallback = false;
+                true
+            } else {
+                false
+            }
+        };
+        if need_h2_switch {
+            if let Ok(h2c) = build_http2_client(&cfg) {
+                active_client = h2c;
+                append_log(&format!(
+                    "[{}] switched active client to ALPN HTTP/2 fallback",
+                    task_id
+                ));
+            }
+        }
+
+        // Sync UI/API snapshot & evaluate scheduling decisions under lock.
+        let mut to_spawn: Vec<(usize, u64, bool)> = Vec::new();
+        let outcome: Option<Result<PathBuf, String>> = {
+            let mut st = lock_or_recover(&shared);
+
+            // Update snapshot
+            {
+                let mut snap = lock_or_recover(&snapshot_lock);
+                snap.effective_url = st.effective_url.clone();
+                snap.filename = st.filename.clone();
+                if let Some(ref fp) = st.final_path {
+                    snap.save_path = fp.to_string_lossy().to_string();
+                }
+                snap.total_size = st.total_size;
+                snap.downloaded = st.downloaded;
+                snap.speed_bps = current_speed;
+                snap.active_threads = st.active_workers;
+                snap.supports_range = st.supports_range;
+                snap.protocol = st.negotiated_protocol.clone();
+                snap.segments = st.to_segment_views();
+            }
+
+            if let Some(err) = st.fatal_error.clone() {
+                Some(Err(err))
+            } else if st.is_complete() {
+                if st.active_workers == 0 {
+                    let final_path = st.final_path.clone();
+                    let temp_path = st.temp_path.clone();
+                    if let Some(f) = st.file.take() {
+                        let _ = f.sync_data();
+                        drop(f);
+                    }
+                    if let (Some(tmp), Some(fin)) = (temp_path, final_path) {
+                        Some(finalize_file(&tmp, &fin))
+                    } else {
+                        Some(Err("未能创建目标文件".to_string()))
+                    }
+                } else {
+                    // Wait for all worker tasks to drop their cloned Arc<File> before renaming on Windows.
+                    None
+                }
+            } else if (st.file.is_none()
+                && st.consecutive_failures >= MAX_INITIAL_PROBE_FAILS
+                && st.active_workers == 0)
+                || (st.consecutive_failures >= max_failures && st.active_workers == 0)
+                || (st
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.state == SegmentState::Error && st.segment_undone(i) > 0 && s.fail_count >= MAX_SEGMENT_RETRIES)
+                    && st.active_workers == 0)
+            {
+                let detail = st
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("未知网络错误");
+                Some(Err(format!(
+                    "重试 {} 次后仍失败，最后错误: {}",
+                    st.total_failures.max(st.consecutive_failures).max(1),
+                    detail
+                )))
+            } else {
+                // Only schedule extra/recovery workers after initial metadata (file + total_size or retry of seg 0) is ready.
+                let has_metadata = st.file.is_some();
+
+                if !has_metadata {
+                    // Initial probe failed — retry segment 0 after backoff if no worker is running
+                    if st.active_workers == 0 {
+                        if let Some(seg0) = st.segments.get_mut(0) {
+                            let ready = seg0
+                                .next_retry_at
+                                .map(|t| now >= t)
+                                .unwrap_or(true);
+                            if seg0.state == SegmentState::Error
+                                && seg0.fail_count < MAX_SEGMENT_RETRIES
+                                && ready
+                            {
+                                seg0.generation += 1;
+                                seg0.state = SegmentState::Pending;
+                                seg0.next_retry_at = None;
+                                to_spawn.push((seg0.id, seg0.generation, true));
+                            }
+                        }
+                    }
+                } else {
+                    // 1) Priority 1: Resume any errored segment with undone > 0 (respecting exponential backoff & retry cap)
+                    let mut idx = 0;
+                    while idx < st.segments.len() && st.active_workers + to_spawn.len() < max_threads
+                    {
+                        let retry_ready = st.segments[idx]
+                            .next_retry_at
+                            .map(|t| now >= t)
+                            .unwrap_or(true);
+                        if st.segments[idx].state == SegmentState::Error
+                            && st.segment_undone(idx) > 0
+                            && st.segments[idx].fail_count < MAX_SEGMENT_RETRIES
+                            && retry_ready
+                        {
+                            if st.segments[idx].done == 0 {
+                                let is_first = st.segments[idx].start == 0 && st.total_size.is_none();
+                                st.segments[idx].generation += 1;
+                                st.segments[idx].state = SegmentState::Pending;
+                                st.segments[idx].next_retry_at = None;
+                                to_spawn.push((
+                                    st.segments[idx].id,
+                                    st.segments[idx].generation,
+                                    is_first,
+                                ));
+                            } else {
+                                // Freeze downloaded prefix as Finished and spawn a fresh segment at exact resume offset.
+                                let resume_start = st.segments[idx].start + st.segments[idx].done;
+                                let prev_fails = st.segments[idx].fail_count;
+                                st.segments[idx].state = SegmentState::Finished;
+                                st.segments[idx].next_retry_at = None;
+                                let new_id = st.next_segment_id;
+                                st.next_segment_id += 1;
+                                st.segments.insert(
+                                    idx + 1,
+                                    Segment {
+                                        id: new_id,
+                                        start: resume_start,
+                                        done: 0,
+                                        state: SegmentState::Pending,
+                                        fail_count: prev_fails,
+                                        next_retry_at: None,
+                                        generation: 0,
+                                    },
+                                );
+                                to_spawn.push((new_id, 0, false));
+                                idx += 1;
+                            }
+                        }
+                        idx += 1;
+                    }
+
+                    // 2) Priority 2: PCL2 adaptive 40% tail work-stealing (frozen once pre-signed URL nears expiry or hits 403)
+                    let near_expiry = st
+                        .url_expires_at
+                        .map(|exp| {
+                            now + Duration::from_secs(EXPIRY_SPLIT_MARGIN_SECS) >= exp
+                        })
+                        .unwrap_or(false);
+                    if near_expiry && !st.split_locked {
+                        st.split_locked = true;
+                        append_log(&format!(
+                            "[{}] pre-signed URL near expiry; locking new splits to protect {} active workers",
+                            task_id, st.active_workers
+                        ));
+                    }
+
+                    let cooled_from_split_err = st
+                        .split_cooldown_until
+                        .map(|t| now >= t)
+                        .unwrap_or(true);
+                    let pace_ok = last_split_spawn_at
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(100))
+                        .unwrap_or(true);
+
+                    let can_split = !st.split_locked
+                        && cooled_from_split_err
+                        && pace_ok
+                        && st.supports_range != Some(false)
+                        && st.total_size.map(|t| t >= MIN_SPLIT_SIZE).unwrap_or(false)
+                        && (st.active_workers + to_spawn.len()) < max_threads;
+
+                    if can_split {
+                        let connecting = st
+                            .segments
+                            .iter()
+                            .filter(|s| {
+                                matches!(s.state, SegmentState::Pending | SegmentState::Connecting)
+                            })
+                            .count();
+                        let downloading = st
+                            .segments
+                            .iter()
+                            .filter(|s| s.state == SegmentState::Downloading)
+                            .count();
+
+                        // If URL is a short-lived pre-signed link (<= 15 min remaining), ramp up smoothly before it expires!
+                        let eager_ramp = st
+                            .url_expires_at
+                            .map(|exp| exp.saturating_duration_since(now) <= Duration::from_secs(900))
+                            .unwrap_or(false);
+
+                        // Limit concurrent in-flight TLS handshakes to <= 4 to prevent Cloudflare R2 / CDN handshake resets!
+                        let should_ramp = (eager_ramp || downloading <= 1 || current_speed < speed_limit_low)
+                            && connecting < 4
+                            && connecting <= downloading.max(2);
+
+                        if should_ramp {
+                            let mut best: Option<(usize, u64)> = None;
+                            for i in 0..st.segments.len() {
+                                if matches!(
+                                    st.segments[i].state,
+                                    SegmentState::Downloading
+                                        | SegmentState::Connecting
+                                        | SegmentState::Pending
+                                ) {
+                                    let undone = st.segment_undone(i);
+                                    if undone >= MIN_SPLIT_SIZE
+                                        && best.map(|(_, b)| undone > b).unwrap_or(true)
+                                    {
+                                        best = Some((i, undone));
+                                    }
+                                }
+                            }
+
+                            if let Some((best_idx, undone)) = best {
+                                let end = st.segment_end(best_idx);
+                                let steal = ((undone as f64) * 0.4)
+                                    .round()
+                                    .clamp(1.0, (undone - 1) as f64)
+                                    as u64;
+                                let split_start = end + 1 - steal;
+                                let seg_pos =
+                                    st.segments[best_idx].start + st.segments[best_idx].done;
+                                if split_start > seg_pos && split_start <= end {
+                                    let new_id = st.next_segment_id;
+                                    st.next_segment_id += 1;
+                                    st.segments.insert(
+                                        best_idx + 1,
+                                        Segment {
+                                            id: new_id,
+                                            start: split_start,
+                                            done: 0,
+                                            state: SegmentState::Pending,
+                                            fail_count: 0,
+                                            next_retry_at: None,
+                                            generation: 0,
+                                        },
+                                    );
+                                    to_spawn.push((new_id, 0, false));
+                                    last_split_spawn_at = Some(now);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        };
+
+        if let Some(res) = outcome {
+            match res {
+                Ok(final_path) => {
+                    delete_checkpoint_disk(&task_id);
+                    let used_handover = lock_or_recover(&shared).use_handover;
+                    let mut snap = lock_or_recover(&snapshot_lock);
+                    let path_str = final_path.to_string_lossy().to_string();
+                    if used_handover {
+                        snap.status = TaskStatus::Handover;
+                        snap.handover_pending = true;
+                        snap.staging_path = Some(path_str.clone());
+                    } else {
+                        snap.status = TaskStatus::Finished;
+                        snap.handover_pending = false;
+                        snap.staging_path = None;
+                    }
+                    let finished_ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let elapsed_secs = download_started_at.elapsed().as_secs_f64().max(0.05);
+                    snap.resumable = false;
+                    snap.save_path = path_str;
+                    snap.active_threads = 0;
+                    snap.speed_bps = 0;
+                    let st = lock_or_recover(&shared);
+                    snap.downloaded = st.downloaded;
+                    snap.total_size = st.total_size.or(Some(st.downloaded));
+                    snap.finished_at = Some(finished_ts);
+                    snap.avg_speed_bps = Some(((st.downloaded as f64) / elapsed_secs).round() as u64);
+                    snap.file_exists = Some(!used_handover);
+                    snap.protocol = st.negotiated_protocol.clone();
+                    snap.segments = st.to_segment_views();
+                    return Ok(DownloadOutcome::Completed {
+                        path: final_path,
+                        used_handover,
+                    });
+                }
+                Err(e) => {
+                    append_log(&format!("[{}] FAILED url={} err={}", task_id, req.url, e));
+                    // Preserve partial .turbodl + checkpoint on disk if any bytes were downloaded so user can resume or replace URL!
+                    let saved_cp = {
+                        let mut st = lock_or_recover(&shared);
+                        if let Some(f) = st.file.take() {
+                            let _ = f.sync_data();
+                            drop(f);
+                        }
+                        if st.downloaded > 0 {
+                            build_checkpoint(&st)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ref cp) = saved_cp {
+                        save_checkpoint_disk(cp);
+                    } else {
+                        cleanup_temp_file(&shared);
+                        delete_checkpoint_disk(&task_id);
+                    }
+                    let expired_flag = {
+                        let st = lock_or_recover(&shared);
+                        st.original_url == st.effective_url
+                            && (e.contains("403") || is_presigned_url_expired(&st.effective_url))
+                    };
+                    let mut snap = lock_or_recover(&snapshot_lock);
+                    snap.status = TaskStatus::Failed;
+                    snap.url_expired = expired_flag;
+                    snap.resumable = saved_cp.is_some();
+                    snap.error = Some(if expired_flag {
+                        if saved_cp.is_some() {
+                            "限时签名链接已过期（已保留断点缓存，可点「换链续传」继续下载）".to_string()
+                        } else {
+                            "该临时签名链接已过期（HTTP 403），请点击「来源页」重新下载获取新链接".to_string()
+                        }
+                    } else if saved_cp.is_some() {
+                        format!("{}（已保留断点缓存，可点「继续」或「换链续传」）", e)
+                    } else {
+                        e.clone()
+                    });
+                    snap.active_threads = 0;
+                    snap.speed_bps = 0;
+                    return Err(format!("[{}] {}", task_id, e));
+                }
+            }
+        }
+
+        for (seg_id, gen, is_first) in to_spawn {
+            spawn_worker(
+                seg_id,
+                gen,
+                is_first,
+                active_client.clone(),
+                req.clone(),
+                ua.clone(),
+                shared.clone(),
+                limiter.clone(),
+                ctrl_rx.clone(),
+            );
+        }
+    }
+}

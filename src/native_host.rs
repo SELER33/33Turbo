@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::security;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -24,6 +25,8 @@ struct NativeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     started: Option<bool>,
     port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -70,6 +73,7 @@ pub fn run_native_host() {
                 running: false,
                 started: None,
                 port: AppConfig::load().port,
+                token: None,
                 error: Some(format!("无效请求格式: {}", e)),
             },
         };
@@ -85,13 +89,19 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
     let port = req.port.unwrap_or(cfg.port);
 
     match req.action.as_str() {
-        "status" => {
+        "status" | "token" => {
             let running = is_port_listening(port);
+            let token = if running {
+                security::read_session_token()
+            } else {
+                None
+            };
             NativeResponse {
                 ok: true,
                 running,
                 started: None,
                 port,
+                token,
                 error: None,
             }
         }
@@ -102,17 +112,24 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
                     running: true,
                     started: Some(false),
                     port,
+                    token: security::read_session_token(),
                     error: None,
                 };
             }
             match spawn_detached_engine(port) {
                 Ok(()) => {
                     let ready = wait_for_port(port, Duration::from_millis(3500));
+                    let token = if ready {
+                        wait_for_session_token(Duration::from_millis(800))
+                    } else {
+                        None
+                    };
                     NativeResponse {
                         ok: ready,
                         running: ready,
                         started: Some(ready),
                         port,
+                        token,
                         error: if ready {
                             None
                         } else {
@@ -125,6 +142,7 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
                     running: false,
                     started: Some(false),
                     port,
+                    token: None,
                     error: Some(e),
                 },
             }
@@ -136,6 +154,7 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
                     running: false,
                     started: None,
                     port,
+                    token: None,
                     error: None,
                 };
             }
@@ -146,6 +165,7 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
                 running: !stopped,
                 started: None,
                 port,
+                token: None,
                 error: if stopped {
                     None
                 } else {
@@ -158,6 +178,7 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
             running: is_port_listening(port),
             started: None,
             port,
+            token: None,
             error: Some(format!("未知操作: {}", other)),
         },
     }
@@ -190,13 +211,27 @@ fn wait_for_port_closed(port: u16, timeout: Duration) -> bool {
     false
 }
 
-fn send_local_shutdown(port: u16) -> io::Result<()> {
+fn wait_for_session_token(timeout: Duration) -> Option<String> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(tok) = security::read_session_token() {
+            return Some(tok);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    security::read_session_token()
+}
+
+pub fn send_local_shutdown(port: u16) -> io::Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let auth_header = security::read_session_token()
+        .map(|t| format!("Authorization: Bearer {}\r\n", t))
+        .unwrap_or_default();
     let req = format!(
-        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        port
+        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        port, auth_header
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
@@ -337,6 +372,7 @@ mod tests {
             running: true,
             started: Some(true),
             port: 17890,
+            token: Some("deadbeef".to_string()),
             error: None,
         };
         let mut buf = Vec::new();

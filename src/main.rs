@@ -5,6 +5,7 @@ mod downloader;
 mod manager;
 mod native_host;
 mod portable;
+mod security;
 mod server;
 mod speedtest;
 
@@ -204,15 +205,22 @@ fn main() {
             }
             cfg.sanitize();
             let port = cfg.port;
+            let session_token = security::generate_random_hex_token();
+            if let Err(e) = security::write_session_token(&session_token) {
+                eprintln!("[Error] 写入本地会话令牌失败: {}", e);
+                std::process::exit(1);
+            }
             let mgr = DownloadManager::new(cfg);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("failed to build tokio runtime");
-            if let Err(e) = rt.block_on(server::run_server(mgr, port)) {
+            if let Err(e) = rt.block_on(server::run_server(mgr, port, session_token)) {
+                security::remove_session_token();
                 eprintln!("[Error] {}", e);
                 std::process::exit(1);
             }
+            security::remove_session_token();
         }
         Some(Commands::Get {
             url,
@@ -275,7 +283,7 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
     let printer = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            let s = snap_printer.lock().unwrap().clone();
+            let s = security::lock_or_recover(&snap_printer).clone();
             let pct = s
                 .total_size
                 .filter(|&t| t > 0)
@@ -299,7 +307,7 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
         Ok(DownloadOutcome::Completed { path, .. }) => {
             printer.abort();
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            let s = snapshot.lock().unwrap().clone();
+            let s = security::lock_or_recover(&snapshot).clone();
             let avg = ((s.downloaded as f64) / elapsed).round() as u64;
             println!(
                 "\n完成！保存至: {}\n大小: {} | 耗时: {:.2}s | 平均速度: {}/s | 分片数: {}",

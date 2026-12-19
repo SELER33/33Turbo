@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::downloader::build_http_client;
+use crate::security::lock_or_recover;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::Serialize;
@@ -71,14 +72,14 @@ impl SpeedTestManager {
     }
 
     pub fn status(&self) -> SpeedTestSnapshot {
-        self.snapshot.lock().unwrap().clone()
+        lock_or_recover(&self.snapshot).clone()
     }
 
     pub fn stop(&self) -> SpeedTestSnapshot {
-        if let Some(tx) = self.cancel_tx.lock().unwrap().take() {
+        if let Some(tx) = lock_or_recover(&self.cancel_tx).take() {
             let _ = tx.send(true);
         }
-        let mut snap = self.snapshot.lock().unwrap();
+        let mut snap = lock_or_recover(&self.snapshot);
         if snap.running {
             snap.running = false;
             snap.active_threads = 0;
@@ -93,12 +94,12 @@ impl SpeedTestManager {
 
     pub fn start(&self, cfg: AppConfig, custom_url: Option<String>) -> SpeedTestSnapshot {
         // Cancel any existing run first
-        if let Some(tx) = self.cancel_tx.lock().unwrap().take() {
+        if let Some(tx) = lock_or_recover(&self.cancel_tx).take() {
             let _ = tx.send(true);
         }
 
         let (tx, rx) = watch::channel(false);
-        *self.cancel_tx.lock().unwrap() = Some(tx);
+        *lock_or_recover(&self.cancel_tx) = Some(tx);
 
         let initial = SpeedTestSnapshot {
             running: true,
@@ -113,13 +114,13 @@ impl SpeedTestManager {
             active_threads: 0,
             error: None,
         };
-        *self.snapshot.lock().unwrap() = initial.clone();
+        *lock_or_recover(&self.snapshot) = initial.clone();
 
         let snap_ref = self.snapshot.clone();
         let cancel_holder = self.cancel_tx.clone();
         tokio::spawn(async move {
             run_speedtest_inner(cfg, custom_url, snap_ref, rx).await;
-            *cancel_holder.lock().unwrap() = None;
+            *lock_or_recover(&cancel_holder) = None;
         });
 
         initial
@@ -135,7 +136,7 @@ async fn run_speedtest_inner(
     let client = match build_http_client(&cfg) {
         Ok(c) => c,
         Err(e) => {
-            let mut s = snapshot.lock().unwrap();
+            let mut s = lock_or_recover(&snapshot);
             s.running = false;
             s.phase = "failed".to_string();
             s.error = Some(e);
@@ -159,7 +160,7 @@ async fn run_speedtest_inner(
             return;
         }
         {
-            let mut s = snapshot.lock().unwrap();
+            let mut s = lock_or_recover(&snapshot);
             s.node = format!("探测 {}...", name);
         }
         let mut headers = HeaderMap::new();
@@ -193,7 +194,7 @@ async fn run_speedtest_inner(
     let (node_name, target_url) = match chosen {
         Some(v) => v,
         None => {
-            let mut s = snapshot.lock().unwrap();
+            let mut s = lock_or_recover(&snapshot);
             s.running = false;
             s.phase = "failed".to_string();
             s.error = Some(last_err);
@@ -202,7 +203,7 @@ async fn run_speedtest_inner(
     };
 
     {
-        let mut s = snapshot.lock().unwrap();
+        let mut s = lock_or_recover(&snapshot);
         s.phase = "testing".to_string();
         s.node = node_name.clone();
     }
@@ -289,7 +290,7 @@ async fn run_speedtest_inner(
         let active = active_counter.load(Ordering::Relaxed);
 
         {
-            let mut s = snapshot.lock().unwrap();
+            let mut s = lock_or_recover(&snapshot);
             s.current_bps = inst_bps;
             s.avg_bps = avg_bps;
             s.peak_bps = peak_bps;
@@ -312,7 +313,7 @@ async fn run_speedtest_inner(
     let final_elapsed_ms = started.elapsed().as_millis().max(1) as u64;
     let final_avg = ((final_bytes as f64) / (final_elapsed_ms as f64 / 1000.0)).round() as u64;
 
-    let mut s = snapshot.lock().unwrap();
+    let mut s = lock_or_recover(&snapshot);
     s.running = false;
     s.active_threads = 0;
     s.downloaded_bytes = final_bytes;

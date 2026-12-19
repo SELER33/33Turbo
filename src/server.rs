@@ -1,8 +1,12 @@
 use crate::config::AppConfig;
 use crate::downloader::{DownloadRequest, DEFAULT_HANDOVER_MAX_BYTES};
 use crate::manager::DownloadManager;
+use crate::security::{
+    constant_time_eq, is_allowed_extension_origin, is_valid_loopback_host, remove_session_token,
+    validate_download_dir_config, validate_task_save_dir,
+};
 use crate::speedtest::SpeedTestManager;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -11,17 +15,24 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 static SESSION_SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
 #[derive(Clone)]
-struct ServerState {
+pub struct ServerState {
     manager: DownloadManager,
     speedtest: SpeedTestManager,
     shutdown_tx: watch::Sender<bool>,
+    session_token: Arc<String>,
+    listen_port: u16,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct HandoverQuery {
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -85,17 +96,8 @@ struct ApiError {
     error: String,
 }
 
-pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), String> {
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let _ = SESSION_SHUTDOWN_TX.set(shutdown_tx.clone());
-    spawn_windows_shutdown_listener(manager.clone());
-    let state = ServerState {
-        manager,
-        speedtest: SpeedTestManager::new(),
-        shutdown_tx,
-    };
-
-    let app = Router::new()
+pub fn build_router(state: ServerState) -> Router {
+    Router::new()
         .route("/", get(health_handler))
         .route("/api/health", get(health_handler))
         .route("/api/shutdown", post(shutdown_handler))
@@ -124,8 +126,30 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
             "/api/config",
             get(get_config_handler).post(update_config_handler),
         )
-        .layer(middleware::from_fn(cors_middleware))
-        .with_state(state);
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
+        .with_state(state)
+}
+
+pub async fn run_server(
+    manager: DownloadManager,
+    port: u16,
+    session_token: String,
+) -> Result<(), String> {
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let _ = SESSION_SHUTDOWN_TX.set(shutdown_tx.clone());
+    spawn_windows_shutdown_listener(manager.clone());
+    let state = ServerState {
+        manager,
+        speedtest: SpeedTestManager::new(),
+        shutdown_tx,
+        session_token: Arc::new(session_token),
+        listen_port: port,
+    };
+
+    let app = build_router(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr)
@@ -140,7 +164,32 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
         .map_err(|e| format!("HTTP 服务异常退出: {}", e))
 }
 
-async fn cors_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+/// Three-layer local API protection:
+/// 1. Exact `Host` check (`127.0.0.1:<port>` / `localhost:<port>`) -> blocks DNS Rebinding.
+/// 2. Exact `Origin` check (`chrome-extension://<FIXED_ID>`) -> blocks `localhost.evil.com` & all web origins.
+/// 3. Constant-time `Authorization: Bearer <session_token>` -> blocks CSRF and unauthenticated local calls.
+async fn security_middleware(
+    State(st): State<ServerState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    // 1. Validate Host header (blocks DNS rebinding)
+    let host_hdr = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_valid_loopback_host(host_hdr, st.listen_port) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiError {
+                error: "拒绝非法 Host 请求（防 DNS Rebinding）".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    // 2. Strictly validate Origin header if present (exact extension ID only — never starts_with!)
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -148,22 +197,52 @@ async fn cors_middleware(req: Request<axum::body::Body>, next: Next) -> Response
         .map(|s| s.to_string());
 
     let allowed_origin = match origin.as_deref() {
-        Some(o)
-            if o.starts_with("chrome-extension://")
-                || o.starts_with("extension://")
-                || o.starts_with("moz-extension://")
-                || o.starts_with("http://127.0.0.1")
-                || o.starts_with("http://localhost") =>
-        {
-            Some(o.to_string())
+        Some(o) if is_allowed_extension_origin(o) => Some(o.to_string()),
+        Some(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    error: "拒绝未授权来源访问本地下载引擎".to_string(),
+                }),
+            )
+                .into_response();
         }
-        _ => None,
+        None => None,
     };
 
     if req.method() == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
         return resp;
+    }
+
+    // 3. Enforce per-session Bearer Token on every API route
+    // (Single-use browser handover stream `/api/tasks/:id/file` validates its own one-time `?token=` inside the handler.)
+    let path = req.uri().path();
+    let is_handover_file_stream = req.method() == Method::GET
+        && path.starts_with("/api/tasks/")
+        && path.ends_with("/file");
+
+    if !is_handover_file_stream {
+        let auth_ok = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|tok| constant_time_eq(tok.trim(), st.session_token.as_str()))
+            .unwrap_or(false);
+
+        if !auth_ok {
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "缺少或无效的本地引擎访问令牌".to_string(),
+                }),
+            )
+                .into_response();
+            apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
+            return resp;
+        }
     }
 
     let mut resp = next.run(req).await;
@@ -206,6 +285,7 @@ async fn health_handler(State(st): State<ServerState>) -> Json<HealthResponse> {
 async fn shutdown_handler(State(st): State<ServerState>) -> impl IntoResponse {
     // Gracefully pause running tasks so their checkpoints & .turbodl files persist across restarts!
     st.manager.pause_all_for_shutdown();
+    remove_session_token();
     let tx = st.shutdown_tx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(320)).await;
@@ -255,11 +335,16 @@ async fn create_task_handler(
     }
 
     let cfg = st.manager.get_config();
-    let save_dir = payload
-        .save_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+    let configured_dir = PathBuf::from(&cfg.download_dir);
+    let save_dir = match payload.save_dir.filter(|s| !s.trim().is_empty()) {
+        Some(custom) => match validate_task_save_dir(&PathBuf::from(custom), &configured_dir) {
+            Ok(p) => p,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, Json(ApiError { error: err })).into_response();
+            }
+        },
+        None => configured_dir,
+    };
 
     let req = DownloadRequest {
         url,
@@ -286,11 +371,16 @@ async fn create_tasks_batch_handler(
     Json(payload): Json<CreateBatchTasksPayload>,
 ) -> Response {
     let cfg = st.manager.get_config();
-    let save_dir = payload
-        .save_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+    let configured_dir = PathBuf::from(&cfg.download_dir);
+    let save_dir = match payload.save_dir.filter(|s| !s.trim().is_empty()) {
+        Some(custom) => match validate_task_save_dir(&PathBuf::from(custom), &configured_dir) {
+            Ok(p) => p,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, Json(ApiError { error: err })).into_response();
+            }
+        },
+        None => configured_dir,
+    };
     let threads = payload.threads.unwrap_or(cfg.default_threads).clamp(1, 64);
     let speed_limit = payload.speed_limit_bps.unwrap_or(cfg.speed_limit_bps);
     let handover_max = payload
@@ -426,11 +516,12 @@ async fn open_file_handler(State(st): State<ServerState>, Path(id): Path<String>
 async fn stream_staged_file_handler(
     State(st): State<ServerState>,
     Path(id): Path<String>,
+    Query(query): Query<HandoverQuery>,
 ) -> Response {
-    let (path, filename) = match st.manager.begin_handover_stream(&id) {
+    let (path, filename) = match st.manager.begin_handover_stream(&id, query.token.as_deref()) {
         Ok(v) => v,
-        Err(e) => {
-            return (StatusCode::NOT_FOUND, Json(ApiError { error: e })).into_response();
+        Err((status, e)) => {
+            return (status, Json(ApiError { error: e })).into_response();
         }
     };
     let file = match tokio::fs::File::open(&path).await {
@@ -540,6 +631,9 @@ async fn update_config_handler(
     State(st): State<ServerState>,
     Json(cfg): Json<AppConfig>,
 ) -> Response {
+    if let Err(e) = validate_download_dir_config(&PathBuf::from(&cfg.download_dir)) {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response();
+    }
     match st.manager.update_config(cfg) {
         Ok(saved) => Json(saved).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
@@ -682,3 +776,277 @@ fn spawn_windows_shutdown_listener(manager: DownloadManager) {
 
 #[cfg(not(windows))]
 fn spawn_windows_shutdown_listener(_manager: DownloadManager) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_host::DEFAULT_EXTENSION_ID;
+    use crate::security::is_dangerous_executable_path;
+    use std::fs;
+
+    async fn spawn_test_server(download_dir: PathBuf, token: &str) -> (SocketAddr, DownloadManager, tokio::task::JoinHandle<()>) {
+        let mut cfg = AppConfig::default();
+        cfg.download_dir = download_dir.to_string_lossy().to_string();
+        cfg.proxy_mode = "none".to_string();
+        let mgr = DownloadManager::new_isolated(cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = ServerState {
+            manager: mgr.clone(),
+            speedtest: SpeedTestManager::new(),
+            shutdown_tx,
+            session_token: Arc::new(token.to_string()),
+            listen_port: addr.port(),
+        };
+        let app = build_router(state);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, mgr, handle)
+    }
+
+    #[tokio::test]
+    async fn test_security_bearer_token_and_csrf_blocked() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_sec1_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (addr, _mgr, srv) = spawn_test_server(tmp.clone(), token).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Missing token -> 401
+        let r1 = client.get(format!("http://{}/api/health", addr)).send().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Wrong token -> 401
+        let r2 = client
+            .post(format!("http://{}/api/tasks/clear", addr))
+            .header(header::AUTHORIZATION, "Bearer wrongtoken")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. CSRF POST /api/shutdown without token -> 401
+        let r3 = client
+            .post(format!("http://{}/api/shutdown", addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Valid Bearer token -> 200
+        let r4 = client
+            .get(format!("http://{}/api/health", addr))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_security_strict_origin_and_dns_rebinding_host() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_sec2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let (addr, _mgr, srv) = spawn_test_server(tmp.clone(), token).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Evil prefix Origin `http://localhost.evil.com` MUST be 403 Forbidden (even with token!)
+        let r_evil = client
+            .get(format!("http://{}/api/health", addr))
+            .header(header::ORIGIN, "http://localhost.evil.com")
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_evil.status(), StatusCode::FORBIDDEN);
+
+        // 2. Plain `http://localhost:8080` webpage Origin MUST be 403 Forbidden
+        let r_web = client
+            .get(format!("http://{}/api/health", addr))
+            .header(header::ORIGIN, "http://localhost:8080")
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_web.status(), StatusCode::FORBIDDEN);
+
+        // 3. Other Chrome extension ID MUST be 403 Forbidden
+        let r_other_ext = client
+            .get(format!("http://{}/api/health", addr))
+            .header(header::ORIGIN, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_other_ext.status(), StatusCode::FORBIDDEN);
+
+        // 4. DNS Rebinding spoofed Host header MUST be 403 Forbidden
+        let r_rebind = client
+            .get(format!("http://{}/api/health", addr))
+            .header(header::HOST, format!("attacker.rebind.example:{}", addr.port()))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rebind.status(), StatusCode::FORBIDDEN);
+
+        // 5. Exact TurboDL extension Origin + valid token -> 200 OK with exact ACAO header
+        let exact_origin = format!("chrome-extension://{}", DEFAULT_EXTENSION_ID);
+        let r_ok = client
+            .get(format!("http://{}/api/health", addr))
+            .header(header::ORIGIN, &exact_origin)
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        assert_eq!(
+            r_ok.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(exact_origin.as_str())
+        );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_security_blocks_arbitrary_save_dir_and_startup_config() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_sec3_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let (addr, _mgr, srv) = spawn_test_server(tmp.clone(), token).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Path traversal `..` in task save_dir -> 400
+        let r1 = client
+            .post(format!("http://{}/api/tasks", addr))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({
+                    "url": "https://example.com/a.bin",
+                    "save_dir": format!("{}\\..\\evil", tmp.display())
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Arbitrary directory outside configured download_dir -> 400
+        let r2 = client
+            .post(format!("http://{}/api/tasks", addr))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({
+                    "url": "https://example.com/a.bin",
+                    "save_dir": "C:\\Users\\Public\\Startup"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Updating global config download_dir to Windows Startup / System32 -> 400
+        let mut bad_cfg = AppConfig::default();
+        bad_cfg.download_dir = "C:\\Windows\\System32".to_string();
+        let r3 = client
+            .post(format!("http://{}/api/config", addr))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_string(&bad_cfg).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
+
+        let mut startup_cfg = AppConfig::default();
+        startup_cfg.download_dir =
+            "C:\\Users\\test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+                .to_string();
+        let r4 = client
+            .post(format!("http://{}/api/config", addr))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_string(&startup_cfg).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::BAD_REQUEST);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_security_handover_stream_requires_single_use_token() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_sec4_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let staged = tmp.join("staged.bin");
+        fs::write(&staged, b"hello-secure-handover").unwrap();
+
+        let token = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff";
+        let (addr, mgr, srv) = spawn_test_server(tmp.clone(), token).await;
+        let ho_token = mgr.insert_mock_handover_for_test("ho-1", staged, "hello.bin");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Missing handover token -> 401
+        let r_missing = client
+            .get(format!("http://{}/api/tasks/ho-1/file", addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Wrong handover token -> 401
+        let r_wrong = client
+            .get(format!("http://{}/api/tasks/ho-1/file?token=bad", addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Valid single-use handover token -> 200 with exact bytes
+        let r_ok = client
+            .get(format!("http://{}/api/tasks/ho-1/file?token={}", addr, ho_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        assert_eq!(r_ok.bytes().await.unwrap().as_ref(), b"hello-secure-handover");
+
+        // 4. Replaying the same single-use token -> 401
+        let r_replay = client
+            .get(format!("http://{}/api/tasks/ho-1/file?token={}", addr, ho_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_replay.status(), StatusCode::UNAUTHORIZED);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_dangerous_executable_detection() {
+        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\payload.exe")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\script.BAT")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\run.ps1")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\evil.lnk")));
+        assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\archive.zip")));
+        assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\report.pdf")));
+        assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\movie.mp4")));
+    }
+}

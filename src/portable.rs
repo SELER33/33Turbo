@@ -1,7 +1,9 @@
 use crate::config::AppConfig;
 use crate::native_host::{
-    register_native_host, spawn_detached_engine, DEFAULT_EXTENSION_ID, NATIVE_HOST_NAME,
+    register_native_host, send_local_shutdown, spawn_detached_engine, DEFAULT_EXTENSION_ID,
+    NATIVE_HOST_NAME,
 };
+use crate::security;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -135,17 +137,9 @@ pub fn perform_portable_install(port_override: Option<u16>) -> Result<InstallOut
 pub fn perform_uninstall() -> Result<(), String> {
     let cfg = AppConfig::load();
     if is_port_listening(cfg.port) {
-        let addr = SocketAddr::from(([127, 0, 0, 1], cfg.port));
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-            use std::io::Write;
-            let req = format!(
-                "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                cfg.port
-            );
-            let _ = stream.write_all(req.as_bytes());
-            let _ = stream.flush();
-        }
+        let _ = send_local_shutdown(cfg.port);
     }
+    security::remove_session_token();
 
     let manifest_path = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))

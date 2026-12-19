@@ -9,6 +9,7 @@ const startedHandoverTaskIds = new Set();
 const activeBrowserHandovers = new Map();
 let startingEnginePromise = null;
 let handoverPollTimer = null;
+let cachedSessionToken = "";
 
 const SETTINGS_VERSION = 4;
 
@@ -88,11 +89,67 @@ function isFreshActiveDownload(item, nowMs = Date.now(), bootTimeMs = SW_BOOT_TI
   return true;
 }
 
+async function saveSessionToken(token) {
+  cachedSessionToken = token || "";
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      if (cachedSessionToken) {
+        await chrome.storage.session.set({ engineSessionToken: cachedSessionToken });
+      } else {
+        await chrome.storage.session.remove("engineSessionToken");
+      }
+    }
+  } catch {}
+}
+
+async function getSessionToken(port, forceRefresh = false) {
+  if (!forceRefresh) {
+    if (cachedSessionToken) return cachedSessionToken;
+    try {
+      if (chrome.storage && chrome.storage.session) {
+        const s = await chrome.storage.session.get("engineSessionToken");
+        if (s && s.engineSessionToken) {
+          cachedSessionToken = s.engineSessionToken;
+          return cachedSessionToken;
+        }
+      }
+    } catch {}
+  }
+  try {
+    const resp = await callNativeHost({ action: "token", port });
+    if (resp && resp.token) {
+      await saveSessionToken(resp.token);
+      return resp.token;
+    }
+    if (resp && !resp.running) {
+      await saveSessionToken("");
+    }
+  } catch {}
+  return "";
+}
+
+async function authFetch(port, path, options = {}) {
+  let token = await getSessionToken(port, false);
+  const doReq = (tok) => {
+    const headers = { ...(options.headers || {}) };
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    return fetch(`${endpointOf(port)}${path}`, { ...options, headers });
+  };
+  let res = await doReq(token);
+  if (res.status === 401) {
+    token = await getSessionToken(port, true);
+    if (token) {
+      res = await doReq(token);
+    }
+  }
+  return res;
+}
+
 async function isEngineOnline(port) {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 700);
-    const res = await fetch(`${endpointOf(port)}/api/health`, { signal: ctrl.signal });
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    const res = await authFetch(port, "/api/health", { signal: ctrl.signal });
     clearTimeout(timer);
     return res.ok;
   } catch {
@@ -124,6 +181,9 @@ async function ensureEngineRunning(port) {
   startingEnginePromise = (async () => {
     try {
       const resp = await callNativeHost({ action: "start", port });
+      if (resp && resp.token) {
+        await saveSessionToken(resp.token);
+      }
       return !!resp.running;
     } finally {
       startingEnginePromise = null;
@@ -160,7 +220,7 @@ async function dispatchToEngine({
   handoverMaxBytes
 }) {
   const cookie = await buildCookieHeader(url);
-  const res = await fetch(`${endpointOf(port)}/api/tasks`, {
+  const res = await authFetch(port, "/api/tasks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -188,7 +248,7 @@ async function dispatchToEngine({
 
 async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, port }) {
   const cookie = await buildCookieHeader(url);
-  const res = await fetch(`${endpointOf(port)}/api/tasks/${encodeURIComponent(taskId)}/replace-url`, {
+  const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}/replace-url`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -231,7 +291,8 @@ async function triggerBrowserHandover(task, port) {
   if (startedHandoverTaskIds.has(task.id)) return;
   startedHandoverTaskIds.add(task.id);
 
-  const fileUrl = `${endpointOf(port)}/api/tasks/${encodeURIComponent(task.id)}/file`;
+  const tokenQ = task.handover_token ? `?token=${encodeURIComponent(task.handover_token)}` : "";
+  const fileUrl = `${endpointOf(port)}/api/tasks/${encodeURIComponent(task.id)}/file${tokenQ}`;
   const safeName = sanitizeChromeFilename(task.filename);
   try {
     const dlId = await chrome.downloads.download({
@@ -248,7 +309,7 @@ async function triggerBrowserHandover(task, port) {
   } catch (err) {
     console.warn("[TurboDL] 回传至浏览器下载列表失败，直接落盘兜底:", err);
     startedHandoverTaskIds.delete(task.id);
-    await fetch(`${endpointOf(port)}/api/tasks/${encodeURIComponent(task.id)}/handover-fallback`, {
+    await authFetch(port, `/api/tasks/${encodeURIComponent(task.id)}/handover-fallback`, {
       method: "POST"
     }).catch(() => {});
   }
@@ -258,7 +319,7 @@ async function checkPendingHandovers(portOverride) {
   const settings = await getSettings();
   const port = Number(portOverride) || settings.port;
   try {
-    const res = await fetch(`${endpointOf(port)}/api/tasks`);
+    const res = await authFetch(port, "/api/tasks");
     if (!res.ok) return false;
     const tasks = await res.json();
     let hasActiveOrHandover = false;
@@ -345,8 +406,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           browserPath = found[0].filename;
         }
       } catch {}
-      await fetch(
-        `${endpointOf(meta.port)}/api/tasks/${encodeURIComponent(meta.taskId)}/handover-complete`,
+      await authFetch(
+        meta.port,
+        `/api/tasks/${encodeURIComponent(meta.taskId)}/handover-complete`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -357,8 +419,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       checkPendingHandovers(meta.port);
     } else if (delta.state.current === "interrupted") {
       activeBrowserHandovers.delete(delta.id);
-      await fetch(
-        `${endpointOf(meta.port)}/api/tasks/${encodeURIComponent(meta.taskId)}/handover-fallback`,
+      await authFetch(
+        meta.port,
+        `/api/tasks/${encodeURIComponent(meta.taskId)}/handover-fallback`,
         { method: "POST" }
       ).catch(() => {});
       startedHandoverTaskIds.delete(meta.taskId);
@@ -373,14 +436,23 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       const port = Number(msg.port) || settings.port;
       if (msg.type === "START_ENGINE") {
         const resp = await callNativeHost({ action: "start", port });
+        if (resp && resp.token) {
+          await saveSessionToken(resp.token);
+        }
         sendResponse({ ok: true, resp });
+      } else if (msg.type === "GET_TOKEN") {
+        const token = await getSessionToken(port, !!msg.force);
+        sendResponse({ ok: true, token });
       } else if (msg.type === "STOP_ENGINE") {
         stopHandoverWatcher();
         try {
-          await fetch(`${endpointOf(port)}/api/shutdown`, { method: "POST" });
+          const r = await authFetch(port, "/api/shutdown", { method: "POST" });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          await saveSessionToken("");
           sendResponse({ ok: true });
         } catch {
           const resp = await callNativeHost({ action: "stop", port });
+          await saveSessionToken("");
           sendResponse({ ok: true, resp });
         }
       } else if (msg.type === "WATCH_HANDOVER") {

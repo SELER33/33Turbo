@@ -5,15 +5,20 @@ use crate::downloader::{
     save_checkpoint_disk, unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest,
     ProgressSnapshot, ResumeCheckpoint, TaskStatus,
 };
+use crate::security::{
+    constant_time_eq, generate_random_hex_token, is_dangerous_executable_path, lock_or_recover,
+};
+use axum::http::StatusCode;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const MAX_HISTORY_ENTRIES: usize = 300;
+const HANDOVER_TOKEN_TTL_SECS: u64 = 45;
 
 struct TaskEntry {
     req: DownloadRequest,
@@ -21,6 +26,7 @@ struct TaskEntry {
     ctrl_tx: watch::Sender<ControlSignal>,
     checkpoint: Option<ResumeCheckpoint>,
     handover_started: bool,
+    handover_token: Option<(String, Instant)>,
     running_spawned: bool,
     queued_order: u64,
 }
@@ -44,6 +50,54 @@ impl DownloadManager {
         mgr
     }
 
+    #[cfg(test)]
+    pub fn new_isolated(config: AppConfig) -> Self {
+        Self {
+            config: Arc::new(Mutex::new(config)),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_order: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn insert_mock_handover_for_test(&self, id: &str, staged_path: PathBuf, filename: &str) -> String {
+        let tok = generate_random_hex_token();
+        let req = DownloadRequest {
+            url: "http://127.0.0.1/mock".to_string(),
+            original_url: None,
+            filename: Some(filename.to_string()),
+            save_dir: staged_path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            max_threads: 1,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            speed_limit_bps: 0,
+            browser_handover: true,
+            handover_max_bytes: 0,
+        };
+        let mut snap = ProgressSnapshot::new(id.to_string(), &req);
+        snap.status = TaskStatus::Handover;
+        snap.handover_pending = true;
+        snap.handover_token = Some(tok.clone());
+        snap.staging_path = Some(staged_path.to_string_lossy().to_string());
+        let (ctrl_tx, _) = watch::channel(ControlSignal::Run);
+        let mut map = lock_or_recover(&self.tasks);
+        map.insert(
+            id.to_string(),
+            TaskEntry {
+                req,
+                snapshot: Arc::new(Mutex::new(snap)),
+                ctrl_tx,
+                checkpoint: None,
+                handover_started: false,
+                handover_token: Some((tok.clone(), Instant::now() + Duration::from_secs(HANDOVER_TOKEN_TTL_SECS))),
+                running_spawned: false,
+                queued_order: 0,
+            },
+        );
+        tok
+    }
+
     fn history_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -62,7 +116,7 @@ impl DownloadManager {
             Err(_) => return,
         };
         let cfg = self.get_config();
-        let mut map = self.tasks.lock().unwrap();
+        let mut map = lock_or_recover(&self.tasks);
         for mut snap in list.into_iter().take(MAX_HISTORY_ENTRIES) {
             if matches!(
                 snap.status,
@@ -73,6 +127,7 @@ impl DownloadManager {
             snap.active_threads = 0;
             snap.speed_bps = 0;
             snap.handover_pending = false;
+            snap.handover_token = None;
             snap.staging_path = None;
             snap.resumable = false;
             if snap.status == TaskStatus::Finished {
@@ -100,6 +155,7 @@ impl DownloadManager {
                     ctrl_tx,
                     checkpoint: None,
                     handover_started: false,
+                    handover_token: None,
                     running_spawned: false,
                     queued_order: 0,
                 },
@@ -115,7 +171,7 @@ impl DownloadManager {
             Err(_) => return,
         };
 
-        let mut map = self.tasks.lock().unwrap();
+        let mut map = lock_or_recover(&self.tasks);
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -171,6 +227,7 @@ impl DownloadManager {
                 url_expired: expired,
                 resumable: true,
                 handover_pending: false,
+                handover_token: None,
                 staging_path: None,
                 finished_at: None,
                 avg_speed_bps: None,
@@ -201,6 +258,7 @@ impl DownloadManager {
                     ctrl_tx,
                     checkpoint: Some(cp),
                     handover_started: false,
+                    handover_token: None,
                     running_spawned: false,
                     queued_order: 0,
                 },
@@ -236,14 +294,14 @@ impl DownloadManager {
     }
 
     pub fn get_config(&self) -> AppConfig {
-        self.config.lock().unwrap().clone()
+        lock_or_recover(&self.config).clone()
     }
 
     pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<AppConfig, String> {
         new_cfg.sanitize();
         new_cfg.save().map_err(|e| format!("保存配置失败: {}", e))?;
         {
-            let mut guard = self.config.lock().unwrap();
+            let mut guard = lock_or_recover(&self.config);
             *guard = new_cfg.clone();
         }
         // If user increased max_concurrent_tasks, immediately start waiting queued tasks!
@@ -284,9 +342,9 @@ impl DownloadManager {
         let (ctrl_tx, _ctrl_rx) = watch::channel(ControlSignal::Run);
         let order = self.next_order.fetch_add(1, Ordering::SeqCst);
 
-        let initial = snapshot.lock().unwrap().clone();
+        let initial = lock_or_recover(&snapshot).clone();
         {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             map.insert(
                 id,
                 TaskEntry {
@@ -295,6 +353,7 @@ impl DownloadManager {
                     ctrl_tx,
                     checkpoint: None,
                     handover_started: false,
+                    handover_token: None,
                     running_spawned: false,
                     queued_order: order,
                 },
@@ -310,14 +369,14 @@ impl DownloadManager {
         let mut to_launch = Vec::new();
 
         {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             let mut active_running = map.values().filter(|e| e.running_spawned).count();
 
             while active_running < max_concurrent {
                 let next_id = map
                     .iter()
                     .filter(|(_, e)| {
-                        !e.running_spawned && e.snapshot.lock().unwrap().status == TaskStatus::Queued
+                        !e.running_spawned && lock_or_recover(&e.snapshot).status == TaskStatus::Queued
                     })
                     .min_by_key(|(_, e)| e.queued_order)
                     .map(|(id, _)| id.clone());
@@ -331,7 +390,7 @@ impl DownloadManager {
                     entry.ctrl_tx = new_tx;
                     let cp = entry.checkpoint.take();
                     {
-                        let mut snap = entry.snapshot.lock().unwrap();
+                        let mut snap = lock_or_recover(&entry.snapshot);
                         snap.status = TaskStatus::Running;
                         snap.error = None;
                     }
@@ -357,25 +416,25 @@ impl DownloadManager {
     pub fn start_task_now(&self, id: &str) -> Result<ProgressSnapshot, String> {
         let cfg = self.get_config();
         let launch = {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
-            let status = entry.snapshot.lock().unwrap().status;
+            let status = lock_or_recover(&entry.snapshot).status;
             if entry.running_spawned || status != TaskStatus::Queued {
-                return Ok(entry.snapshot.lock().unwrap().clone());
+                return Ok(lock_or_recover(&entry.snapshot).clone());
             }
             entry.running_spawned = true;
             let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
             entry.ctrl_tx = new_tx;
             let cp = entry.checkpoint.take();
             {
-                let mut snap = entry.snapshot.lock().unwrap();
+                let mut snap = lock_or_recover(&entry.snapshot);
                 snap.status = TaskStatus::Running;
                 snap.error = None;
             }
             (entry.req.clone(), entry.snapshot.clone(), new_rx, cp)
         };
         self.spawn_task_runner(id.to_string(), launch.0, cfg, launch.1.clone(), launch.2, launch.3);
-        let out = launch.1.lock().unwrap().clone();
+        let out = lock_or_recover(&launch.1).clone();
         Ok(out)
     }
 
@@ -393,28 +452,40 @@ impl DownloadManager {
         tokio::spawn(async move {
             let res = run_download(id, req, cfg, snapshot, ctrl_rx, resume_from).await;
             {
-                let mut map = mgr.tasks.lock().unwrap();
+                let mut map = lock_or_recover(&mgr.tasks);
                 if let Some(entry) = map.get_mut(&task_id_for_cb) {
                     entry.running_spawned = false;
                 }
             }
             match res {
                 Ok(DownloadOutcome::Paused(cp)) => {
-                    let mut map = mgr.tasks.lock().unwrap();
+                    let mut map = lock_or_recover(&mgr.tasks);
                     if let Some(entry) = map.get_mut(&task_id_for_cb) {
                         entry.checkpoint = Some(cp);
                     }
                 }
                 Ok(DownloadOutcome::Completed { used_handover, .. }) => {
                     if used_handover {
+                        // Issue a single-use short-lived token so only the authorized extension can stream the staged file.
+                        let tok = generate_random_hex_token();
+                        {
+                            let mut map = lock_or_recover(&mgr.tasks);
+                            if let Some(entry) = map.get_mut(&task_id_for_cb) {
+                                entry.handover_token = Some((
+                                    tok.clone(),
+                                    Instant::now() + Duration::from_secs(HANDOVER_TOKEN_TTL_SECS),
+                                ));
+                                lock_or_recover(&entry.snapshot).handover_token = Some(tok);
+                            }
+                        }
                         let mgr_fb = mgr.clone();
                         let tid = task_id_for_cb.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(35)).await;
                             let should_fallback = {
-                                let map = mgr_fb.tasks.lock().unwrap();
+                                let map = lock_or_recover(&mgr_fb.tasks);
                                 map.get(&tid).map(|e| {
-                                    let s = e.snapshot.lock().unwrap();
+                                    let s = lock_or_recover(&e.snapshot);
                                     s.status == TaskStatus::Handover && !e.handover_started
                                 })
                             };
@@ -431,7 +502,7 @@ impl DownloadManager {
                     let cp_path = checkpoint_file_path(&task_id_for_cb);
                     if let Ok(raw) = fs::read_to_string(&cp_path) {
                         if let Ok(cp) = serde_json::from_str::<ResumeCheckpoint>(&raw) {
-                            let mut map = mgr.tasks.lock().unwrap();
+                            let mut map = lock_or_recover(&mgr.tasks);
                             if let Some(entry) = map.get_mut(&task_id_for_cb) {
                                 entry.checkpoint = Some(cp);
                             }
@@ -446,9 +517,9 @@ impl DownloadManager {
     }
 
     pub fn pause_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
-        let mut map = self.tasks.lock().unwrap();
+        let mut map = lock_or_recover(&self.tasks);
         let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
-        let mut snap = entry.snapshot.lock().unwrap();
+        let mut snap = lock_or_recover(&entry.snapshot);
         if !matches!(snap.status, TaskStatus::Running | TaskStatus::Queued) {
             return Err("当前状态无法暂停".to_string());
         }
@@ -464,9 +535,9 @@ impl DownloadManager {
 
     /// Gracefully pause all running/queued tasks before engine shutdown or Windows reboot so checkpoints persist on disk!
     pub fn pause_all_for_shutdown(&self) {
-        let map = self.tasks.lock().unwrap();
+        let map = lock_or_recover(&self.tasks);
         for entry in map.values() {
-            let mut snap = entry.snapshot.lock().unwrap();
+            let mut snap = lock_or_recover(&entry.snapshot);
             if entry.running_spawned && snap.status == TaskStatus::Running {
                 let _ = entry.ctrl_tx.send(ControlSignal::Pause);
             } else if snap.status == TaskStatus::Queued {
@@ -477,10 +548,12 @@ impl DownloadManager {
 
     pub fn resume_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
         {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
-            let status = entry.snapshot.lock().unwrap().status;
-            let is_resumable = entry.snapshot.lock().unwrap().resumable;
+            let (status, is_resumable) = {
+                let s = lock_or_recover(&entry.snapshot);
+                (s.status, s.resumable)
+            };
             if status != TaskStatus::Paused && !(status == TaskStatus::Failed && is_resumable) {
                 return Err("该任务未处于可续传状态".to_string());
             }
@@ -497,7 +570,7 @@ impl DownloadManager {
                 .unwrap_or(false);
             if !has_permanent_origin && is_presigned_url_expired(check_url) {
                 // Keep the checkpoint & .turbodl intact so user can click「换链续传」!
-                let mut snap = entry.snapshot.lock().unwrap();
+                let mut snap = lock_or_recover(&entry.snapshot);
                 snap.url_expired = true;
                 snap.error = Some(
                     "该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载"
@@ -507,7 +580,7 @@ impl DownloadManager {
             }
             entry.running_spawned = false;
             entry.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
-            let mut snap = entry.snapshot.lock().unwrap();
+            let mut snap = lock_or_recover(&entry.snapshot);
             snap.status = TaskStatus::Queued;
             snap.error = None;
             snap.url_expired = false;
@@ -534,9 +607,9 @@ impl DownloadManager {
 
         let cfg = self.get_config();
         let (expected_size, fallback_ua, fallback_ref) = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let snap = entry.snapshot.lock().unwrap();
+            let snap = lock_or_recover(&entry.snapshot);
             if matches!(snap.status, TaskStatus::Running | TaskStatus::Handover) {
                 return Err("任务正在运行中，请先暂停再换链".to_string());
             }
@@ -569,7 +642,7 @@ impl DownloadManager {
         .await?;
 
         let (req, snapshot, cp, ctrl_rx) = {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
             let mut cp = entry
                 .checkpoint
@@ -602,7 +675,7 @@ impl DownloadManager {
             }
 
             {
-                let mut snap = entry.snapshot.lock().unwrap();
+                let mut snap = lock_or_recover(&entry.snapshot);
                 snap.url = trimmed;
                 snap.effective_url = probed_final_url;
                 snap.url_expired = false;
@@ -618,22 +691,45 @@ impl DownloadManager {
         };
 
         self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, Some(cp));
-        let out = snapshot.lock().unwrap().clone();
+        let out = lock_or_recover(&snapshot).clone();
         Ok(out)
     }
 
-    pub fn begin_handover_stream(&self, id: &str) -> Result<(PathBuf, String), String> {
-        let mut map = self.tasks.lock().unwrap();
-        let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
-        let snap = entry.snapshot.lock().unwrap();
+    pub fn begin_handover_stream(
+        &self,
+        id: &str,
+        provided_token: Option<&str>,
+    ) -> Result<(PathBuf, String), (StatusCode, String)> {
+        let mut map = lock_or_recover(&self.tasks);
+        let entry = map
+            .get_mut(id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "任务不存在".to_string()))?;
+
+        let valid_token = match (&entry.handover_token, provided_token) {
+            (Some((expected, exp_at)), Some(got)) if Instant::now() <= *exp_at => {
+                constant_time_eq(expected, got.trim())
+            }
+            _ => false,
+        };
+        if !valid_token {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "缺少、过期或无效的一次性回环令牌".to_string(),
+            ));
+        }
+
+        let mut snap = lock_or_recover(&entry.snapshot);
         let staging = snap
             .staging_path
             .as_ref()
-            .ok_or_else(|| "该任务没有待回传的暂存文件".to_string())?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "该任务没有待回传的暂存文件".to_string()))?;
         let path = PathBuf::from(staging);
         if !path.is_file() {
-            return Err("暂存文件不存在或已被清理".to_string());
+            return Err((StatusCode::NOT_FOUND, "暂存文件不存在或已被清理".to_string()));
         }
+        // Single-use token: consume immediately upon starting stream!
+        entry.handover_token = None;
+        snap.handover_token = None;
         entry.handover_started = true;
         Ok((path, snap.filename.clone()))
     }
@@ -644,11 +740,13 @@ impl DownloadManager {
         browser_path: Option<String>,
     ) -> Result<ProgressSnapshot, String> {
         let (staging_to_delete, updated) = {
-            let map = self.tasks.lock().unwrap();
-            let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let mut snap = entry.snapshot.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
+            let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
+            entry.handover_token = None;
+            let mut snap = lock_or_recover(&entry.snapshot);
             let staging = snap.staging_path.take().map(PathBuf::from);
             snap.handover_pending = false;
+            snap.handover_token = None;
             snap.status = TaskStatus::Finished;
             if let Some(bp) = browser_path.filter(|s| !s.trim().is_empty()) {
                 snap.save_path = bp;
@@ -675,9 +773,9 @@ impl DownloadManager {
 
     pub fn fallback_handover(&self, id: &str) -> Result<ProgressSnapshot, String> {
         let (staging_path, save_dir, filename) = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let snap = entry.snapshot.lock().unwrap();
+            let snap = lock_or_recover(&entry.snapshot);
             if snap.status != TaskStatus::Handover {
                 return Ok(snap.clone());
             }
@@ -703,11 +801,13 @@ impl DownloadManager {
         cleanup_staging_dirs(&staging_path);
 
         let updated = {
-            let map = self.tasks.lock().unwrap();
-            let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let mut snap = entry.snapshot.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
+            let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
+            entry.handover_token = None;
+            let mut snap = lock_or_recover(&entry.snapshot);
             snap.status = TaskStatus::Finished;
             snap.handover_pending = false;
+            snap.handover_token = None;
             snap.staging_path = None;
             snap.save_path = final_path.to_string_lossy().to_string();
             snap.file_exists = Some(true);
@@ -727,35 +827,37 @@ impl DownloadManager {
     }
 
     pub fn list_tasks(&self) -> Vec<ProgressSnapshot> {
-        let map = self.tasks.lock().unwrap();
+        let map = lock_or_recover(&self.tasks);
         let mut list: Vec<ProgressSnapshot> = map
             .values()
-            .map(|e| e.snapshot.lock().unwrap().clone())
+            .map(|e| lock_or_recover(&e.snapshot).clone())
             .collect();
         list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
         list
     }
 
     pub fn get_task(&self, id: &str) -> Option<ProgressSnapshot> {
-        let map = self.tasks.lock().unwrap();
-        map.get(id).map(|e| e.snapshot.lock().unwrap().clone())
+        let map = lock_or_recover(&self.tasks);
+        map.get(id).map(|e| lock_or_recover(&e.snapshot).clone())
     }
 
     pub fn cancel_task(&self, id: &str) -> bool {
         let paused_temp = {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             let entry = match map.get_mut(id) {
                 Some(e) => e,
                 None => return false,
             };
             let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
-            let mut snap = entry.snapshot.lock().unwrap();
+            entry.handover_token = None;
+            let mut snap = lock_or_recover(&entry.snapshot);
             let cp = entry.checkpoint.take();
             if matches!(snap.status, TaskStatus::Paused | TaskStatus::Failed)
                 || (snap.status == TaskStatus::Queued && !entry.running_spawned)
             {
                 snap.status = TaskStatus::Cancelled;
                 snap.resumable = false;
+                snap.handover_token = None;
                 snap.active_threads = 0;
                 snap.speed_bps = 0;
             }
@@ -776,10 +878,10 @@ impl DownloadManager {
     pub fn retry_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
         // If this failed task still has a valid resumable checkpoint and non-expired link, resume it directly!
         let can_direct_resume = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             map.get(id)
                 .map(|e| {
-                    let s = e.snapshot.lock().unwrap();
+                    let s = lock_or_recover(&e.snapshot);
                     s.resumable && e.checkpoint.is_some()
                 })
                 .unwrap_or(false)
@@ -789,11 +891,11 @@ impl DownloadManager {
         }
 
         let mut req = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let status = entry.snapshot.lock().unwrap().status;
+            let status = lock_or_recover(&entry.snapshot).status;
             if matches!(status, TaskStatus::Running | TaskStatus::Handover) {
-                return Ok(entry.snapshot.lock().unwrap().clone());
+                return Ok(lock_or_recover(&entry.snapshot).clone());
             }
             entry.req.clone()
         };
@@ -812,15 +914,12 @@ impl DownloadManager {
 
     pub fn remove_task(&self, id: &str) -> bool {
         let cleanup_paths = {
-            let mut map = self.tasks.lock().unwrap();
+            let mut map = lock_or_recover(&self.tasks);
             let mut staged = None;
             let mut paused_tmp = None;
             if let Some(entry) = map.get_mut(id) {
                 let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
-                staged = entry
-                    .snapshot
-                    .lock()
-                    .unwrap()
+                staged = lock_or_recover(&entry.snapshot)
                     .staging_path
                     .clone()
                     .map(PathBuf::from);
@@ -852,10 +951,10 @@ impl DownloadManager {
 
     pub fn clear_inactive(&self) -> usize {
         let removed_ids: Vec<String> = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             map.iter()
                 .filter_map(|(id, entry)| {
-                    let s = entry.snapshot.lock().unwrap();
+                    let s = lock_or_recover(&entry.snapshot);
                     let keep = matches!(
                         s.status,
                         TaskStatus::Queued
@@ -880,9 +979,9 @@ impl DownloadManager {
 
     pub fn open_folder(&self, id: &str) -> Result<(), String> {
         let save_path = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let snap = entry.snapshot.lock().unwrap();
+            let snap = lock_or_recover(&entry.snapshot);
             if !snap.save_path.is_empty() {
                 snap.save_path.clone()
             } else {
@@ -912,24 +1011,29 @@ impl DownloadManager {
 
     pub fn open_file(&self, id: &str) -> Result<(), String> {
         let save_path = {
-            let map = self.tasks.lock().unwrap();
+            let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-            let snap = entry.snapshot.lock().unwrap();
+            let snap = lock_or_recover(&entry.snapshot);
             snap.save_path.clone()
         };
         let p = PathBuf::from(&save_path);
         if !p.is_file() {
-            if let Some(entry) = self.tasks.lock().unwrap().get(id) {
-                entry.snapshot.lock().unwrap().file_exists = Some(false);
+            if let Some(entry) = lock_or_recover(&self.tasks).get(id) {
+                lock_or_recover(&entry.snapshot).file_exists = Some(false);
             }
             return Err("文件不存在或已被移动".to_string());
         }
 
         #[cfg(windows)]
         {
-            std::process::Command::new("explorer.exe")
-                .arg(&save_path)
-                .spawn()
+            // Never directly execute executables/scripts/shortcuts via API; reveal in Explorer instead.
+            let mut cmd = std::process::Command::new("explorer.exe");
+            if is_dangerous_executable_path(&p) {
+                cmd.arg(format!("/select,{}", save_path));
+            } else {
+                cmd.arg(&save_path);
+            }
+            cmd.spawn()
                 .map_err(|e| format!("打开文件失败: {}", e))?;
             Ok(())
         }
