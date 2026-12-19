@@ -233,8 +233,20 @@ function renderMediaList() {
       try {
         host = new URL(m.url).hostname;
       } catch {}
-      const sizeTxt = m.size > 0 ? fmtBytes(m.size) : m.kind === "hls" ? "流媒体 (M3U8)" : "未知大小";
-      const displayName = m.kind === "hls" && activeTabTitle ? `${activeTabTitle}` : m.filename;
+      const sizeTxt =
+        m.size > 0
+          ? (m.kind === "av-mp4" ? `约 ${fmtBytes(m.size)} · 音视频自动合成` : fmtBytes(m.size))
+          : m.kind === "hls"
+            ? "流媒体 (M3U8)"
+            : m.kind === "av-mp4"
+              ? "音视频双轨合成 MP4"
+              : "未知大小";
+      const displayName =
+        m.kind === "av-mp4"
+          ? (m.filename || activeTabTitle || "video.mp4")
+          : m.kind === "hls" && activeTabTitle
+            ? `${activeTabTitle}`
+            : m.filename;
       const insp = hlsInspectCache.get(m.url);
       let inspectHtml = "";
       if (insp) {
@@ -270,7 +282,7 @@ function renderMediaList() {
             </div>
             <div class="actions">
               ${m.kind === "hls" ? `<button class="btn-mini" data-mact="inspect" data-idx="${idx}">选画质</button>` : ""}
-              <button class="btn-mini primary" data-mact="download" data-idx="${idx}">⬇ 下载</button>
+              <button class="btn-mini primary" data-mact="download" data-idx="${idx}">${m.kind === "av-mp4" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
             </div>
           </div>
           <div class="task-meta" style="margin-top:5px">
@@ -516,7 +528,9 @@ async function refresh() {
             ? `<span class="proto-tag" title="已自动回退至 HTTP/2">H2</span>`
             : t.protocol && t.protocol.startsWith("HLS")
               ? `<span class="m-tag m-hls" title="${esc(t.protocol)}">HLS</span>`
-              : "";
+              : t.protocol && (t.protocol.startsWith("MP4") || t.protocol.includes("合流") || t.protocol.includes("合成"))
+                ? `<span class="m-tag m-av-mp4" title="${esc(t.protocol)}">${esc(t.protocol)}</span>`
+                : "";
         const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">已移走</span>` : "";
         const avgTxt = t.status === "finished" && t.avg_speed_bps ? `均速 ${fmtBytes(t.avg_speed_bps)}/s · ` : "";
         return `
@@ -732,12 +746,17 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
     await sendBg({
       type: "DOWNLOAD_MEDIA",
       url: targetUrl,
+      audioUrl: item.audioUrl || null,
       filename: suggestedName,
       referer: item.referer,
       extraHeaders: item.extraHeaders,
       port: currentPort
     });
-    showToast("已开始高速下载媒体流，可在「下载任务」查看进度");
+    showToast(
+      item.audioUrl
+        ? "已开始高速下载视频+音频轨，完成后将自动无损合成为有声 MP4"
+        : "已开始高速下载媒体流，可在「下载任务」查看进度"
+    );
     // Switch to Tasks tab automatically so user sees live progress immediately!
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === "tasks"));
     document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === "tab-tasks"));

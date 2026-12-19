@@ -1248,6 +1248,7 @@ mod tests {
         let req = DownloadRequest {
             url: format!("http://{}/master.m3u8", addr),
             original_url: None,
+            audio_url: None,
             filename: Some("demo_video".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 4,

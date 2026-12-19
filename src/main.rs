@@ -248,6 +248,7 @@ fn main() {
             let req = DownloadRequest {
                 url,
                 original_url: None,
+                audio_url: None,
                 filename,
                 save_dir,
                 max_threads: threads.unwrap_or(cfg.default_threads).clamp(1, 64),

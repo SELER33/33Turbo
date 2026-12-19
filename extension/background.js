@@ -50,7 +50,59 @@ const CAPTURED_HEADER_WHITELIST = new Set([
   "x-requested-with"
 ]);
 const recentRequestMeta = new Map(); // url -> { method, extraHeaders, referer, ts }
-const tabMediaMap = new Map(); // tabId -> Map<url, MediaItem>
+const tabMediaMap = new Map(); // tabId -> Map<dedupKey, MediaItem>
+const MEDIA_STORAGE_KEY = "turbodlTabMediaV1";
+let mediaHydrated = false;
+let mediaHydratePromise = null;
+let mediaPersistTimer = null;
+
+async function hydrateTabMediaStore() {
+  if (mediaHydrated) return;
+  if (mediaHydratePromise) return mediaHydratePromise;
+  mediaHydratePromise = (async () => {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.session) {
+        const res = await chrome.storage.session.get(MEDIA_STORAGE_KEY);
+        const raw = res && res[MEDIA_STORAGE_KEY];
+        if (raw && typeof raw === "object") {
+          for (const [tidStr, entries] of Object.entries(raw)) {
+            const tid = Number(tidStr);
+            if (!Number.isFinite(tid) || !Array.isArray(entries)) continue;
+            let bucket = tabMediaMap.get(tid);
+            if (!bucket) {
+              bucket = new Map();
+              tabMediaMap.set(tid, bucket);
+            }
+            for (const item of entries) {
+              if (item && item.key && !bucket.has(item.key)) {
+                bucket.set(item.key, item);
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+    mediaHydrated = true;
+  })();
+  return mediaHydratePromise;
+}
+
+function schedulePersistTabMedia() {
+  if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.session) return;
+  if (mediaPersistTimer) return;
+  mediaPersistTimer = setTimeout(() => {
+    mediaPersistTimer = null;
+    try {
+      const obj = {};
+      for (const [tid, bucket] of tabMediaMap.entries()) {
+        if (bucket.size > 0) {
+          obj[String(tid)] = Array.from(bucket.values()).slice(-30);
+        }
+      }
+      chrome.storage.session.set({ [MEDIA_STORAGE_KEY]: obj }).catch(() => {});
+    } catch {}
+  }, 180);
+}
 
 function inferMediaName(urlStr, fallbackKind) {
   try {
@@ -59,19 +111,48 @@ function inferMediaName(urlStr, fallbackKind) {
     if (last && last.length <= 120) return last;
   } catch {}
   if (fallbackKind === "hls") return "stream.m3u8";
-  if (fallbackKind === "audio") return "audio.mp3";
+  if (fallbackKind === "audio" || fallbackKind === "dash-audio") return "audio.m4s";
   return "video.mp4";
 }
 
-function detectMediaKind(urlStr, contentType, contentLength) {
+function parseTotalFromContentRange(headerVal) {
+  if (!headerVal) return 0;
+  const m = /\/(\d+)\s*$/.exec(String(headerVal));
+  return m ? parseInt(m[1], 10) || 0 : 0;
+}
+
+function inferBiliQualityLabel(pathname) {
+  const m = /-1-(\d+)\.m4s$/i.exec(pathname || "");
+  if (!m) return "";
+  const id = parseInt(m[1], 10);
+  if (id === 30120 || id === 100026 || id === 100027 || id === 100028) return "4K 超清";
+  if (id === 30112 || id === 30116 || id === 100025) return "1080P 高码率";
+  if (id === 30080 || id === 100024 || id === 30077) return "1080P 高清";
+  if (id === 30064 || id === 100023 || id === 30066) return "720P 高清";
+  if (id === 30032 || id === 100022 || id === 30033) return "480P 清晰";
+  if (id === 30016 || id === 30011) return "360P 流畅";
+  return "";
+}
+
+function isBiliAudioM4s(pathname) {
+  const m = /-1-(\d+)\.m4s$/i.exec(pathname || "");
+  if (!m) return false;
+  const id = parseInt(m[1], 10);
+  return id >= 30200 && id < 30300;
+}
+
+function detectMediaKind(urlStr, contentType, contentLength, totalRangeSize = 0) {
   if (!urlStr || isLocalhostUrl(urlStr)) return null;
-  let lowPath = "";
+  let u;
   try {
-    lowPath = new URL(urlStr).pathname.toLowerCase();
+    u = new URL(urlStr);
   } catch {
     return null;
   }
+  const lowPath = u.pathname.toLowerCase();
+  const host = u.hostname.toLowerCase();
   const ct = String(contentType || "").toLowerCase().split(";")[0].trim();
+  const effectiveSize = totalRangeSize > 0 ? totalRangeSize : contentLength;
 
   // HLS playlist (.m3u8 / mpegurl)
   if (
@@ -80,11 +161,34 @@ function detectMediaKind(urlStr, contentType, contentLength) {
     ct === "application/x-mpegurl" ||
     ct === "audio/mpegurl"
   ) {
-    return { kind: "hls", label: "HLS" };
+    return { kind: "hls", label: "HLS", size: effectiveSize };
   }
 
-  // Skip raw HLS/DASH chunk fragments (.ts / .m4s) so the media list stays clean
-  if (lowPath.endsWith(".ts") || lowPath.endsWith(".m4s") || ct === "video/mp2t") {
+  // Bilibili / DASH full-track .m4s (separated video & audio streams fetched via Range requests)
+  if (lowPath.endsWith(".m4s")) {
+    const isBiliHost =
+      host.includes("bilivideo.") ||
+      host.includes("hdslb.") ||
+      host.includes("akamaized.") ||
+      /-1-\d+\.m4s$/i.test(lowPath);
+    if (isBiliHost) {
+      if (isBiliAudioM4s(lowPath)) {
+        return { kind: "dash-audio", label: "音频轨", size: effectiveSize };
+      }
+      const q = inferBiliQualityLabel(lowPath);
+      return {
+        kind: "dash-video",
+        label: q ? `B站 ${q}` : "B站视频轨",
+        quality: q || "视频流",
+        size: effectiveSize
+      };
+    }
+    // Non-Bilibili short HLS fMP4 fragments stay filtered to avoid clutter
+    return null;
+  }
+
+  // Skip raw HLS MPEG-TS chunk fragments (.ts)
+  if (lowPath.endsWith(".ts") || ct === "video/mp2t") {
     return null;
   }
 
@@ -97,8 +201,8 @@ function detectMediaKind(urlStr, contentType, contentLength) {
     lowPath.endsWith(".mkv") ||
     lowPath.endsWith(".mov")
   ) {
-    if (contentLength > 0 && contentLength < 128 * 1024) return null;
-    return { kind: "video", label: "视频" };
+    if (effectiveSize > 0 && effectiveSize < 128 * 1024) return null;
+    return { kind: "video", label: "视频", size: effectiveSize };
   }
 
   // Direct audio streams
@@ -110,17 +214,73 @@ function detectMediaKind(urlStr, contentType, contentLength) {
     lowPath.endsWith(".ogg") ||
     lowPath.endsWith(".wav")
   ) {
-    if (contentLength > 0 && contentLength < 64 * 1024) return null;
-    return { kind: "audio", label: "音频" };
+    if (effectiveSize > 0 && effectiveSize < 64 * 1024) return null;
+    return { kind: "audio", label: "音频", size: effectiveSize };
   }
 
   return null;
 }
 
+function buildDisplayMediaList(rawItems) {
+  const paired = [];
+  const videos = rawItems.filter((x) => x.kind === "dash-video");
+  const audios = rawItems.filter((x) => x.kind === "dash-audio");
+  const bestAudio = audios.slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+
+  // Already-paired av-mp4 items (e.g. from Bilibili playinfo)
+  const seenKeys = new Set();
+  for (const item of rawItems) {
+    if (item.kind === "av-mp4") {
+      seenKeys.add(item.key);
+      paired.push(item);
+    }
+  }
+
+  // Auto-pair sniffed DASH video.m4s + best audio.m4s into one-click 有声 MP4!
+  if (videos.length > 0 && bestAudio) {
+    for (const v of videos) {
+      const k = `paired:${v.key}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      paired.push({
+        key: k,
+        url: v.url,
+        audioUrl: bestAudio.url,
+        kind: "av-mp4",
+        label: v.quality ? `有声 MP4 · ${v.quality}` : "有声 MP4",
+        filename: v.filename,
+        size: (v.size || 0) + (bestAudio.size || 0),
+        referer: v.referer || bestAudio.referer || "https://www.bilibili.com/",
+        extraHeaders: v.extraHeaders || {},
+        ts: Math.max(v.ts || 0, bestAudio.ts || 0)
+      });
+    }
+  } else {
+    // If only video or only audio arrived so far, still show it so user sees detection works
+    for (const v of videos) paired.push(v);
+    for (const a of audios) paired.push(a);
+  }
+
+  for (const item of rawItems) {
+    if (item.kind === "hls" || item.kind === "video" || item.kind === "audio") {
+      paired.push(item);
+    }
+  }
+
+  paired.sort((a, b) => {
+    const rank = (k) => (k === "av-mp4" ? 0 : k === "hls" ? 1 : k === "video" ? 2 : 3);
+    const dr = rank(a.kind) - rank(b.kind);
+    if (dr !== 0) return dr;
+    return (b.size || 0) - (a.size || 0) || (b.ts || 0) - (a.ts || 0);
+  });
+  return paired;
+}
+
 function updateTabMediaBadge(tabId) {
   if (typeof chrome === "undefined" || !chrome.action || tabId < 0) return;
-  const items = tabMediaMap.get(tabId);
-  const count = items ? items.size : 0;
+  const bucket = tabMediaMap.get(tabId);
+  const display = bucket ? buildDisplayMediaList(Array.from(bucket.values())) : [];
+  const count = display.length;
   try {
     chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : "" });
     if (count > 0) {
@@ -129,9 +289,20 @@ function updateTabMediaBadge(tabId) {
   } catch {}
 }
 
-function recordDetectedMedia(tabId, urlStr, contentType, contentLength) {
+function mediaDedupKey(urlStr, kind) {
+  try {
+    const u = new URL(urlStr);
+    if (kind === "dash-video" || kind === "dash-audio") {
+      // Deduplicate repeated Range chunk requests of the exact same Bilibili .m4s stream
+      return `${kind}:${u.pathname}`;
+    }
+  } catch {}
+  return `${kind}:${urlStr}`;
+}
+
+function recordDetectedMedia(tabId, urlStr, contentType, contentLength, totalRangeSize = 0) {
   if (typeof tabId !== "number" || tabId < 0) return;
-  const detected = detectMediaKind(urlStr, contentType, contentLength);
+  const detected = detectMediaKind(urlStr, contentType, contentLength, totalRangeSize);
   if (!detected) return;
   let bucket = tabMediaMap.get(tabId);
   if (!bucket) {
@@ -139,13 +310,17 @@ function recordDetectedMedia(tabId, urlStr, contentType, contentLength) {
     tabMediaMap.set(tabId, bucket);
   }
   const reqCtx = getCapturedRequestContext(urlStr, null);
-  const prev = bucket.get(urlStr);
-  bucket.set(urlStr, {
+  const key = mediaDedupKey(urlStr, detected.kind);
+  const prev = bucket.get(key);
+  const bestSize = Math.max(detected.size || 0, prev?.size || 0);
+  bucket.set(key, {
+    key,
     url: urlStr,
     kind: detected.kind,
     label: detected.label,
+    quality: detected.quality || prev?.quality || "",
     filename: prev?.filename || inferMediaName(urlStr, detected.kind),
-    size: contentLength > 0 ? contentLength : (prev?.size || 0),
+    size: bestSize,
     contentType: contentType || prev?.contentType || "",
     referer: reqCtx.referer || prev?.referer || null,
     extraHeaders: Object.keys(reqCtx.extraHeaders || {}).length ? reqCtx.extraHeaders : (prev?.extraHeaders || {}),
@@ -156,6 +331,7 @@ function recordDetectedMedia(tabId, urlStr, contentType, contentLength) {
     bucket.delete(oldest);
   }
   updateTabMediaBadge(tabId);
+  schedulePersistTabMedia();
 }
 
 function pruneRecentRequests(now = Date.now()) {
@@ -413,6 +589,7 @@ function extractBaseName(pathStr) {
 async function dispatchToEngine({
   url,
   originalUrl,
+  audioUrl,
   filename,
   referer,
   extraHeaders,
@@ -428,6 +605,7 @@ async function dispatchToEngine({
     body: JSON.stringify({
       url,
       original_url: originalUrl && originalUrl !== url ? originalUrl : null,
+      audio_url: audioUrl || null,
       filename: filename || null,
       threads: threads || 32,
       referer: referer || null,
@@ -594,16 +772,21 @@ function stopHandoverWatcher() {
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
+  hydrateTabMediaStore();
+
   if (chrome.webRequest) {
     chrome.webRequest.onBeforeRequest.addListener(
       (details) => {
         if (details.type === "main_frame" && details.tabId >= 0) {
           tabMediaMap.delete(details.tabId);
           updateTabMediaBadge(details.tabId);
+          schedulePersistTabMedia();
         }
         recordRequestMethod(details.url, details.method);
         if (details.tabId >= 0 && details.url && /\.m3u8(\?|#|$)/i.test(details.url)) {
-          recordDetectedMedia(details.tabId, details.url, "application/vnd.apple.mpegurl", 0);
+          hydrateTabMediaStore().then(() =>
+            recordDetectedMedia(details.tabId, details.url, "application/vnd.apple.mpegurl", 0, 0)
+          );
         }
       },
       { urls: ["http://*/*", "https://*/*"] }
@@ -630,13 +813,17 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         if (details.tabId < 0 || !details.responseHeaders) return;
         let ct = "";
         let cl = 0;
+        let crTotal = 0;
         for (const h of details.responseHeaders) {
           if (!h || !h.name) continue;
           const low = h.name.toLowerCase();
           if (low === "content-type") ct = h.value || "";
           else if (low === "content-length") cl = parseInt(h.value || "0", 10) || 0;
+          else if (low === "content-range") crTotal = parseTotalFromContentRange(h.value);
         }
-        recordDetectedMedia(details.tabId, details.url, ct, cl);
+        hydrateTabMediaStore().then(() =>
+          recordDetectedMedia(details.tabId, details.url, ct, cl, crTotal)
+        );
       },
       { urls: ["http://*/*", "https://*/*"] },
       ["responseHeaders"]
@@ -646,6 +833,18 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   if (chrome.tabs && chrome.tabs.onRemoved) {
     chrome.tabs.onRemoved.addListener((tabId) => {
       tabMediaMap.delete(tabId);
+      schedulePersistTabMedia();
+    });
+  }
+
+  if (chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      // Clear stale media when Bilibili SPA switches to another BV video without full page reload
+      if (changeInfo.url && /bilibili\.com\/(video|bangumi)\//i.test(changeInfo.url)) {
+        tabMediaMap.delete(tabId);
+        updateTabMediaBadge(tabId);
+        schedulePersistTabMedia();
+      }
     });
   }
 
@@ -768,19 +967,38 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       } else if (msg.type === "CANCEL_URL_REFRESH") {
         await chrome.storage.local.remove("pendingUrlRefresh");
         sendResponse({ ok: true });
+      } else if (msg.type === "REPORT_PAGE_MEDIA") {
+        await hydrateTabMediaStore();
+        const tid = _sender && _sender.tab && typeof _sender.tab.id === "number" ? _sender.tab.id : -1;
+        if (tid >= 0 && Array.isArray(msg.items) && msg.items.length > 0) {
+          let bucket = tabMediaMap.get(tid);
+          if (!bucket) {
+            bucket = new Map();
+            tabMediaMap.set(tid, bucket);
+          }
+          for (const item of msg.items) {
+            if (!item || !item.url || !item.key) continue;
+            bucket.set(item.key, {
+              ...item,
+              ts: Date.now()
+            });
+          }
+          updateTabMediaBadge(tid);
+          schedulePersistTabMedia();
+        }
+        sendResponse({ ok: true });
       } else if (msg.type === "GET_TAB_MEDIA") {
+        await hydrateTabMediaStore();
         const bucket = tabMediaMap.get(msg.tabId);
-        const items = bucket ? Array.from(bucket.values()) : [];
-        items.sort((a, b) => {
-          if (a.kind === "hls" && b.kind !== "hls") return -1;
-          if (b.kind === "hls" && a.kind !== "hls") return 1;
-          return (b.ts || 0) - (a.ts || 0);
-        });
+        const raw = bucket ? Array.from(bucket.values()) : [];
+        const items = buildDisplayMediaList(raw);
         sendResponse({ ok: true, items });
       } else if (msg.type === "CLEAR_TAB_MEDIA") {
+        await hydrateTabMediaStore();
         if (typeof msg.tabId === "number") {
           tabMediaMap.delete(msg.tabId);
           updateTabMediaBadge(msg.tabId);
+          schedulePersistTabMedia();
         }
         sendResponse({ ok: true });
       } else if (msg.type === "INSPECT_HLS") {
@@ -809,6 +1027,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         const task = await dispatchToEngine({
           url: msg.url,
           originalUrl: msg.url,
+          audioUrl: msg.audioUrl || null,
           filename: msg.filename || null,
           referer: msg.referer || null,
           extraHeaders: msg.extraHeaders || {},
@@ -817,7 +1036,10 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           browserHandover: useHandover,
           handoverMaxBytes: maxBytes
         });
-        notify("TurboDL 已开始下载媒体流", `${task.filename}`);
+        notify(
+          msg.audioUrl ? "TurboDL 已开始下载并合成有声 MP4" : "TurboDL 已开始下载媒体流",
+          `${task.filename}`
+        );
         sendResponse({ ok: true, task });
       } else if (msg.type === "PRE_INTERCEPT_CLICK") {
         // Zero-consumption pre-click takeover from content.js for static direct file links
@@ -1036,6 +1258,8 @@ if (typeof module !== "undefined" && module.exports) {
     recordRequestMethod,
     recordRequestHeaders,
     getCapturedRequestContext,
-    detectMediaKind
+    detectMediaKind,
+    buildDisplayMediaList,
+    parseTotalFromContentRange
   };
 }

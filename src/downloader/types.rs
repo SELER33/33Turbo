@@ -13,6 +13,9 @@ pub struct DownloadRequest {
     pub url: String,
     #[serde(default)]
     pub original_url: Option<String>,
+    /// Optional separated audio stream URL (e.g. Bilibili DASH audio .m4s) to download & mux into MP4.
+    #[serde(default)]
+    pub audio_url: Option<String>,
     pub filename: Option<String>,
     pub save_dir: PathBuf,
     pub max_threads: usize,

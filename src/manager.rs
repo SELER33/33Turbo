@@ -65,6 +65,7 @@ impl DownloadManager {
         let req = DownloadRequest {
             url: "http://127.0.0.1/mock".to_string(),
             original_url: None,
+            audio_url: None,
             filename: Some(filename.to_string()),
             save_dir: staged_path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             max_threads: 1,
@@ -138,6 +139,7 @@ impl DownloadManager {
             let req = DownloadRequest {
                 url: snap.url.clone(),
                 original_url: None,
+                audio_url: None,
                 filename: Some(snap.filename.clone()),
                 save_dir: PathBuf::from(&cfg.download_dir),
                 max_threads: snap.max_threads.clamp(1, 64),
@@ -240,6 +242,7 @@ impl DownloadManager {
             let req = DownloadRequest {
                 url: cp.url.clone(),
                 original_url: cp.original_url.clone(),
+                audio_url: None,
                 filename: Some(cp.filename.clone()),
                 save_dir: cp.save_dir.clone(),
                 max_threads: cp.max_threads.clamp(1, 64),
@@ -1142,6 +1145,7 @@ mod tests {
             .map(|i| DownloadRequest {
                 url: format!("http://{}/item/{}", addr, i),
                 original_url: None,
+                audio_url: None,
                 filename: Some(format!("batch_{}.bin", i)),
                 save_dir: tmp_dir.clone(),
                 max_threads: 1,

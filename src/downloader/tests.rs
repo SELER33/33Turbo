@@ -92,6 +92,7 @@ use tokio::sync::watch;
         let req = DownloadRequest {
             url: url.clone(),
             original_url: None,
+            audio_url: None,
             filename: Some("test_out.bin".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 8,
@@ -207,6 +208,7 @@ use tokio::sync::watch;
         let req = DownloadRequest {
             url: format!("http://{}/signed/big.zip", addr),
             original_url: None,
+            audio_url: None,
             filename: Some("big.zip".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 8,
@@ -275,6 +277,7 @@ use tokio::sync::watch;
         let req = DownloadRequest {
             url: format!("http://{}/cdn/payload.bin", addr),
             original_url: None,
+            audio_url: None,
             filename: Some("pausable.bin".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 4,
@@ -399,6 +402,7 @@ use tokio::sync::watch;
         let req = DownloadRequest {
             url: format!("http://{}/h2only.bin", addr),
             original_url: None,
+            audio_url: None,
             filename: Some("h2only.bin".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 2,
@@ -490,6 +494,7 @@ use tokio::sync::watch;
         let req = DownloadRequest {
             url: format!("http://{}/protected.bin", addr),
             original_url: None,
+            audio_url: None,
             filename: Some("protected.bin".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 2,

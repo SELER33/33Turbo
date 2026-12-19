@@ -1,5 +1,7 @@
 mod client;
+mod dual;
 mod hls;
+mod mp4mux;
 mod storage;
 mod types;
 mod worker;
@@ -65,10 +67,35 @@ pub async fn run_download(
     ctrl_rx: watch::Receiver<ControlSignal>,
     resume_from: Option<ResumeCheckpoint>,
 ) -> Result<DownloadOutcome, String> {
+    if let Some(audio_url) = req
+        .audio_url
+        .clone()
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return dual::run_dual_av_download(
+            task_id,
+            req,
+            audio_url,
+            cfg,
+            snapshot_lock,
+            ctrl_rx,
+        )
+        .await;
+    }
     if is_hls_url(&req.url) {
         return run_hls_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
     }
+    run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from).await
+}
 
+pub(super) async fn run_http_download(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+) -> Result<DownloadOutcome, String> {
     let mut active_client = build_http_client(&cfg)?;
     let download_started_at = Instant::now();
     let max_threads = req.max_threads.clamp(1, 64);

@@ -45,6 +45,7 @@ pub struct SpeedTestStartPayload {
 pub struct CreateTaskPayload {
     pub url: String,
     pub original_url: Option<String>,
+    pub audio_url: Option<String>,
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub threads: Option<usize>,
@@ -365,6 +366,7 @@ async fn create_task_handler(
     let req = DownloadRequest {
         url,
         original_url: payload.original_url.filter(|s| !s.trim().is_empty()),
+        audio_url: payload.audio_url.filter(|s| !s.trim().is_empty()),
         filename: payload.filename.filter(|s| !s.trim().is_empty()),
         save_dir,
         max_threads: payload.threads.unwrap_or(cfg.default_threads).clamp(1, 64),
@@ -412,6 +414,7 @@ async fn create_tasks_batch_handler(
             reqs.push(DownloadRequest {
                 url: u,
                 original_url: None,
+                audio_url: None,
                 filename: None,
                 save_dir: save_dir.clone(),
                 max_threads: threads,
