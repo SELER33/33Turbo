@@ -1,6 +1,6 @@
 [package]
 name = "turbo-dl"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "PCL2 ModNet-inspired high-speed multi-connection HTTP/1.1 downloader with Chrome/Edge MV3 extension"
 

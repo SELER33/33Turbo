@@ -1,8 +1,70 @@
 use super::storage::percent_decode;
 use crate::config::{resolve_proxy_url, AppConfig};
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT,
+};
 use reqwest::{Client, Proxy, StatusCode};
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const ALLOWED_EXTRA_HEADERS: &[&str] = &[
+    "origin",
+    "accept",
+    "accept-language",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "authorization",
+    "dnt",
+    "upgrade-insecure-requests",
+    "x-requested-with",
+    "pragma",
+    "cache-control",
+];
+
+/// Sanitize and apply browser-captured extra headers (whitelisted to prevent Host/Range/Cookie injection).
+pub(crate) fn apply_safe_extra_headers(headers: &mut HeaderMap, extra: &HashMap<String, String>) {
+    let mut applied = 0usize;
+    for (k, v) in extra {
+        if applied >= 20 {
+            break;
+        }
+        let lower = k.trim().to_ascii_lowercase();
+        if !ALLOWED_EXTRA_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        let clean_v = v.trim();
+        if clean_v.is_empty()
+            || clean_v.len() > 2048
+            || clean_v.contains('\r')
+            || clean_v.contains('\n')
+        {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(clean_v),
+        ) {
+            headers.insert(name, val);
+            applied += 1;
+        }
+    }
+}
+
+/// Strip sensitive auth headers before persisting a checkpoint to disk.
+pub(crate) fn strip_sensitive_headers(extra: &HashMap<String, String>) -> HashMap<String, String> {
+    extra
+        .iter()
+        .filter(|(k, _)| {
+            let low = k.trim().to_ascii_lowercase();
+            low != "authorization" && low != "cookie" && ALLOWED_EXTRA_HEADERS.contains(&low.as_str())
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
 
 /// Build an HTTP/1.1-only reqwest client so each concurrent worker opens a real independent TCP/TLS connection.
 /// Using HTTP/2 would multiplex all range requests onto a single TCP stream, defeating mainland China speedup.
@@ -71,10 +133,12 @@ pub async fn probe_replacement_url(
     ua: Option<&str>,
     referer: Option<&str>,
     cookie: Option<&str>,
+    extra_headers: &HashMap<String, String>,
     expected_size: Option<u64>,
 ) -> Result<String, String> {
     let client = build_http_client(cfg)?;
     let mut headers = HeaderMap::new();
+    apply_safe_extra_headers(&mut headers, extra_headers);
     let effective_ua = ua
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&cfg.default_user_agent);

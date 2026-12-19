@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -50,6 +51,8 @@ pub struct CreateTaskPayload {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub cookie: Option<String>,
+    #[serde(default)]
+    pub extra_headers: Option<HashMap<String, String>>,
     pub speed_limit_bps: Option<u64>,
     #[serde(default)]
     pub browser_handover: bool,
@@ -74,6 +77,8 @@ pub struct ReplaceUrlPayload {
     pub referer: Option<String>,
     pub cookie: Option<String>,
     pub user_agent: Option<String>,
+    #[serde(default)]
+    pub extra_headers: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -355,6 +360,7 @@ async fn create_task_handler(
         user_agent: payload.user_agent,
         referer: payload.referer,
         cookie: payload.cookie,
+        extra_headers: payload.extra_headers.unwrap_or_default(),
         speed_limit_bps: payload.speed_limit_bps.unwrap_or(cfg.speed_limit_bps),
         browser_handover: payload.browser_handover,
         handover_max_bytes: payload
@@ -401,6 +407,7 @@ async fn create_tasks_batch_handler(
                 user_agent: None,
                 referer: None,
                 cookie: None,
+                extra_headers: HashMap::new(),
                 speed_limit_bps: speed_limit,
                 browser_handover: payload.browser_handover,
                 handover_max_bytes: handover_max,
@@ -468,6 +475,7 @@ async fn replace_url_handler(
             payload.referer,
             payload.cookie,
             payload.user_agent,
+            payload.extra_headers,
         )
         .await
     {

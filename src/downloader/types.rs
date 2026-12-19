@@ -1,5 +1,6 @@
 use super::storage::infer_filename_from_url;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +19,8 @@ pub struct DownloadRequest {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub cookie: Option<String>,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
     pub speed_limit_bps: u64,
     #[serde(default)]
     pub browser_handover: bool,
@@ -56,6 +59,8 @@ pub struct ResumeCheckpoint {
     pub referer: Option<String>,
     #[serde(default)]
     pub user_agent: Option<String>,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
     pub save_dir: PathBuf,
     pub total_size: Option<u64>,
     pub supports_range: Option<bool>,

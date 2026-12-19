@@ -284,3 +284,21 @@ input:checked + .slider:before { transform: translateX(16px); }
   font-size: 10px; padding: 1px 5px; border-radius: 999px; flex-shrink: 0;
   background: rgba(245,158,11,0.18); color: #fcd34d;
 }
+.site-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; padding: 6px 10px; margin-bottom: 8px; font-size: 12px;
+}
+.site-bar.blocked {
+  border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.08);
+}
+.site-bar-info { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.site-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+  background: var(--green);
+}
+.site-bar.blocked .site-dot { background: var(--yellow); }
+.site-host {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-weight: 500;
+}

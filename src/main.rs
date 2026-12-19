@@ -254,6 +254,7 @@ fn main() {
                 user_agent: ua,
                 referer,
                 cookie,
+                extra_headers: std::collections::HashMap::new(),
                 speed_limit_bps: cfg.speed_limit_bps,
                 browser_handover: false,
                 handover_max_bytes: 0,

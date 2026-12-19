@@ -1,10 +1,11 @@
-const SETTINGS_VERSION = 4;
+const SETTINGS_VERSION = 5;
 const ONE_GIB = 1024 * 1024 * 1024;
 
 const DEFAULTS = {
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
+  preClickIntercept: true,
   syncToBrowserDownloads: true,
   directWriteOver1GB: true,
   port: 17890,
@@ -16,6 +17,8 @@ const DEFAULTS = {
     "objects.githubusercontent.com",
     "github-releases.githubusercontent.com"
   ],
+  blacklistDomains: [],
+  excludeExtensions: [".torrent", ".html", ".htm", ".m3u8"],
   threads: 32
 };
 
@@ -30,6 +33,8 @@ let taskFilter = "all";
 let taskSearchQuery = "";
 let batchModeOpen = false;
 let cachedAuthToken = "";
+let activeTabHost = "";
+let currentBlacklist = [];
 
 const endpoint = () => `http://127.0.0.1:${currentPort}`;
 
@@ -150,19 +155,65 @@ function setEngineConfigInputsDisabled(disabled) {
   }
 }
 
+function isHostInList(host, list) {
+  const h = (host || "").toLowerCase();
+  return (list || []).some((d) => {
+    const clean = String(d || "").trim().toLowerCase();
+    return clean && (h === clean || h.endsWith("." + clean));
+  });
+}
+
+function renderSiteQuickBar() {
+  const bar = document.getElementById("siteQuickBar");
+  if (!activeTabHost) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const blocked = isHostInList(activeTabHost, currentBlacklist);
+  bar.classList.remove("hidden");
+  bar.classList.toggle("blocked", blocked);
+  document.getElementById("siteHostText").textContent = blocked
+    ? `${activeTabHost}（已设为浏览器原生下载）`
+    : `当前站点：${activeTabHost}`;
+  const btn = document.getElementById("toggleSiteBtn");
+  btn.textContent = blocked ? "✅ 恢复接管" : "🚫 此网站不接管";
+  btn.className = blocked ? "btn-mini primary" : "btn-mini warn";
+}
+
+async function detectActiveTabHost() {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const rawUrl = tabs && tabs[0] && tabs[0].url;
+    if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+      activeTabHost = "";
+    } else {
+      const h = new URL(rawUrl).hostname.toLowerCase();
+      activeTabHost = h === "127.0.0.1" || h === "localhost" || h === "::1" ? "" : h;
+    }
+  } catch {
+    activeTabHost = "";
+  }
+  renderSiteQuickBar();
+}
+
 async function loadExtensionSettings() {
   const s = { ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) };
   currentPort = Number(s.port) || 17890;
+  currentBlacklist = Array.isArray(s.blacklistDomains) ? s.blacklistDomains : [];
   document.getElementById("enabled").checked = !!s.enabled;
   document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
+  document.getElementById("preClickIntercept").checked = s.preClickIntercept !== false;
   document.getElementById("syncToBrowserDownloads").checked = s.syncToBrowserDownloads !== false;
   document.getElementById("directWriteOver1GB").checked = s.directWriteOver1GB !== false;
   updateHandoverSubToggle();
   document.getElementById("interceptMode").value = s.interceptMode;
   document.getElementById("domains").value = (s.domains || []).join("\n");
+  document.getElementById("blacklistDomains").value = currentBlacklist.join("\n");
+  document.getElementById("excludeExtensions").value = (s.excludeExtensions || DEFAULTS.excludeExtensions).join(", ");
   document.getElementById("extPort").value = currentPort;
   document.getElementById("manualThreads").value = s.threads || 32;
   document.getElementById("extIdInfo").textContent = `扩展 ID: ${chrome.runtime.id} · Native Host: com.turbodl.host`;
+  await detectActiveTabHost();
 }
 
 async function loadEngineConfig() {
@@ -521,6 +572,24 @@ for (const tabBtn of document.querySelectorAll(".tab")) {
   });
 }
 
+document.getElementById("toggleSiteBtn").addEventListener("click", async () => {
+  if (!activeTabHost) return;
+  const blocked = isHostInList(activeTabHost, currentBlacklist);
+  if (blocked) {
+    currentBlacklist = currentBlacklist.filter((d) => {
+      const clean = String(d || "").trim().toLowerCase();
+      return clean && activeTabHost !== clean && !activeTabHost.endsWith("." + clean);
+    });
+    showToast(`已恢复接管 ${activeTabHost}`);
+  } else {
+    currentBlacklist = [...currentBlacklist, activeTabHost];
+    showToast(`已将 ${activeTabHost} 设为不接管（改走浏览器原生下载）`);
+  }
+  document.getElementById("blacklistDomains").value = currentBlacklist.join("\n");
+  await chrome.storage.local.set({ blacklistDomains: currentBlacklist });
+  renderSiteQuickBar();
+});
+
 document.getElementById("toggleEngineBtn").addEventListener("click", () => {
   if (engineOnline) stopEngine();
   else startEngine();
@@ -775,21 +844,48 @@ document.getElementById("taskList").addEventListener("keydown", (e) => {
 document.getElementById("saveAllBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("enabled").checked;
   const autoStartOnDownload = document.getElementById("autoStartOnDownload").checked;
+  const preClickIntercept = document.getElementById("preClickIntercept").checked;
   const syncToBrowserDownloads = document.getElementById("syncToBrowserDownloads").checked;
   const directWriteOver1GB = document.getElementById("directWriteOver1GB").checked;
   const interceptMode = document.getElementById("interceptMode").value;
   const domains = document
     .getElementById("domains")
     .value.split(/\r?\n/)
-    .map((d) => d.trim())
+    .map((d) => d.trim().toLowerCase())
     .filter(Boolean);
+  const blacklistDomains = document
+    .getElementById("blacklistDomains")
+    .value.split(/\r?\n/)
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  const excludeExtensions = document
+    .getElementById("excludeExtensions")
+    .value.split(/[,，\s]+/)
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean)
+    .map((x) => (x.startsWith(".") ? x : "." + x));
   const port = Math.max(1024, Math.min(65535, parseInt(document.getElementById("extPort").value, 10) || 17890));
   const threads = Math.max(1, Math.min(64, parseInt(document.getElementById("cfgThreads").value, 10) || 32));
   const maxConcurrent = Math.max(1, Math.min(10, parseInt(document.getElementById("cfgConcurrent").value, 10) || 3));
 
   currentPort = port;
+  currentBlacklist = blacklistDomains;
   document.getElementById("manualThreads").value = threads;
-  await chrome.storage.local.set({ settingsVersion: SETTINGS_VERSION, enabled, autoStartOnDownload, syncToBrowserDownloads, directWriteOver1GB, interceptMode, domains, port, threads });
+  await chrome.storage.local.set({
+    settingsVersion: SETTINGS_VERSION,
+    enabled,
+    autoStartOnDownload,
+    preClickIntercept,
+    syncToBrowserDownloads,
+    directWriteOver1GB,
+    interceptMode,
+    domains,
+    blacklistDomains,
+    excludeExtensions,
+    port,
+    threads
+  });
+  renderSiteQuickBar();
 
   if (engineOnline && cachedEngineConfig) {
     const nextCfg = {

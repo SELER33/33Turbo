@@ -3,6 +3,7 @@ use super::client::{
     parse_compact_iso8601_utc, parse_extended_iso8601_utc, parse_presigned_url_expiry,
 };
 use super::storage::{available_disk_space, check_disk_space_against};
+use std::collections::HashMap;
 use std::fs;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -97,6 +98,7 @@ use tokio::sync::watch;
             user_agent: None,
             referer: None,
             cookie: None,
+            extra_headers: HashMap::new(),
             speed_limit_bps: 0,
             browser_handover: false,
             handover_max_bytes: DEFAULT_HANDOVER_MAX_BYTES,
@@ -211,6 +213,7 @@ use tokio::sync::watch;
             user_agent: None,
             referer: None,
             cookie: None,
+            extra_headers: HashMap::new(),
             speed_limit_bps: 0,
             browser_handover: false,
             handover_max_bytes: DEFAULT_HANDOVER_MAX_BYTES,
@@ -278,6 +281,7 @@ use tokio::sync::watch;
             user_agent: None,
             referer: None,
             cookie: None,
+            extra_headers: HashMap::new(),
             speed_limit_bps: 0,
             browser_handover: false,
             handover_max_bytes: DEFAULT_HANDOVER_MAX_BYTES,
@@ -401,6 +405,7 @@ use tokio::sync::watch;
             user_agent: None,
             referer: None,
             cookie: None,
+            extra_headers: HashMap::new(),
             speed_limit_bps: 0,
             browser_handover: false,
             handover_max_bytes: 0,
@@ -419,6 +424,97 @@ use tokio::sync::watch;
         assert!(hits.load(Ordering::SeqCst) >= 2);
         assert_eq!(fs::read(&out_path).unwrap(), *payload);
         assert!(snapshot.lock().unwrap().protocol.is_some());
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_extra_headers_forwarding_and_sanitization() {
+        use super::client::strip_sensitive_headers;
+        let seen_origin = Arc::new(Mutex::new(String::new()));
+        let seen_sec_fetch = Arc::new(Mutex::new(String::new()));
+        let seen_origin_c = seen_origin.clone();
+        let seen_sec_fetch_c = seen_sec_fetch.clone();
+        let payload = Arc::new(vec![0x77u8; 32 * 1024]);
+        let payload_c = payload.clone();
+
+        let app = Router::new().route(
+            "/protected.bin",
+            get(move |headers: HeaderMap| {
+                let so = seen_origin_c.clone();
+                let sf = seen_sec_fetch_c.clone();
+                let data = payload_c.clone();
+                async move {
+                    if let Some(v) = headers.get("origin").and_then(|x| x.to_str().ok()) {
+                        *so.lock().unwrap() = v.to_string();
+                    }
+                    if let Some(v) = headers.get("sec-fetch-site").and_then(|x| x.to_str().ok()) {
+                        *sf.lock().unwrap() = v.to_string();
+                    }
+                    // Reject if origin header wasn't forwarded!
+                    if headers.get("origin").and_then(|x| x.to_str().ok()) != Some("https://cdn-site.example") {
+                        return (StatusCode::FORBIDDEN, "hotlink denied").into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, data.len().to_string())],
+                        data.as_ref().clone(),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut extra = HashMap::new();
+        extra.insert("origin".to_string(), "https://cdn-site.example".to_string());
+        extra.insert("sec-fetch-site".to_string(), "same-origin".to_string());
+        extra.insert("authorization".to_string(), "Bearer secret-token".to_string());
+        // Forbidden headers must be ignored
+        extra.insert("host".to_string(), "evil.example".to_string());
+
+        // Checkpoint sanitization must strip `authorization` and `host`, keeping `origin` & `sec-fetch-site`
+        let persisted = strip_sensitive_headers(&extra);
+        assert!(!persisted.contains_key("authorization"));
+        assert!(!persisted.contains_key("host"));
+        assert_eq!(persisted.get("origin").map(|s| s.as_str()), Some("https://cdn-site.example"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_hdr_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let req = DownloadRequest {
+            url: format!("http://{}/protected.bin", addr),
+            original_url: None,
+            filename: Some("protected.bin".to_string()),
+            save_dir: tmp_dir.clone(),
+            max_threads: 2,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            extra_headers: extra,
+            speed_limit_bps: 0,
+            browser_handover: false,
+            handover_max_bytes: 0,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+        let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("test-hdr".to_string(), &req)));
+        let (_tx, rx) = watch::channel(ControlSignal::Run);
+        let outcome = run_download("test-hdr".to_string(), req, cfg, snapshot, rx, None)
+            .await
+            .expect("download with forwarded Origin/Sec-Fetch headers should succeed");
+        let out_path = match outcome {
+            DownloadOutcome::Completed { path, .. } => path,
+            DownloadOutcome::Paused(_) => panic!("unexpected pause"),
+        };
+        assert_eq!(fs::read(&out_path).unwrap(), *payload);
+        assert_eq!(seen_origin.lock().unwrap().as_str(), "https://cdn-site.example");
+        assert_eq!(seen_sec_fetch.lock().unwrap().as_str(), "same-origin");
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp_dir);

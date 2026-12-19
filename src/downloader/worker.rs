@@ -1,7 +1,7 @@
 use super::client::{
-    format_error_chain, is_http2_fallback_error, is_presigned_url_expired,
-    parse_presigned_url_expiry, parse_total_from_content_range, refresh_redirected_url,
-    should_use_browser_handover, version_label,
+    apply_safe_extra_headers, format_error_chain, is_http2_fallback_error,
+    is_presigned_url_expired, parse_presigned_url_expiry, parse_total_from_content_range,
+    refresh_redirected_url, should_use_browser_handover, version_label,
 };
 use super::storage::{
     append_log, check_disk_space, infer_filename_from_url, parse_content_disposition,
@@ -96,6 +96,7 @@ async fn worker_run(
     };
 
     let mut headers = HeaderMap::new();
+    apply_safe_extra_headers(&mut headers, &req.extra_headers);
     if let Ok(v) = HeaderValue::from_str(&ua) {
         headers.insert(USER_AGENT, v);
     }

@@ -29,6 +29,14 @@
 
   <!-- Tab 1: Downloads -->
   <section id="tab-tasks" class="tab-pane active">
+    <div id="siteQuickBar" class="site-bar hidden">
+      <div class="site-bar-info">
+        <span class="site-dot" id="siteDot"></span>
+        <span class="site-host" id="siteHostText"></span>
+      </div>
+      <button id="toggleSiteBtn" class="btn-mini">🚫 此网站不接管</button>
+    </div>
+
     <div class="card">
       <div class="row gap6" id="singleUrlRow">
         <input id="manualUrl" class="grow" placeholder="粘贴下载链接（粘贴多行自动切批量导入）..." />
@@ -123,6 +131,13 @@
         </label>
       </div>
       <div class="row between item">
+        <span>点击静态直链前直接接管（防一次性链接失效）</span>
+        <label class="switch">
+          <input type="checkbox" id="preClickIntercept" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row between item">
         <span>回环同步到浏览器列表 (Ctrl+J)（关=直接落盘）</span>
         <label class="switch">
           <input type="checkbox" id="syncToBrowserDownloads" />
@@ -144,8 +159,16 @@
         </select>
       </div>
       <div class="field">
-        <label>接管域名白名单（每行一个）</label>
+        <label>接管域名白名单（仅指定域名模式生效，每行一个）</label>
         <textarea id="domains" rows="3"></textarea>
+      </div>
+      <div class="field">
+        <label>不接管域名黑名单（走浏览器原生下载，每行一个）</label>
+        <textarea id="blacklistDomains" rows="2" placeholder="例如 pan.example.com（也可在主面板一键拉黑当前网站）"></textarea>
+      </div>
+      <div class="field">
+        <label>不接管文件后缀（逗号分隔）</label>
+        <input id="excludeExtensions" placeholder=".torrent, .html, .htm, .m3u8" />
       </div>
       <div class="row between item">
         <span>本地 RPC 端口</span>

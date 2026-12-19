@@ -22,7 +22,7 @@ pub use types::{
 
 use crate::config::AppConfig;
 use crate::security::lock_or_recover;
-use client::parse_presigned_url_expiry;
+use client::{parse_presigned_url_expiry, strip_sensitive_headers};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
@@ -248,6 +248,7 @@ pub async fn run_download(
             effective_url: st.effective_url.clone(),
             referer: req.referer.clone(),
             user_agent: req.user_agent.clone(),
+            extra_headers: strip_sensitive_headers(&req.extra_headers),
             save_dir: req.save_dir.clone(),
             total_size: st.total_size,
             supports_range: st.supports_range,
@@ -318,6 +319,7 @@ pub async fn run_download(
                     effective_url: req.url.clone(),
                     referer: req.referer.clone(),
                     user_agent: req.user_agent.clone(),
+                    extra_headers: strip_sensitive_headers(&req.extra_headers),
                     save_dir: req.save_dir.clone(),
                     total_size: None,
                     supports_range: None,

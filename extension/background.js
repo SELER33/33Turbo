@@ -11,12 +11,13 @@ let startingEnginePromise = null;
 let handoverPollTimer = null;
 let cachedSessionToken = "";
 
-const SETTINGS_VERSION = 4;
+const SETTINGS_VERSION = 5;
 
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
+  preClickIntercept: true,
   syncToBrowserDownloads: true,
   directWriteOver1GB: true,
   port: 17890,
@@ -28,9 +29,102 @@ const DEFAULT_SETTINGS = {
     "objects.githubusercontent.com",
     "github-releases.githubusercontent.com"
   ],
+  blacklistDomains: [],
+  excludeExtensions: [".torrent", ".html", ".htm", ".m3u8"],
   minSizeBytes: 1024 * 1024, // 1 MiB (used in "all" mode)
   threads: 32
 };
+
+// Short-lived in-memory cache of browser request methods & anti-hotlink headers (never persisted to disk).
+const CAPTURED_HEADER_WHITELIST = new Set([
+  "origin",
+  "accept",
+  "accept-language",
+  "sec-fetch-site",
+  "sec-fetch-mode",
+  "sec-fetch-dest",
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  "authorization",
+  "x-requested-with"
+]);
+const recentRequestMeta = new Map(); // url -> { method, extraHeaders, referer, ts }
+
+function pruneRecentRequests(now = Date.now()) {
+  for (const [k, v] of recentRequestMeta) {
+    if (now - v.ts > 30_000) recentRequestMeta.delete(k);
+  }
+  while (recentRequestMeta.size > 300) {
+    const oldest = recentRequestMeta.keys().next().value;
+    recentRequestMeta.delete(oldest);
+  }
+}
+
+function recordRequestMethod(url, method) {
+  if (!url || isLocalhostUrl(url)) return;
+  const now = Date.now();
+  const prev = recentRequestMeta.get(url) || { method: "GET", extraHeaders: {}, referer: null, ts: now };
+  prev.method = (method || "GET").toUpperCase();
+  prev.ts = now;
+  recentRequestMeta.set(url, prev);
+  if (recentRequestMeta.size > 320) pruneRecentRequests(now);
+}
+
+function recordRequestHeaders(url, requestHeaders) {
+  if (!url || !Array.isArray(requestHeaders) || isLocalhostUrl(url)) return;
+  const now = Date.now();
+  const prev = recentRequestMeta.get(url) || { method: "GET", extraHeaders: {}, referer: null, ts: now };
+  const extra = {};
+  for (const h of requestHeaders) {
+    if (!h || !h.name || !h.value) continue;
+    const low = h.name.toLowerCase();
+    if (low === "referer") {
+      prev.referer = h.value;
+    } else if (CAPTURED_HEADER_WHITELIST.has(low)) {
+      extra[low] = h.value;
+    }
+  }
+  prev.extraHeaders = extra;
+  prev.ts = now;
+  recentRequestMeta.set(url, prev);
+  if (recentRequestMeta.size > 320) pruneRecentRequests(now);
+}
+
+function getCapturedRequestContext(url, fallbackUrl) {
+  const now = Date.now();
+  const hit = recentRequestMeta.get(url) || (fallbackUrl ? recentRequestMeta.get(fallbackUrl) : null);
+  if (!hit || now - hit.ts > 30_000) {
+    return { isPost: false, extraHeaders: {}, referer: null };
+  }
+  return {
+    isPost: hit.method && hit.method !== "GET" && hit.method !== "HEAD",
+    extraHeaders: hit.extraHeaders || {},
+    referer: hit.referer || null
+  };
+}
+
+function isExcludedExtension(urlStr, filename, excludeExtensions) {
+  if (!Array.isArray(excludeExtensions) || excludeExtensions.length === 0) return false;
+  const targets = [];
+  if (filename) targets.push(String(filename).toLowerCase());
+  try {
+    targets.push(new URL(urlStr).pathname.toLowerCase());
+  } catch {}
+  return excludeExtensions.some((raw) => {
+    const ext = String(raw || "").trim().toLowerCase();
+    if (!ext) return false;
+    const dotted = ext.startsWith(".") ? ext : "." + ext;
+    return targets.some((t) => t.endsWith(dotted));
+  });
+}
+
+function isBlacklisted(urlStr, referrerStr, blacklistDomains) {
+  if (!Array.isArray(blacklistDomains) || blacklistDomains.length === 0) return false;
+  if (matchesDomain(urlStr, blacklistDomains)) return true;
+  if (referrerStr && matchesDomain(referrerStr, blacklistDomains)) return true;
+  return false;
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -214,6 +308,7 @@ async function dispatchToEngine({
   originalUrl,
   filename,
   referer,
+  extraHeaders,
   threads,
   port,
   browserHandover,
@@ -230,6 +325,7 @@ async function dispatchToEngine({
       threads: threads || 32,
       referer: referer || null,
       cookie: cookie || null,
+      extra_headers: extraHeaders && Object.keys(extraHeaders).length ? extraHeaders : null,
       user_agent: navigator.userAgent,
       browser_handover: !!browserHandover,
       handover_max_bytes: typeof handoverMaxBytes === "number" ? handoverMaxBytes : ONE_GIB
@@ -246,7 +342,34 @@ async function dispatchToEngine({
   return task;
 }
 
-async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, port }) {
+// Wait briefly (<= 1.8s) to verify the engine's first packet succeeds before cancelling Chrome's download.
+// If the site rejects the engine (e.g. WAF 403 / one-time token 410), returns "failed" so we can seamlessly resume Chrome!
+async function verifyEngineTakeover(port, taskId, timeoutMs = 1800) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 120));
+    try {
+      const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}`);
+      if (!res.ok) return "failed";
+      const t = await res.json();
+      if (t.status === "failed") return "failed";
+      if (
+        t.downloaded > 0 ||
+        (t.total_size && t.total_size > 0) ||
+        t.status === "finished" ||
+        t.status === "handover" ||
+        t.status === "queued"
+      ) {
+        return "ok";
+      }
+    } catch {
+      return "failed";
+    }
+  }
+  return "timeout";
+}
+
+async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, extraHeaders, port }) {
   const cookie = await buildCookieHeader(url);
   const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}/replace-url`, {
     method: "POST",
@@ -256,6 +379,7 @@ async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, port 
       original_url: originalUrl && originalUrl !== url ? originalUrl : null,
       referer: referer || null,
       cookie: cookie || null,
+      extra_headers: extraHeaders && Object.keys(extraHeaders).length ? extraHeaders : null,
       user_agent: navigator.userAgent
     })
   });
@@ -363,6 +487,32 @@ function stopHandoverWatcher() {
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
+  if (chrome.webRequest) {
+    chrome.webRequest.onBeforeRequest.addListener(
+      (details) => {
+        recordRequestMethod(details.url, details.method);
+      },
+      { urls: ["http://*/*", "https://*/*"] }
+    );
+    try {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        (details) => {
+          recordRequestHeaders(details.url, details.requestHeaders);
+        },
+        { urls: ["http://*/*", "https://*/*"] },
+        ["requestHeaders", "extraHeaders"]
+      );
+    } catch {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        (details) => {
+          recordRequestHeaders(details.url, details.requestHeaders);
+        },
+        { urls: ["http://*/*", "https://*/*"] },
+        ["requestHeaders"]
+      );
+    }
+  }
+
   chrome.runtime.onInstalled.addListener(async () => {
     const cur = await chrome.storage.local.get(null);
     if (cur.enabled === undefined) {
@@ -371,9 +521,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       await chrome.storage.local.set({
         settingsVersion: SETTINGS_VERSION,
         interceptMode: (cur.settingsVersion || 0) < 2 ? "all" : (cur.interceptMode || "all"),
-        autoStartOnDownload: true,
+        autoStartOnDownload: cur.autoStartOnDownload !== false,
+        preClickIntercept: cur.preClickIntercept !== false,
         syncToBrowserDownloads: cur.syncToBrowserDownloads !== false,
-        directWriteOver1GB: true
+        directWriteOver1GB: cur.directWriteOver1GB !== false,
+        blacklistDomains: Array.isArray(cur.blacklistDomains) ? cur.blacklistDomains : [],
+        excludeExtensions: Array.isArray(cur.excludeExtensions)
+          ? cur.excludeExtensions
+          : DEFAULT_SETTINGS.excludeExtensions
       });
     }
     chrome.contextMenus.removeAll(() => {
@@ -477,6 +632,53 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       } else if (msg.type === "CANCEL_URL_REFRESH") {
         await chrome.storage.local.remove("pendingUrlRefresh");
         sendResponse({ ok: true });
+      } else if (msg.type === "PRE_INTERCEPT_CLICK") {
+        // Zero-consumption pre-click takeover from content.js for static direct file links
+        const url = msg.url;
+        if (
+          !settings.enabled ||
+          settings.preClickIntercept === false ||
+          !url ||
+          isLocalhostUrl(url) ||
+          isBlacklisted(url, msg.referer, settings.blacklistDomains) ||
+          isExcludedExtension(url, msg.filename, settings.excludeExtensions)
+        ) {
+          sendResponse({ ok: true, handled: false });
+          return;
+        }
+        let online = await isEngineOnline(port);
+        if (!online && settings.autoStartOnDownload) {
+          online = await ensureEngineRunning(port).catch(() => false);
+        }
+        if (!online) {
+          sendResponse({ ok: true, handled: false });
+          return;
+        }
+        try {
+          const useHandover = settings.syncToBrowserDownloads !== false;
+          const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
+          const task = await dispatchToEngine({
+            url,
+            originalUrl: url,
+            filename: msg.filename || null,
+            referer: msg.referer || null,
+            extraHeaders: {},
+            threads: settings.threads,
+            port,
+            browserHandover: useHandover,
+            handoverMaxBytes: maxBytes
+          });
+          const verdict = await verifyEngineTakeover(port, task.id, 1800);
+          if (verdict === "failed") {
+            await authFetch(port, `/api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" }).catch(() => {});
+            sendResponse({ ok: true, handled: false });
+            return;
+          }
+          notify("TurboDL 已直连接管高速下载", `${task.filename}（零二次消耗）`);
+          sendResponse({ ok: true, handled: true, taskId: task.id });
+        } catch {
+          sendResponse({ ok: true, handled: false });
+        }
       } else {
         sendResponse({ ok: false, error: "未知消息类型" });
       }
@@ -518,6 +720,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     if (isLocalhostUrl(targetUrl)) return;
 
     const settings = await getSettings();
+    const reqCtx = getCapturedRequestContext(targetUrl, item.url);
 
     // Priority 0: Check if user clicked「🔄 换链续传」and we are waiting to capture a fresh signed URL!
     const pendingRefresh = await getPendingUrlRefresh();
@@ -531,7 +734,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           taskId: pendingRefresh.taskId,
           url: targetUrl,
           originalUrl: item.url || null,
-          referer: item.referrer || null,
+          referer: item.referrer || reqCtx.referer || null,
+          extraHeaders: reqCtx.extraHeaders,
           port: pendingRefresh.port || settings.port
         });
         await chrome.downloads.cancel(item.id).catch(() => {});
@@ -543,12 +747,23 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         return;
       } catch (err) {
         notify("TurboDL 换链续传失败", String(err.message || err));
-        // Fall through or stop so user sees what happened; don't cancel browser download on mismatch!
         return;
       }
     }
 
     if (!settings.enabled) return;
+
+    // Respect site blacklist, excluded file extensions, and POST-form downloads seamlessly
+    if (isBlacklisted(targetUrl, item.referrer || reqCtx.referer, settings.blacklistDomains)) {
+      return;
+    }
+    if (isExcludedExtension(targetUrl, extractBaseName(item.filename), settings.excludeExtensions)) {
+      return;
+    }
+    if (reqCtx.isPost) {
+      // POST form downloads cannot be replayed safely as GET; let Chrome finish natively without error.
+      return;
+    }
 
     // 探测到任何新下载时，直接自动静默启动下载引擎
     let online = await isEngineOnline(settings.port);
@@ -576,6 +791,10 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
     if (!online) return;
 
+    // Probe-before-cancel: pause Chrome's download first, let TurboDL verify first packet,
+    // and seamlessly resume Chrome if the server rejects TurboDL (anti-bot 403 / one-time token 410).
+    await chrome.downloads.pause(item.id).catch(() => {});
+
     try {
       const useHandover = settings.syncToBrowserDownloads !== false;
       const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
@@ -583,12 +802,27 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         url: targetUrl,
         originalUrl: item.url || null,
         filename: extractBaseName(item.filename),
-        referer: item.referrer || null,
+        referer: item.referrer || reqCtx.referer || null,
+        extraHeaders: reqCtx.extraHeaders,
         threads: settings.threads,
         port: settings.port,
         browserHandover: useHandover,
         handoverMaxBytes: maxBytes
       });
+
+      const verdict = await verifyEngineTakeover(settings.port, task.id, 1800);
+      if (verdict === "failed") {
+        await authFetch(settings.port, `/api/tasks/${encodeURIComponent(task.id)}`, {
+          method: "DELETE"
+        }).catch(() => {});
+        await chrome.downloads.resume(item.id).catch(() => {});
+        notify(
+          "已自动交还浏览器原生下载",
+          "该站点触发防盗链或一次性链接校验，已无缝恢复浏览器继续下载。"
+        );
+        return;
+      }
+
       await chrome.downloads.cancel(item.id).catch(() => {});
       await chrome.downloads.erase({ id: item.id }).catch(() => {});
       const hint = !useHandover
@@ -598,11 +832,22 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           : "完成后同步到浏览器下载列表";
       notify("TurboDL 已接管高速下载", `${task.filename}（${hint}）`);
     } catch (err) {
-      console.warn("[TurboDL] 接管失败，回退浏览器下载:", err);
+      console.warn("[TurboDL] 接管失败，自动恢复浏览器下载:", err);
+      await chrome.downloads.resume(item.id).catch(() => {});
     }
   });
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { isFreshActiveDownload, matchesDomain, isLocalhostUrl, sanitizeChromeFilename };
+  module.exports = {
+    isFreshActiveDownload,
+    matchesDomain,
+    isLocalhostUrl,
+    sanitizeChromeFilename,
+    isBlacklisted,
+    isExcludedExtension,
+    recordRequestMethod,
+    recordRequestHeaders,
+    getCapturedRequestContext
+  };
 }

@@ -71,6 +71,7 @@ impl DownloadManager {
             user_agent: None,
             referer: None,
             cookie: None,
+            extra_headers: HashMap::new(),
             speed_limit_bps: 0,
             browser_handover: true,
             handover_max_bytes: 0,
@@ -143,6 +144,7 @@ impl DownloadManager {
                 user_agent: None,
                 referer: snap.referer.clone(),
                 cookie: None,
+                extra_headers: HashMap::new(),
                 speed_limit_bps: cfg.speed_limit_bps,
                 browser_handover: false,
                 handover_max_bytes: 0,
@@ -244,6 +246,7 @@ impl DownloadManager {
                 user_agent: cp.user_agent.clone(),
                 referer: cp.referer.clone(),
                 cookie: None,
+                extra_headers: cp.extra_headers.clone(),
                 speed_limit_bps: cp.speed_limit_bps,
                 browser_handover: cp.browser_handover,
                 handover_max_bytes: cp.handover_max_bytes,
@@ -599,6 +602,7 @@ impl DownloadManager {
         new_referer: Option<String>,
         new_cookie: Option<String>,
         new_ua: Option<String>,
+        new_extra_headers: Option<HashMap<String, String>>,
     ) -> Result<ProgressSnapshot, String> {
         let trimmed = new_url.trim().to_string();
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -606,7 +610,7 @@ impl DownloadManager {
         }
 
         let cfg = self.get_config();
-        let (expected_size, fallback_ua, fallback_ref) = {
+        let (expected_size, fallback_ua, fallback_ref, fallback_extra) = {
             let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
             let snap = lock_or_recover(&entry.snapshot);
@@ -624,11 +628,13 @@ impl DownloadManager {
                 cp.total_size,
                 entry.req.user_agent.clone(),
                 entry.req.referer.clone(),
+                entry.req.extra_headers.clone(),
             )
         };
 
         let ua_to_use = new_ua.clone().or(fallback_ua);
         let ref_to_use = new_referer.clone().or(fallback_ref);
+        let extra_to_use = new_extra_headers.unwrap_or(fallback_extra);
 
         // Probe new URL & verify remote file size matches existing checkpoint before overwriting!
         let probed_final_url = probe_replacement_url(
@@ -637,6 +643,7 @@ impl DownloadManager {
             ua_to_use.as_deref(),
             ref_to_use.as_deref(),
             new_cookie.as_deref(),
+            &extra_to_use,
             expected_size,
         )
         .await?;
@@ -672,6 +679,9 @@ impl DownloadManager {
             }
             if let Some(u) = ua_to_use {
                 entry.req.user_agent = Some(u);
+            }
+            if !extra_to_use.is_empty() {
+                entry.req.extra_headers = extra_to_use;
             }
 
             {
@@ -1138,6 +1148,7 @@ mod tests {
                 user_agent: None,
                 referer: None,
                 cookie: None,
+                extra_headers: HashMap::new(),
                 speed_limit_bps: 0,
                 browser_handover: false,
                 handover_max_bytes: 0,
