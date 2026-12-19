@@ -75,6 +75,8 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
             "/api/tasks/:id",
             get(get_task_handler).delete(delete_task_handler),
         )
+        .route("/api/tasks/:id/pause", post(pause_task_handler))
+        .route("/api/tasks/:id/resume", post(resume_task_handler))
         .route("/api/tasks/:id/cancel", post(cancel_task_handler))
         .route("/api/tasks/:id/retry", post(retry_task_handler))
         .route("/api/tasks/:id/open-folder", post(open_folder_handler))
@@ -241,6 +243,20 @@ async fn create_task_handler(
     (StatusCode::CREATED, Json(snapshot)).into_response()
 }
 
+async fn pause_task_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.manager.pause_task(&id) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn resume_task_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.manager.resume_task(&id) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
+}
+
 async fn cancel_task_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
     if st.manager.cancel_task(&id) {
         StatusCode::NO_CONTENT.into_response()
@@ -251,8 +267,8 @@ async fn cancel_task_handler(State(st): State<ServerState>, Path(id): Path<Strin
 
 async fn retry_task_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
     match st.manager.retry_task(&id) {
-        Some(snap) => (StatusCode::CREATED, Json(snap)).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        Ok(snap) => (StatusCode::CREATED, Json(snap)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
     }
 }
 

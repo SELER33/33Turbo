@@ -110,6 +110,10 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-start-lg:hover { background: var(--green-h); }
 .btn-mini { padding: 3px 8px; font-size: 11px; background: #262c3b; color: var(--text); font-weight: 500; }
 .btn-mini:hover { background: #333b4e; }
+.btn-mini.primary { background: rgba(59,130,246,0.25); color: #bfdbfe; }
+.btn-mini.primary:hover { background: rgba(59,130,246,0.4); }
+.btn-mini.warn { background: rgba(245,158,11,0.2); color: #fde68a; }
+.btn-mini.warn:hover { background: rgba(245,158,11,0.34); }
 .btn-mini.danger { background: rgba(239,68,68,0.18); color: #fca5a5; }
 .btn-mini.danger:hover { background: rgba(239,68,68,0.3); }
 .link-btn { background: transparent; color: #60a5fa; padding: 2px 4px; font-size: 11.5px; font-weight: 500; }
@@ -142,6 +146,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .task-name { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; font-weight: 600; flex-shrink: 0; }
 .st-running { background: rgba(59,130,246,0.2); color: #93c5fd; }
+.st-paused { background: rgba(245,158,11,0.22); color: #fde68a; }
 .st-handover { background: rgba(168,85,247,0.22); color: #d8b4fe; }
 .st-queued { background: rgba(245,158,11,0.2); color: #fcd34d; }
 .st-finished { background: rgba(34,197,94,0.2); color: #86efac; }
@@ -162,7 +167,10 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px;
   font-size: 11px; color: var(--muted);
 }
-.task-err { color: #fca5a5; font-size: 11px; margin-top: 5px; word-break: break-all; }
+.task-err {
+  color: #fca5a5; font-size: 11px; margin-top: 5px;
+  word-break: break-word; max-height: 48px; overflow-y: auto; line-height: 1.4;
+}
 .actions { display: flex; gap: 4px; flex-shrink: 0; }
 .empty { text-align: center; color: var(--muted); padding: 28px 10px; font-size: 12px; }
 .ext-meta { margin-top: 8px; font-size: 10.5px; color: var(--muted); text-align: center; }

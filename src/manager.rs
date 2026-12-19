@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::downloader::{
-    run_download, sanitize_filename, unique_target_path, DownloadRequest, ProgressSnapshot,
-    TaskStatus,
+    is_presigned_url_expired, run_download, sanitize_filename, unique_target_path, ControlSignal,
+    DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint, TaskStatus,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -13,7 +13,8 @@ use tokio::sync::watch;
 struct TaskEntry {
     req: DownloadRequest,
     snapshot: Arc<Mutex<ProgressSnapshot>>,
-    cancel_tx: watch::Sender<bool>,
+    ctrl_tx: watch::Sender<ControlSignal>,
+    checkpoint: Option<ResumeCheckpoint>,
     handover_started: bool,
 }
 
@@ -53,14 +54,17 @@ impl DownloadManager {
         let cfg = self.get_config();
         let mut map = self.tasks.lock().unwrap();
         for mut snap in list.into_iter().take(50) {
-            if matches!(snap.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::Handover) {
+            if matches!(
+                snap.status,
+                TaskStatus::Running | TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Handover
+            ) {
                 continue;
             }
             snap.active_threads = 0;
             snap.speed_bps = 0;
             snap.handover_pending = false;
             snap.staging_path = None;
-            let (cancel_tx, _) = watch::channel(true);
+            let (ctrl_tx, _) = watch::channel(ControlSignal::Cancel);
             let req = DownloadRequest {
                 url: snap.url.clone(),
                 original_url: None,
@@ -68,7 +72,7 @@ impl DownloadManager {
                 save_dir: PathBuf::from(&cfg.download_dir),
                 max_threads: snap.max_threads.clamp(1, 64),
                 user_agent: None,
-                referer: None,
+                referer: snap.referer.clone(),
                 cookie: None,
                 speed_limit_bps: cfg.speed_limit_bps,
                 browser_handover: false,
@@ -78,7 +82,8 @@ impl DownloadManager {
                 TaskEntry {
                     req,
                     snapshot: Arc::new(Mutex::new(snap)),
-                    cancel_tx,
+                    ctrl_tx,
+                    checkpoint: None,
                     handover_started: false,
                 },
             );
@@ -130,7 +135,7 @@ impl DownloadManager {
 
         let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
         let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new(id.clone(), &req)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
 
         let initial = snapshot.lock().unwrap().clone();
         {
@@ -140,45 +145,118 @@ impl DownloadManager {
                 TaskEntry {
                     req: req.clone(),
                     snapshot: snapshot.clone(),
-                    cancel_tx,
+                    ctrl_tx,
+                    checkpoint: None,
                     handover_started: false,
                 },
             );
         }
 
+        self.spawn_task_runner(id, req, cfg, snapshot, ctrl_rx, None);
+        initial
+    }
+
+    fn spawn_task_runner(
+        &self,
+        id: String,
+        req: DownloadRequest,
+        cfg: AppConfig,
+        snapshot: Arc<Mutex<ProgressSnapshot>>,
+        ctrl_rx: watch::Receiver<ControlSignal>,
+        resume_from: Option<ResumeCheckpoint>,
+    ) {
         let mgr = self.clone();
         let task_id_for_cb = id.clone();
         let wants_handover = req.browser_handover;
         tokio::spawn(async move {
-            let res = run_download(id, req, cfg, snapshot, cancel_rx).await;
-            if res.is_ok() && wants_handover {
-                // Safety fallback: if browser never picks up staged file within 35s (e.g. browser closed),
-                // move file directly to download_dir so user never loses the downloaded file.
-                let mgr_fb = mgr.clone();
-                let tid = task_id_for_cb.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(35)).await;
-                    let should_fallback = {
-                        let map = mgr_fb.tasks.lock().unwrap();
-                        map.get(&tid).map(|e| {
-                            let s = e.snapshot.lock().unwrap();
-                            s.status == TaskStatus::Handover && !e.handover_started
-                        })
-                    };
-                    if should_fallback == Some(true) {
-                        let _ = mgr_fb.fallback_handover(&tid);
+            let res = run_download(id, req, cfg, snapshot, ctrl_rx, resume_from).await;
+            match res {
+                Ok(DownloadOutcome::Paused(cp)) => {
+                    let mut map = mgr.tasks.lock().unwrap();
+                    if let Some(entry) = map.get_mut(&task_id_for_cb) {
+                        entry.checkpoint = Some(cp);
                     }
-                });
-            } else {
-                mgr.save_history();
+                }
+                Ok(DownloadOutcome::Completed(_)) if wants_handover => {
+                    let mgr_fb = mgr.clone();
+                    let tid = task_id_for_cb.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(35)).await;
+                        let should_fallback = {
+                            let map = mgr_fb.tasks.lock().unwrap();
+                            map.get(&tid).map(|e| {
+                                let s = e.snapshot.lock().unwrap();
+                                s.status == TaskStatus::Handover && !e.handover_started
+                            })
+                        };
+                        if should_fallback == Some(true) {
+                            let _ = mgr_fb.fallback_handover(&tid);
+                        }
+                    });
+                }
+                _ => {
+                    mgr.save_history();
+                }
             }
         });
-
-        initial
     }
 
-    /// Return (staging_file_path, filename) for streaming to browser's native downloads API,
-    /// and mark `handover_started = true` so the safety fallback won't move the file mid-stream.
+    pub fn pause_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
+        let map = self.tasks.lock().unwrap();
+        let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
+        let snap = entry.snapshot.lock().unwrap();
+        if !matches!(snap.status, TaskStatus::Running | TaskStatus::Queued) {
+            return Err("当前状态无法暂停".to_string());
+        }
+        let _ = entry.ctrl_tx.send(ControlSignal::Pause);
+        Ok(snap.clone())
+    }
+
+    pub fn resume_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
+        let cfg = self.get_config();
+        let (req, snapshot, cp, ctrl_rx) = {
+            let mut map = self.tasks.lock().unwrap();
+            let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
+            let status = entry.snapshot.lock().unwrap().status;
+            if status != TaskStatus::Paused {
+                return Err("该任务未处于暂停状态".to_string());
+            }
+            let cp = entry.checkpoint.take();
+            let check_url = cp
+                .as_ref()
+                .map(|c| c.effective_url.as_str())
+                .unwrap_or(entry.req.url.as_str());
+            let has_permanent_origin = entry
+                .req
+                .original_url
+                .as_deref()
+                .map(|o| !o.is_empty() && o != check_url)
+                .unwrap_or(false);
+            if !has_permanent_origin && is_presigned_url_expired(check_url) {
+                if let Some(ref c) = cp {
+                    if c.temp_path.is_file() {
+                        let _ = fs::remove_file(&c.temp_path);
+                    }
+                }
+                let mut snap = entry.snapshot.lock().unwrap();
+                snap.status = TaskStatus::Failed;
+                snap.url_expired = true;
+                snap.error = Some(
+                    "暂停期间该限时签名链接已过期，无法直接续传；请点击「来源页」重新点击下载获取新链接"
+                        .to_string(),
+                );
+                return Err("暂停期间该限时签名链接已过期，请回到来源页重新下载".to_string());
+            }
+            let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
+            entry.ctrl_tx = new_tx;
+            (entry.req.clone(), entry.snapshot.clone(), cp, new_rx)
+        };
+
+        self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, cp);
+        let out = snapshot.lock().unwrap().clone();
+        Ok(out)
+    }
+
     pub fn begin_handover_stream(&self, id: &str) -> Result<(PathBuf, String), String> {
         let mut map = self.tasks.lock().unwrap();
         let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
@@ -195,7 +273,6 @@ impl DownloadManager {
         Ok((path, snap.filename.clone()))
     }
 
-    /// Mark browser handover complete: remove staging file & update `save_path` to the final browser path.
     pub fn complete_handover(
         &self,
         id: &str,
@@ -221,7 +298,6 @@ impl DownloadManager {
         Ok(updated)
     }
 
-    /// Fallback: move staged file directly into target `save_dir` and mark Finished.
     pub fn fallback_handover(&self, id: &str) -> Result<ProgressSnapshot, String> {
         let (staging_path, save_dir, filename) = {
             let map = self.tasks.lock().unwrap();
@@ -244,7 +320,7 @@ impl DownloadManager {
         fs::create_dir_all(&save_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
         let safe_name = sanitize_filename(&filename);
         let final_path = unique_target_path(&save_dir, &safe_name);
-        if let Err(_) = fs::rename(&staging_path, &final_path) {
+        if fs::rename(&staging_path, &final_path).is_err() {
             fs::copy(&staging_path, &final_path)
                 .map_err(|e| format!("移动暂存文件失败: {}", e))?;
             let _ = fs::remove_file(&staging_path);
@@ -281,44 +357,86 @@ impl DownloadManager {
     }
 
     pub fn cancel_task(&self, id: &str) -> bool {
-        let map = self.tasks.lock().unwrap();
-        if let Some(entry) = map.get(id) {
-            let _ = entry.cancel_tx.send(true);
-            return true;
+        let paused_temp = {
+            let mut map = self.tasks.lock().unwrap();
+            let entry = match map.get_mut(id) {
+                Some(e) => e,
+                None => return false,
+            };
+            let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
+            let mut snap = entry.snapshot.lock().unwrap();
+            let cp = entry.checkpoint.take();
+            if snap.status == TaskStatus::Paused {
+                snap.status = TaskStatus::Cancelled;
+                snap.active_threads = 0;
+                snap.speed_bps = 0;
+            }
+            cp.map(|c| c.temp_path)
+        };
+        if let Some(tmp) = paused_temp {
+            if tmp.is_file() {
+                let _ = fs::remove_file(tmp);
+            }
         }
-        false
+        self.save_history();
+        true
     }
 
-    pub fn retry_task(&self, id: &str) -> Option<ProgressSnapshot> {
-        let req = {
+    pub fn retry_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
+        let mut req = {
             let map = self.tasks.lock().unwrap();
-            let entry = map.get(id)?;
+            let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
             let status = entry.snapshot.lock().unwrap().status;
             if matches!(status, TaskStatus::Running | TaskStatus::Handover) {
-                return Some(entry.snapshot.lock().unwrap().clone());
+                return Ok(entry.snapshot.lock().unwrap().clone());
             }
             entry.req.clone()
         };
-        Some(self.add_task(req))
+
+        // If we saved a permanent original_url (e.g., GitHub release link before 302), retry from original_url!
+        if let Some(ref orig) = req.original_url {
+            if !orig.trim().is_empty() && orig != &req.url {
+                req.url = orig.clone();
+            }
+        } else if is_presigned_url_expired(&req.url) {
+            return Err("该临时签名链接已过期（一次性直链），无法直接重试，请点击「来源页」回到原网页重新点击下载".to_string());
+        }
+
+        // Remove the old failed/cancelled task so the UI replaces it cleanly instead of leaving duplicate dead cards.
+        self.remove_task(id);
+        Ok(self.add_task(req))
     }
 
     pub fn remove_task(&self, id: &str) -> bool {
-        let removed_staging = {
+        let cleanup_paths = {
             let mut map = self.tasks.lock().unwrap();
             let mut staged = None;
-            if let Some(entry) = map.get(id) {
-                let _ = entry.cancel_tx.send(true);
-                staged = entry.snapshot.lock().unwrap().staging_path.clone().map(PathBuf::from);
+            let mut paused_tmp = None;
+            if let Some(entry) = map.get_mut(id) {
+                let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
+                staged = entry
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .staging_path
+                    .clone()
+                    .map(PathBuf::from);
+                paused_tmp = entry.checkpoint.take().map(|c| c.temp_path);
             }
             if map.remove(id).is_some() {
-                Some(staged)
+                Some((staged, paused_tmp))
             } else {
                 None
             }
         };
-        if let Some(opt_staged) = removed_staging {
+        if let Some((opt_staged, opt_paused)) = cleanup_paths {
             if let Some(p) = opt_staged {
                 cleanup_staging_file(&p);
+            }
+            if let Some(p) = opt_paused {
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
             }
             self.save_history();
             return true;
@@ -334,7 +452,7 @@ impl DownloadManager {
                 let status = entry.snapshot.lock().unwrap().status;
                 matches!(
                     status,
-                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Handover
+                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused | TaskStatus::Handover
                 )
             });
             before.saturating_sub(map.len())

@@ -48,10 +48,36 @@ pub struct DownloadRequest {
 pub enum TaskStatus {
     Queued,
     Running,
+    Paused,
     Handover,
     Finished,
     Failed,
     Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResumeCheckpoint {
+    pub effective_url: String,
+    pub total_size: Option<u64>,
+    pub supports_range: Option<bool>,
+    pub downloaded: u64,
+    pub filename: String,
+    pub temp_path: PathBuf,
+    pub final_path: PathBuf,
+    pub segments: Vec<SegmentView>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DownloadOutcome {
+    Completed(PathBuf),
+    Paused(ResumeCheckpoint),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +117,10 @@ pub struct ProgressSnapshot {
     pub segments: Vec<SegmentView>,
     pub created_at: u64,
     #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub url_expired: bool,
+    #[serde(default)]
     pub handover_pending: bool,
     #[serde(default)]
     pub staging_path: Option<String>,
@@ -123,6 +153,8 @@ impl ProgressSnapshot {
             error: None,
             segments: Vec::new(),
             created_at: now,
+            referer: req.referer.clone(),
+            url_expired: false,
             handover_pending: false,
             staging_path: None,
         }
@@ -167,6 +199,7 @@ struct SharedTask {
     effective_url: String,
     url_expires_at: Option<Instant>,
     split_locked: bool,
+    split_cooldown_until: Option<Instant>,
     last_url_refresh_at: Option<Instant>,
     total_size: Option<u64>,
     supports_range: Option<bool>,
@@ -177,6 +210,7 @@ struct SharedTask {
     connect_total_ms: u64,
     connect_count: u64,
     consecutive_failures: usize,
+    total_failures: usize,
     last_error: Option<String>,
     fatal_error: Option<String>,
     file: Option<Arc<File>>,
@@ -300,13 +334,20 @@ impl SpeedLimiter {
     }
 }
 
+pub fn is_presigned_url_expired(url: &str) -> bool {
+    parse_presigned_url_expiry(url)
+        .map(|exp| Instant::now() >= exp)
+        .unwrap_or(false)
+}
+
 pub async fn run_download(
     task_id: String,
     req: DownloadRequest,
     cfg: AppConfig,
     snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<PathBuf, String> {
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+) -> Result<DownloadOutcome, String> {
     let client = build_http_client(&cfg)?;
     let max_threads = req.max_threads.clamp(1, 64);
     let ua = req
@@ -320,87 +361,201 @@ pub async fn run_download(
         cfg.speed_limit_bps
     }));
 
-    let initial_name = req
-        .filename
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| infer_filename_from_url(&req.url));
-
     let original_url = req
         .original_url
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| req.url.clone());
-    let initial_expiry = parse_presigned_url_expiry(&req.url);
 
-    let shared = Arc::new(Mutex::new(SharedTask {
-        original_url,
-        effective_url: req.url.clone(),
-        url_expires_at: initial_expiry,
-        split_locked: false,
-        last_url_refresh_at: None,
-        total_size: None,
-        supports_range: None,
-        downloaded: 0,
-        segments: vec![Segment {
-            id: 0,
-            start: 0,
-            done: 0,
-            state: SegmentState::Pending,
-            fail_count: 0,
-            next_retry_at: None,
-            generation: 0,
-        }],
-        next_segment_id: 1,
-        active_workers: 0,
-        connect_total_ms: 0,
-        connect_count: 0,
-        consecutive_failures: 0,
-        last_error: None,
-        fatal_error: None,
-        file: None,
-        temp_path: None,
-        final_path: None,
-        filename: initial_name,
-        unknown_size_done: false,
-    }));
+    let (shared, spawn_initial_seg0) = if let Some(cp) = resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some()) {
+        // Resume from existing paused checkpoint without losing already-written bytes!
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&cp.temp_path)
+            .map_err(|e| format!("无法重新打开暂停缓存文件: {}", e))?;
+        let mut next_id = 0usize;
+        let mut restored_segs = Vec::with_capacity(cp.segments.len());
+        for sv in cp.segments {
+            next_id = next_id.max(sv.id + 1);
+            let seg_state = if sv.state == SegmentState::Finished {
+                SegmentState::Finished
+            } else {
+                SegmentState::Error
+            };
+            restored_segs.push(Segment {
+                id: sv.id,
+                start: sv.start,
+                done: sv.done,
+                state: seg_state,
+                fail_count: 0,
+                next_retry_at: None,
+                generation: 0,
+            });
+        }
+        let exp = parse_presigned_url_expiry(&cp.effective_url);
+        let st = SharedTask {
+            original_url,
+            effective_url: cp.effective_url,
+            url_expires_at: exp,
+            split_locked: false,
+            split_cooldown_until: None,
+            last_url_refresh_at: None,
+            total_size: cp.total_size,
+            supports_range: cp.supports_range,
+            downloaded: cp.downloaded,
+            segments: restored_segs,
+            next_segment_id: next_id.max(1),
+            active_workers: 0,
+            connect_total_ms: 0,
+            connect_count: 0,
+            consecutive_failures: 0,
+            total_failures: 0,
+            last_error: None,
+            fatal_error: None,
+            file: Some(Arc::new(file)),
+            temp_path: Some(cp.temp_path),
+            final_path: Some(cp.final_path),
+            filename: cp.filename,
+            unknown_size_done: false,
+        };
+        (Arc::new(Mutex::new(st)), false)
+    } else {
+        let initial_name = req
+            .filename
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_filename_from_url(&req.url));
+        let initial_expiry = parse_presigned_url_expiry(&req.url);
+        let st = SharedTask {
+            original_url,
+            effective_url: req.url.clone(),
+            url_expires_at: initial_expiry,
+            split_locked: false,
+            split_cooldown_until: None,
+            last_url_refresh_at: None,
+            total_size: None,
+            supports_range: None,
+            downloaded: 0,
+            segments: vec![Segment {
+                id: 0,
+                start: 0,
+                done: 0,
+                state: SegmentState::Pending,
+                fail_count: 0,
+                next_retry_at: None,
+                generation: 0,
+            }],
+            next_segment_id: 1,
+            active_workers: 0,
+            connect_total_ms: 0,
+            connect_count: 0,
+            consecutive_failures: 0,
+            total_failures: 0,
+            last_error: None,
+            fatal_error: None,
+            file: None,
+            temp_path: None,
+            final_path: None,
+            filename: initial_name,
+            unknown_size_done: false,
+        };
+        (Arc::new(Mutex::new(st)), true)
+    };
 
     {
         let mut snap = snapshot_lock.lock().unwrap();
         snap.status = TaskStatus::Running;
         snap.error = None;
+        snap.url_expired = false;
     }
 
-    // Spawn initial segment 0 worker (plain GET, no Range header — discovers Content-Length & 302 final URL).
-    spawn_worker(
-        0,
-        0,
-        true,
-        client.clone(),
-        req.clone(),
-        ua.clone(),
-        shared.clone(),
-        limiter.clone(),
-        cancel_rx.clone(),
-    );
+    if spawn_initial_seg0 {
+        // Spawn initial segment 0 worker (plain GET, no Range header — discovers Content-Length & 302 final URL).
+        spawn_worker(
+            0,
+            0,
+            true,
+            client.clone(),
+            req.clone(),
+            ua.clone(),
+            shared.clone(),
+            limiter.clone(),
+            ctrl_rx.clone(),
+        );
+    }
 
     // PCL2-style scheduler loop (50ms tick) + weighted moving average speed & adaptive ramp-up.
     let mut last_tick = Instant::now();
-    let mut last_downloaded: u64 = 0;
+    let mut last_downloaded: u64 = shared.lock().unwrap().downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
     let mut speed_limit_low: u64 = INITIAL_SPEED_LOW;
+    let mut last_split_spawn_at: Option<Instant> = None;
     let max_failures = (max_threads * 2).max(12);
 
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        if *cancel_rx.borrow() {
+        let ctrl = *ctrl_rx.borrow();
+        if ctrl == ControlSignal::Cancel {
             cleanup_temp_file(&shared);
             let mut snap = snapshot_lock.lock().unwrap();
             snap.status = TaskStatus::Cancelled;
             snap.active_threads = 0;
             snap.speed_bps = 0;
             return Err("下载已取消".to_string());
+        }
+        if ctrl == ControlSignal::Pause {
+            // Wait briefly for active workers to notice Pause and release Arc<File>, then return checkpoint!
+            let wait_start = Instant::now();
+            while shared.lock().unwrap().active_workers > 0
+                && wait_start.elapsed() < Duration::from_secs(3)
+            {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let cp_opt = {
+                let mut st = shared.lock().unwrap();
+                if let Some(f) = st.file.take() {
+                    let _ = f.sync_data();
+                    drop(f);
+                }
+                match (st.temp_path.clone(), st.final_path.clone()) {
+                    (Some(temp_path), Some(final_path)) => Some(ResumeCheckpoint {
+                        effective_url: st.effective_url.clone(),
+                        total_size: st.total_size,
+                        supports_range: st.supports_range,
+                        downloaded: st.downloaded,
+                        filename: st.filename.clone(),
+                        temp_path,
+                        final_path,
+                        segments: st.to_segment_views(),
+                    }),
+                    _ => None,
+                }
+            };
+            {
+                let st = shared.lock().unwrap();
+                let mut snap = snapshot_lock.lock().unwrap();
+                snap.status = TaskStatus::Paused;
+                snap.active_threads = 0;
+                snap.speed_bps = 0;
+                snap.downloaded = st.downloaded;
+                snap.total_size = st.total_size;
+                snap.segments = st.to_segment_views();
+            }
+            return match cp_opt {
+                Some(cp) => Ok(DownloadOutcome::Paused(cp)),
+                None => Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                    effective_url: req.url.clone(),
+                    total_size: None,
+                    supports_range: None,
+                    downloaded: 0,
+                    filename: snapshot_lock.lock().unwrap().filename.clone(),
+                    temp_path: PathBuf::new(),
+                    final_path: PathBuf::new(),
+                    segments: Vec::new(),
+                })),
+            };
         }
 
         let now = Instant::now();
@@ -485,7 +640,7 @@ pub async fn run_download(
                     .unwrap_or("未知网络错误");
                 Some(Err(format!(
                     "重试 {} 次后仍失败，最后错误: {}",
-                    st.consecutive_failures.max(1),
+                    st.total_failures.max(st.consecutive_failures).max(1),
                     detail
                 )))
             } else {
@@ -577,7 +732,17 @@ pub async fn run_download(
                         ));
                     }
 
+                    let cooled_from_split_err = st
+                        .split_cooldown_until
+                        .map(|t| now >= t)
+                        .unwrap_or(true);
+                    let pace_ok = last_split_spawn_at
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(100))
+                        .unwrap_or(true);
+
                     let can_split = !st.split_locked
+                        && cooled_from_split_err
+                        && pace_ok
                         && st.supports_range != Some(false)
                         && st.total_size.map(|t| t >= MIN_SPLIT_SIZE).unwrap_or(false)
                         && (st.active_workers + to_spawn.len()) < max_threads;
@@ -596,14 +761,15 @@ pub async fn run_download(
                             .filter(|s| s.state == SegmentState::Downloading)
                             .count();
 
-                        // If URL is a short-lived pre-signed link (<= 15 min remaining), ramp up eagerly before it expires!
+                        // If URL is a short-lived pre-signed link (<= 15 min remaining), ramp up smoothly before it expires!
                         let eager_ramp = st
                             .url_expires_at
                             .map(|exp| exp.saturating_duration_since(now) <= Duration::from_secs(900))
                             .unwrap_or(false);
 
-                        // Ramp up when below 85% adaptive watermark (or eager short-lived URL) and handshake queue isn't congested.
+                        // Limit concurrent in-flight TLS handshakes to <= 4 to prevent Cloudflare R2 / CDN handshake resets!
                         let should_ramp = (eager_ramp || downloading <= 1 || current_speed < speed_limit_low)
+                            && connecting < 4
                             && connecting <= downloading.max(2);
 
                         if should_ramp {
@@ -649,6 +815,7 @@ pub async fn run_download(
                                         },
                                     );
                                     to_spawn.push((new_id, 0, false));
+                                    last_split_spawn_at = Some(now);
                                 }
                             }
                         }
@@ -679,14 +846,24 @@ pub async fn run_download(
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
                     snap.segments = st.to_segment_views();
-                    return Ok(final_path);
+                    return Ok(DownloadOutcome::Completed(final_path));
                 }
                 Err(e) => {
                     cleanup_temp_file(&shared);
                     append_log(&format!("[{}] FAILED url={} err={}", task_id, req.url, e));
+                    let expired_flag = {
+                        let st = shared.lock().unwrap();
+                        st.original_url == st.effective_url
+                            && (e.contains("403") || is_presigned_url_expired(&st.effective_url))
+                    };
                     let mut snap = snapshot_lock.lock().unwrap();
                     snap.status = TaskStatus::Failed;
-                    snap.error = Some(e.clone());
+                    snap.url_expired = expired_flag;
+                    snap.error = Some(if expired_flag {
+                        "该临时签名链接已过期（HTTP 403），无法直接重试，请回到原网页重新点击下载获取新链接".to_string()
+                    } else {
+                        e.clone()
+                    });
                     snap.active_threads = 0;
                     snap.speed_bps = 0;
                     return Err(format!("[{}] {}", task_id, e));
@@ -704,7 +881,7 @@ pub async fn run_download(
                 ua.clone(),
                 shared.clone(),
                 limiter.clone(),
-                cancel_rx.clone(),
+                ctrl_rx.clone(),
             );
         }
     }
@@ -720,7 +897,7 @@ fn spawn_worker(
     ua: String,
     shared: Arc<Mutex<SharedTask>>,
     limiter: Arc<SpeedLimiter>,
-    cancel_rx: watch::Receiver<bool>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
 ) {
     {
         let mut st = shared.lock().unwrap();
@@ -735,7 +912,7 @@ fn spawn_worker(
             shared: shared.clone(),
         };
         let _ = worker_run(
-            seg_id, gen, is_first, client, req, ua, shared, limiter, cancel_rx,
+            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx,
         )
         .await;
     });
@@ -763,7 +940,7 @@ async fn worker_run(
     ua: String,
     shared: Arc<Mutex<SharedTask>>,
     limiter: Arc<SpeedLimiter>,
-    cancel_rx: watch::Receiver<bool>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<(), String> {
     let (url, start_offset, timeout_ms) = {
         let st = shared.lock().unwrap();
@@ -814,10 +991,16 @@ async fn worker_run(
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             let detail = format_error_chain(&e);
+            if try_reclaim_failed_split(&shared, seg_id, gen, &detail) {
+                return Ok(());
+            }
             mark_segment_error(&shared, seg_id, gen, format!("连接失败: {}", detail), false);
             return Err(detail);
         }
         Err(_) => {
+            if try_reclaim_failed_split(&shared, seg_id, gen, "connect timeout") {
+                return Ok(());
+            }
             mark_segment_error(
                 &shared,
                 seg_id,
@@ -1035,7 +1218,7 @@ async fn worker_run(
     let mut last_recv = Instant::now();
 
     loop {
-        if *cancel_rx.borrow() {
+        if *ctrl_rx.borrow() != ControlSignal::Run {
             return Ok(());
         }
 
@@ -1312,6 +1495,39 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
     parts.join(" -> ")
 }
 
+/// If a speculative split (done == 0, idx > 0) fails connect/TLS handshake repeatedly (>= 2 times)
+/// while the preceding worker is still actively downloading, reclaim its range back to the live worker
+/// and apply a brief split cooldown instead of letting one bad TLS handshake abort the entire download.
+fn try_reclaim_failed_split(
+    shared: &Arc<Mutex<SharedTask>>,
+    seg_id: usize,
+    gen: u64,
+    reason: &str,
+) -> bool {
+    let mut st = shared.lock().unwrap();
+    let idx = match st.find_segment_index(seg_id, gen) {
+        Some(i) => i,
+        None => return false,
+    };
+    if idx > 0
+        && st.segments[idx].done == 0
+        && st.segments[idx].fail_count >= 1
+        && matches!(
+            st.segments[idx - 1].state,
+            SegmentState::Downloading | SegmentState::Connecting
+        )
+    {
+        st.segments.remove(idx);
+        st.split_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
+        append_log(&format!(
+            "[seg {}] reclaimed zero-done split after connect/TLS failure ({}) back to preceding live worker",
+            seg_id, reason
+        ));
+        return true;
+    }
+    false
+}
+
 fn mark_segment_error(
     shared: &Arc<Mutex<SharedTask>>,
     seg_id: usize,
@@ -1326,6 +1542,7 @@ fn mark_segment_error(
         st.fatal_error = Some(reason);
     }
     st.consecutive_failures += 1;
+    st.total_failures += 1;
     if let Some(idx) = st.find_segment_index(seg_id, gen) {
         if st.segments[idx].state != SegmentState::Finished {
             st.segments[idx].state = SegmentState::Error;
@@ -1664,11 +1881,15 @@ mod tests {
         cfg.proxy_mode = "none".to_string();
 
         let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("test-1".to_string(), &req)));
-        let (_tx, rx) = watch::channel(false);
+        let (_tx, rx) = watch::channel(ControlSignal::Run);
 
-        let out_path = run_download("test-1".to_string(), req, cfg, snapshot.clone(), rx)
+        let outcome = run_download("test-1".to_string(), req, cfg, snapshot.clone(), rx, None)
             .await
             .expect("download should succeed");
+        let out_path = match outcome {
+            DownloadOutcome::Completed(p) => p,
+            DownloadOutcome::Paused(_) => panic!("unexpected pause"),
+        };
 
         let downloaded = fs::read(&out_path).unwrap();
         assert_eq!(downloaded.len(), expected.len());
@@ -1772,11 +1993,15 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.proxy_mode = "none".to_string();
         let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("test-403".to_string(), &req)));
-        let (_tx, rx) = watch::channel(false);
+        let (_tx, rx) = watch::channel(ControlSignal::Run);
 
-        let out_path = run_download("test-403".to_string(), req, cfg, snapshot.clone(), rx)
+        let outcome = run_download("test-403".to_string(), req, cfg, snapshot.clone(), rx, None)
             .await
             .expect("download must survive 403 on late splits via reclaim and finish 100%");
+        let out_path = match outcome {
+            DownloadOutcome::Completed(p) => p,
+            DownloadOutcome::Paused(_) => panic!("unexpected pause"),
+        };
         let downloaded = fs::read(&out_path).unwrap();
         assert_eq!(downloaded, expected);
         assert_eq!(snapshot.lock().unwrap().status, TaskStatus::Finished);
@@ -1797,5 +2022,75 @@ mod tests {
         // Verify compact ISO8601 date math (1970-01-02T00:00:00Z = 86400)
         assert_eq!(parse_compact_iso8601_utc("19700102T000000Z"), Some(86400));
         assert_eq!(parse_extended_iso8601_utc("1970-01-02T00:00:00Z"), Some(86400));
+    }
+
+    #[tokio::test]
+    async fn test_pause_and_resume_preserves_bytes() {
+        let payload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 13 + 3) % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        let app = Router::new()
+            .route("/cdn/payload.bin", get(payload_handler))
+            .with_state(Arc::new(payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_pause_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let req = DownloadRequest {
+            url: format!("http://{}/cdn/payload.bin", addr),
+            original_url: None,
+            filename: Some("pausable.bin".to_string()),
+            save_dir: tmp_dir.clone(),
+            max_threads: 4,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            speed_limit_bps: 0,
+            browser_handover: false,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+        let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("test-pause".to_string(), &req)));
+
+        // Phase 1: Download briefly then Pause
+        let (tx1, rx1) = watch::channel(ControlSignal::Run);
+        let tx_pause = tx1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let _ = tx_pause.send(ControlSignal::Pause);
+        });
+        let outcome1 = run_download("test-pause".to_string(), req.clone(), cfg.clone(), snapshot.clone(), rx1, None)
+            .await
+            .expect("pause should return checkpoint cleanly");
+        let cp = match outcome1 {
+            DownloadOutcome::Paused(c) => c,
+            DownloadOutcome::Completed(_) => panic!("expected pause before completion"),
+        };
+        assert!(cp.downloaded > 0, "should have downloaded some bytes before pausing");
+        assert!(cp.temp_path.is_file(), "temp file must remain on disk while paused");
+        assert_eq!(snapshot.lock().unwrap().status, TaskStatus::Paused);
+
+        // Phase 2: Resume from checkpoint and verify 100% byte-exact completion
+        let (_tx2, rx2) = watch::channel(ControlSignal::Run);
+        let outcome2 = run_download("test-pause".to_string(), req, cfg, snapshot.clone(), rx2, Some(cp))
+            .await
+            .expect("resume should finish cleanly");
+        let out_path = match outcome2 {
+            DownloadOutcome::Completed(p) => p,
+            DownloadOutcome::Paused(_) => panic!("expected completion on resume"),
+        };
+        assert_eq!(fs::read(&out_path).unwrap(), expected);
+        assert_eq!(snapshot.lock().unwrap().status, TaskStatus::Finished);
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

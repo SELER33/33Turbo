@@ -185,11 +185,12 @@ async function refresh() {
       return;
     }
 
-    const stLabel = { queued: "排队", running: "下载中", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
+    const stLabel = { queued: "排队", running: "下载中", paused: "已暂停", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
     listEl.innerHTML = tasks
       .map((t) => {
         const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
         const rangeTxt = t.supports_range === false ? "单线程" : t.supports_range === true ? "206 多线程" : "探测中";
+        const hasReferer = t.referer && (t.referer.startsWith("http://") || t.referer.startsWith("https://"));
         return `
           <div class="task">
             <div class="task-head">
@@ -198,7 +199,9 @@ async function refresh() {
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
               <div class="actions">
-                ${t.status === "running" || t.status === "queued" ? `<button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${t.status === "running" || t.status === "queued" ? `<button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${t.status === "paused" ? `<button class="btn-mini primary" data-act="resume" data-id="${t.id}">继续</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${(t.status === "failed" || t.status === "cancelled") && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
                 ${t.status === "failed" || t.status === "cancelled" ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
                 ${t.status === "finished" ? `<button class="btn-mini" data-act="open-file" data-id="${t.id}">打开</button><button class="btn-mini" data-act="open" data-id="${t.id}">目录</button>` : ""}
                 <button class="btn-mini" data-act="delete" data-id="${t.id}">删除</button>
@@ -207,9 +210,9 @@ async function refresh() {
             <div class="bar-wrap">${renderSegments(t)}</div>
             <div class="task-meta">
               <span>${fmtBytes(t.downloaded)} / ${t.total_size ? fmtBytes(t.total_size) : "?"} (${pct})</span>
-              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : `${rangeTxt} · ${t.segments.length}片`}</span>
+              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : t.status === "paused" ? `已暂停 · 保留 ${t.segments.length} 片进度` : `${rangeTxt} · ${t.segments.length}片`}</span>
             </div>
-            ${t.error ? `<div class="task-err">${esc(t.error)}</div>` : ""}
+            ${t.error ? `<div class="task-err" title="${esc(t.error)}">${esc(t.error)}</div>` : ""}
           </div>
         `;
       })
@@ -325,12 +328,38 @@ document.getElementById("clearFinishedBtn").addEventListener("click", async () =
 document.getElementById("taskList").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
-  const { id, act } = btn.dataset;
-  if (act === "cancel") await fetch(`${endpoint()}/api/tasks/${id}/cancel`, { method: "POST" });
-  else if (act === "retry") await fetch(`${endpoint()}/api/tasks/${id}/retry`, { method: "POST" });
-  else if (act === "open-file") await fetch(`${endpoint()}/api/tasks/${id}/open-file`, { method: "POST" });
-  else if (act === "open") await fetch(`${endpoint()}/api/tasks/${id}/open-folder`, { method: "POST" });
-  else if (act === "delete") await fetch(`${endpoint()}/api/tasks/${id}`, { method: "DELETE" });
+  const { id, act, url } = btn.dataset;
+  if (act === "open-referer" && url) {
+    chrome.tabs.create({ url });
+    return;
+  }
+  try {
+    let res = null;
+    if (act === "pause") res = await fetch(`${endpoint()}/api/tasks/${id}/pause`, { method: "POST" });
+    else if (act === "resume") {
+      res = await fetch(`${endpoint()}/api/tasks/${id}/resume`, { method: "POST" });
+      if (res.ok) {
+        sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
+        showToast("已恢复断点续传");
+      }
+    } else if (act === "cancel") res = await fetch(`${endpoint()}/api/tasks/${id}/cancel`, { method: "POST" });
+    else if (act === "retry") {
+      res = await fetch(`${endpoint()}/api/tasks/${id}/retry`, { method: "POST" });
+      if (res.ok) {
+        sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
+        showToast("已重新发起下载");
+      }
+    } else if (act === "open-file") res = await fetch(`${endpoint()}/api/tasks/${id}/open-file`, { method: "POST" });
+    else if (act === "open") res = await fetch(`${endpoint()}/api/tasks/${id}/open-folder`, { method: "POST" });
+    else if (act === "delete") res = await fetch(`${endpoint()}/api/tasks/${id}`, { method: "DELETE" });
+
+    if (res && !res.ok) {
+      const body = await res.json().catch(() => ({}));
+      showToast(body.error || `操作失败 (HTTP ${res.status})`, true);
+    }
+  } catch (err) {
+    showToast(`请求失败：${err.message || err}`, true);
+  }
   refresh();
 });
 

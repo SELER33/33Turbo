@@ -9,7 +9,9 @@ mod server;
 
 use clap::{Parser, Subcommand};
 use config::AppConfig;
-use downloader::{run_download, DownloadRequest, ProgressSnapshot};
+use downloader::{
+    run_download, ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot,
+};
 use manager::DownloadManager;
 use native_host::DEFAULT_EXTENSION_ID;
 use std::io::Write;
@@ -258,12 +260,12 @@ fn main() {
 
 async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
     let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("cli".to_string(), &req)));
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
     let started = Instant::now();
 
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = cancel_tx.send(true);
+            let _ = ctrl_tx.send(ControlSignal::Cancel);
         }
     });
 
@@ -291,8 +293,8 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
         }
     });
 
-    match run_download("cli".to_string(), req, cfg, snapshot.clone(), cancel_rx).await {
-        Ok(path) => {
+    match run_download("cli".to_string(), req, cfg, snapshot.clone(), ctrl_rx, None).await {
+        Ok(DownloadOutcome::Completed(path)) => {
             printer.abort();
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let s = snapshot.lock().unwrap().clone();
@@ -305,6 +307,10 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
                 fmt_bytes(avg),
                 s.segments.len()
             );
+        }
+        Ok(DownloadOutcome::Paused(_)) => {
+            printer.abort();
+            println!("\n下载已暂停。");
         }
         Err(e) => {
             printer.abort();
