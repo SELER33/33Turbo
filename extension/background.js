@@ -151,13 +151,14 @@ function extractBaseName(pathStr) {
   return last && last.trim() ? last.trim() : null;
 }
 
-async function dispatchToEngine({ url, filename, referer, threads, port, browserHandover }) {
+async function dispatchToEngine({ url, originalUrl, filename, referer, threads, port, browserHandover }) {
   const cookie = await buildCookieHeader(url);
   const res = await fetch(`${endpointOf(port)}/api/tasks`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       url,
+      original_url: originalUrl && originalUrl !== url ? originalUrl : null,
       filename: filename || null,
       threads: threads || 32,
       referer: referer || null,
@@ -416,6 +417,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     try {
       const task = await dispatchToEngine({
         url: targetUrl,
+        originalUrl: item.url || null,
         filename: extractBaseName(item.filename),
         referer: item.referrer || null,
         threads: settings.threads,

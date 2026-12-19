@@ -25,6 +25,7 @@ struct ServerState {
 #[derive(Debug, Deserialize)]
 pub struct CreateTaskPayload {
     pub url: String,
+    pub original_url: Option<String>,
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub threads: Option<usize>,
@@ -225,6 +226,7 @@ async fn create_task_handler(
 
     let req = DownloadRequest {
         url,
+        original_url: payload.original_url.filter(|s| !s.trim().is_empty()),
         filename: payload.filename.filter(|s| !s.trim().is_empty()),
         save_dir,
         max_threads: payload.threads.unwrap_or(cfg.default_threads).clamp(1, 64),

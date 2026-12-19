@@ -63,6 +63,7 @@ impl DownloadManager {
             let (cancel_tx, _) = watch::channel(true);
             let req = DownloadRequest {
                 url: snap.url.clone(),
+                original_url: None,
                 filename: Some(snap.filename.clone()),
                 save_dir: PathBuf::from(&cfg.download_dir),
                 max_threads: snap.max_threads.clamp(1, 64),

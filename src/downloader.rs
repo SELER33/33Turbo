@@ -17,9 +17,12 @@ const INITIAL_SPEED_LOW: u64 = 256 * 1024;
 /// Base connect/header timeout (6s) and max adaptive timeout (25s), matching PCL2 ModNet.
 const BASE_CONNECT_TIMEOUT_MS: u64 = 6_000;
 const MAX_CONNECT_TIMEOUT_MS: u64 = 25_000;
-/// Chunk read stall timeout (6s) & slow-stream circuit breaker (>1.5s and <1 KB/s).
+/// Chunk read stall timeout (6s normal, 30s when URL expired/split-locked) & slow-stream circuit breaker.
 const CHUNK_READ_TIMEOUT_MS: u64 = 6_000;
+const LOCKED_CHUNK_READ_TIMEOUT_MS: u64 = 30_000;
 const SLOW_CIRCUIT_MIN_MS: u64 = 1_500;
+/// Stop creating new splits 8 seconds before a known pre-signed URL expiry.
+const EXPIRY_SPLIT_MARGIN_SECS: u64 = 8;
 /// Per-segment max retry count & initial probe max retries (prevents infinite tight retry storms).
 const MAX_SEGMENT_RETRIES: u32 = 6;
 const MAX_INITIAL_PROBE_FAILS: usize = 5;
@@ -27,6 +30,8 @@ const MAX_INITIAL_PROBE_FAILS: usize = 5;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
+    #[serde(default)]
+    pub original_url: Option<String>,
     pub filename: Option<String>,
     pub save_dir: PathBuf,
     pub max_threads: usize,
@@ -158,7 +163,11 @@ struct Segment {
 }
 
 struct SharedTask {
+    original_url: String,
     effective_url: String,
+    url_expires_at: Option<Instant>,
+    split_locked: bool,
+    last_url_refresh_at: Option<Instant>,
     total_size: Option<u64>,
     supports_range: Option<bool>,
     downloaded: u64,
@@ -317,8 +326,19 @@ pub async fn run_download(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| infer_filename_from_url(&req.url));
 
+    let original_url = req
+        .original_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| req.url.clone());
+    let initial_expiry = parse_presigned_url_expiry(&req.url);
+
     let shared = Arc::new(Mutex::new(SharedTask {
+        original_url,
         effective_url: req.url.clone(),
+        url_expires_at: initial_expiry,
+        split_locked: false,
+        last_url_refresh_at: None,
         total_size: None,
         supports_range: None,
         downloaded: 0,
@@ -542,8 +562,23 @@ pub async fn run_download(
                         idx += 1;
                     }
 
-                    // 2) Priority 2: PCL2 adaptive 40% tail work-stealing
-                    let can_split = st.supports_range != Some(false)
+                    // 2) Priority 2: PCL2 adaptive 40% tail work-stealing (frozen once pre-signed URL nears expiry or hits 403)
+                    let near_expiry = st
+                        .url_expires_at
+                        .map(|exp| {
+                            now + Duration::from_secs(EXPIRY_SPLIT_MARGIN_SECS) >= exp
+                        })
+                        .unwrap_or(false);
+                    if near_expiry && !st.split_locked {
+                        st.split_locked = true;
+                        append_log(&format!(
+                            "[{}] pre-signed URL near expiry; locking new splits to protect {} active workers",
+                            task_id, st.active_workers
+                        ));
+                    }
+
+                    let can_split = !st.split_locked
+                        && st.supports_range != Some(false)
                         && st.total_size.map(|t| t >= MIN_SPLIT_SIZE).unwrap_or(false)
                         && (st.active_workers + to_spawn.len()) < max_threads;
 
@@ -561,9 +596,15 @@ pub async fn run_download(
                             .filter(|s| s.state == SegmentState::Downloading)
                             .count();
 
-                        // Ramp up when below 85% adaptive watermark (or still single-threaded) and handshake queue isn't congested.
-                        let should_ramp = (downloading <= 1 || current_speed < speed_limit_low)
-                            && connecting <= downloading.max(1);
+                        // If URL is a short-lived pre-signed link (<= 15 min remaining), ramp up eagerly before it expires!
+                        let eager_ramp = st
+                            .url_expires_at
+                            .map(|exp| exp.saturating_duration_since(now) <= Duration::from_secs(900))
+                            .unwrap_or(false);
+
+                        // Ramp up when below 85% adaptive watermark (or eager short-lived URL) and handshake queue isn't congested.
+                        let should_ramp = (eager_ramp || downloading <= 1 || current_speed < speed_limit_low)
+                            && connecting <= downloading.max(2);
 
                         if should_ramp {
                             let mut best: Option<(usize, u64)> = None;
@@ -790,6 +831,80 @@ async fn worker_run(
 
     let status = resp.status();
     if !status.is_success() {
+        let is_auth_expired = matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED);
+        let msg = format!("HTTP 错误 {}", status);
+
+        // Handle 403/401 on a split/retry worker (very common with 60s Cloudflare R2 / 300s GitHub S3 pre-signed URLs):
+        if is_auth_expired && !is_first {
+            // 1) Try refreshing a fresh signed URL from permanent `original_url` (e.g. GitHub release redirect)
+            let can_refresh = {
+                let mut st = shared.lock().unwrap();
+                let different_origin = st.original_url != st.effective_url;
+                let cooled_down = st
+                    .last_url_refresh_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                    .unwrap_or(true);
+                if different_origin && cooled_down {
+                    st.last_url_refresh_at = Some(Instant::now());
+                    Some(st.original_url.clone())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(orig_url) = can_refresh {
+                if let Some(new_url) =
+                    refresh_redirected_url(&client, &orig_url, &ua, req.referer.as_deref(), req.cookie.as_deref()).await
+                {
+                    let mut st = shared.lock().unwrap();
+                    append_log(&format!(
+                        "[seg {}] refreshed expired signed URL via original_url",
+                        seg_id
+                    ));
+                    st.url_expires_at = parse_presigned_url_expiry(&new_url);
+                    st.effective_url = new_url;
+                    st.split_locked = false;
+                    // Re-queue this segment immediately to retry with the fresh URL.
+                    if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                        st.segments[idx].state = SegmentState::Error;
+                        st.segments[idx].next_retry_at = Some(Instant::now());
+                    }
+                    return Err("refreshed signed URL".to_string());
+                }
+            }
+
+            // 2) Cannot refresh (one-time signed URL like itch.io R2 X-Amz-Expires=60):
+            // Lock new splits immediately AND reclaim this zero-done split back to the preceding live worker
+            // so the already-open Range TCP connection finishes the tail seamlessly with zero gap!
+            let reclaimed = {
+                let mut st = shared.lock().unwrap();
+                st.split_locked = true;
+                if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                    if st.segments[idx].done == 0
+                        && idx > 0
+                        && matches!(
+                            st.segments[idx - 1].state,
+                            SegmentState::Downloading | SegmentState::Connecting
+                        )
+                    {
+                        st.segments.remove(idx);
+                        append_log(&format!(
+                            "[seg {}] got {} after URL expiry; locked splits & reclaimed range to preceding live worker",
+                            seg_id, status
+                        ));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if reclaimed {
+                return Ok(());
+            }
+        }
+
         let fatal = matches!(
             status,
             StatusCode::NOT_FOUND
@@ -797,7 +912,6 @@ async fn worker_run(
                 | StatusCode::UNAUTHORIZED
                 | StatusCode::GONE
         ) && is_first;
-        let msg = format!("HTTP 错误 {}", status);
         mark_segment_error(&shared, seg_id, gen, msg.clone(), fatal);
         return Err(msg);
     }
@@ -819,6 +933,7 @@ async fn worker_run(
 
         if final_url != st.effective_url {
             st.effective_url = final_url.clone();
+            st.url_expires_at = parse_presigned_url_expiry(&final_url);
         }
 
         if is_first && st.file.is_none() {
@@ -924,8 +1039,8 @@ async fn worker_run(
             return Ok(());
         }
 
-        // Check if this segment was already completed or overtaken.
-        {
+        // Check if this segment was already completed or overtaken, and read current split_locked status.
+        let is_locked = {
             let st = shared.lock().unwrap();
             let idx = match st.find_segment_index(seg_id, gen) {
                 Some(i) => i,
@@ -934,10 +1049,17 @@ async fn worker_run(
             if st.total_size.is_some() && st.segment_undone(idx) == 0 {
                 return Ok(());
             }
-        }
+            st.split_locked
+        };
 
+        // When URL is expired/split-locked, protect irreplaceable live TCP connections with a generous 30s read timeout.
+        let read_timeout_ms = if is_locked {
+            LOCKED_CHUNK_READ_TIMEOUT_MS
+        } else {
+            CHUNK_READ_TIMEOUT_MS
+        };
         let chunk_res =
-            tokio::time::timeout(Duration::from_millis(CHUNK_READ_TIMEOUT_MS), stream.next()).await;
+            tokio::time::timeout(Duration::from_millis(read_timeout_ms), stream.next()).await;
 
         let chunk = match chunk_res {
             Ok(Some(Ok(bytes))) => bytes,
@@ -1027,7 +1149,8 @@ async fn worker_run(
         }
 
         // Trigger slow-stream circuit breaker AFTER persisting the already-received bytes so nothing is wasted!
-        if elapsed_ms > SLOW_CIRCUIT_MIN_MS && elapsed_ms > take as u64 {
+        // Skip aggressive slow-stream disconnects when split_locked (URL expired -> reconnecting would fail with 403!).
+        if !is_locked && elapsed_ms > SLOW_CIRCUIT_MIN_MS && elapsed_ms > take as u64 {
             mark_segment_error(
                 &shared,
                 seg_id,
@@ -1038,6 +1161,142 @@ async fn worker_run(
             return Err("slow stream circuit breaker".to_string());
         }
     }
+}
+
+/// Probe permanent `original_url` (e.g. GitHub release link) to obtain a freshly signed 302 CDN URL.
+async fn refresh_redirected_url(
+    client: &Client,
+    original_url: &str,
+    ua: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<String> {
+    let mut headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            headers.insert(COOKIE, v);
+        }
+    }
+    headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.get(original_url).headers(headers).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let refreshed = resp.url().to_string();
+    if refreshed != original_url {
+        Some(refreshed)
+    } else {
+        None
+    }
+}
+
+/// Parse expiration Instant from common cloud pre-signed URLs:
+/// - AWS S3 / Cloudflare R2 / MinIO: `X-Amz-Date=YYYYMMDDTHHMMSSZ` + `X-Amz-Expires=<secs>`
+/// - Azure Blob SAS (GitHub release-assets): `se=YYYY-MM-DDTHH:MM:SSZ`
+/// - S3v2 / Aliyun OSS / Qiniu: `Expires=<unix_ts>` or `e=<unix_ts>`
+fn parse_presigned_url_expiry(url: &str) -> Option<Instant> {
+    let query = url.split('?').nth(1)?;
+    let query = query.split('#').next().unwrap_or(query);
+
+    let mut amz_date: Option<String> = None;
+    let mut amz_expires: Option<u64> = None;
+    let mut unix_expires: Option<u64> = None;
+    let mut azure_se: Option<String> = None;
+
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        let key = k.to_ascii_lowercase();
+        let val = percent_decode(v);
+        match key.as_str() {
+            "x-amz-date" => amz_date = Some(val),
+            "x-amz-expires" => amz_expires = val.parse::<u64>().ok(),
+            "expires" | "e" => {
+                if let Ok(ts) = val.parse::<u64>() {
+                    if ts > 1_600_000_000 {
+                        unix_expires = Some(ts);
+                    }
+                }
+            }
+            "se" => azure_se = Some(val),
+            _ => {}
+        }
+    }
+
+    let expire_unix: u64 = if let (Some(d), Some(ttl)) = (amz_date, amz_expires) {
+        parse_compact_iso8601_utc(&d)?.saturating_add(ttl)
+    } else if let Some(se) = azure_se {
+        parse_extended_iso8601_utc(&se)?
+    } else if let Some(ts) = unix_expires {
+        ts
+    } else {
+        return None;
+    };
+
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let remaining = expire_unix.saturating_sub(now_unix);
+    Some(Instant::now() + Duration::from_secs(remaining))
+}
+
+fn parse_compact_iso8601_utc(s: &str) -> Option<u64> {
+    // Format: YYYYMMDDTHHMMSSZ (16 chars)
+    let b = s.as_bytes();
+    if b.len() < 15 || b[8] != b'T' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[4..6].parse().ok()?;
+    let day: u32 = s[6..8].parse().ok()?;
+    let hour: u32 = s[9..11].parse().ok()?;
+    let min: u32 = s[11..13].parse().ok()?;
+    let sec: u32 = s[13..15].parse().ok()?;
+    ymd_hms_to_unix(year, month, day, hour, min, sec)
+}
+
+fn parse_extended_iso8601_utc(s: &str) -> Option<u64> {
+    // Format: YYYY-MM-DDTHH:MM:SSZ (at least 19 chars)
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let min: u32 = s[14..16].parse().ok()?;
+    let sec: u32 = s[17..19].parse().ok()?;
+    ymd_hms_to_unix(year, month, day, hour, min, sec)
+}
+
+fn ymd_hms_to_unix(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<u64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86400 + (hour as u64) * 3600 + (min as u64) * 60 + (sec as u64))
 }
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {
@@ -1391,6 +1650,7 @@ mod tests {
         let url = format!("http://{}/releases/download/v1/payload.bin", addr);
         let req = DownloadRequest {
             url: url.clone(),
+            original_url: None,
             filename: Some("test_out.bin".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 8,
@@ -1429,5 +1689,113 @@ mod tests {
 
         server_handle.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_expiring_signed_url_403_reclaim_and_complete() {
+        // Reproduces Cloudflare R2 / itch.io X-Amz-Expires=60:
+        // Initial requests succeed; after 220ms EVERY new request returns 403 Forbidden,
+        // while already-open connections keep streaming to EOF.
+        let payload: Vec<u8> = (0..(1536 * 1024))
+            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let started = Instant::now();
+
+        let state = Arc::new((payload, started));
+        let handler = |State(st): State<Arc<(Vec<u8>, Instant)>>, headers: HeaderMap| async move {
+            let (ref data, t0) = *st;
+            if t0.elapsed() > Duration::from_millis(220) {
+                return (StatusCode::FORBIDDEN, "Signature Expired").into_response();
+            }
+            let total = data.len();
+            let (start, status) = if let Some(range_hdr) = headers.get(header::RANGE) {
+                let s = range_hdr.to_str().unwrap_or("");
+                let start = s
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(total);
+                (start, StatusCode::PARTIAL_CONTENT)
+            } else {
+                (0, StatusCode::OK)
+            };
+            let slice = data[start..].to_vec();
+            let len = slice.len();
+            let chunk_stream = futures_util::stream::unfold((slice, 0usize), |(buf, pos)| async move {
+                if pos >= buf.len() {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                let end = (pos + 24 * 1024).min(buf.len());
+                let chunk = bytes_chunk(&buf[pos..end]);
+                Some((Ok::<_, std::io::Error>(chunk), (buf, end)))
+            });
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .header(header::ACCEPT_RANGES, "bytes");
+            if status == StatusCode::PARTIAL_CONTENT {
+                builder = builder.header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {}-{}/{}", start, total - 1, total),
+                );
+            }
+            builder.body(Body::from_stream(chunk_stream)).unwrap()
+        };
+
+        let app = Router::new()
+            .route("/signed/big.zip", get(handler))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_403_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let req = DownloadRequest {
+            url: format!("http://{}/signed/big.zip", addr),
+            original_url: None,
+            filename: Some("big.zip".to_string()),
+            save_dir: tmp_dir.clone(),
+            max_threads: 8,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            speed_limit_bps: 0,
+            browser_handover: false,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+        let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("test-403".to_string(), &req)));
+        let (_tx, rx) = watch::channel(false);
+
+        let out_path = run_download("test-403".to_string(), req, cfg, snapshot.clone(), rx)
+            .await
+            .expect("download must survive 403 on late splits via reclaim and finish 100%");
+        let downloaded = fs::read(&out_path).unwrap();
+        assert_eq!(downloaded, expected);
+        assert_eq!(snapshot.lock().unwrap().status, TaskStatus::Finished);
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_parse_presigned_url_expiry() {
+        let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let future_ts = now_unix + 120;
+        let url_oss = format!("https://cdn.example.com/a.zip?Expires={}&Signature=abc", future_ts);
+        let exp = parse_presigned_url_expiry(&url_oss).expect("should parse unix Expires");
+        let rem = exp.saturating_duration_since(Instant::now()).as_secs();
+        assert!((110..=125).contains(&rem), "unexpected remaining secs: {}", rem);
+
+        // Verify compact ISO8601 date math (1970-01-02T00:00:00Z = 86400)
+        assert_eq!(parse_compact_iso8601_utc("19700102T000000Z"), Some(86400));
+        assert_eq!(parse_extended_iso8601_utc("1970-01-02T00:00:00Z"), Some(86400));
     }
 }
