@@ -302,3 +302,16 @@ input:checked + .slider:before { transform: translateX(16px); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: var(--text); font-weight: 500;
 }
+.m-tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; font-weight: 600; flex-shrink: 0; }
+.m-hls { background: rgba(168,85,247,0.22); color: #d8b4fe; }
+.m-video { background: rgba(59,130,246,0.22); color: #93c5fd; }
+.m-audio { background: rgba(34,197,94,0.2); color: #86efac; }
+.hls-variants {
+  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; padding-top: 7px;
+  border-top: 1px dashed var(--border);
+}
+.variant-chip {
+  background: rgba(59,130,246,0.14); color: #bfdbfe; border: 1px solid rgba(59,130,246,0.35);
+  border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer;
+}
+.variant-chip:hover { background: rgba(59,130,246,0.28); }

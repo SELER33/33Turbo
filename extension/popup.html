@@ -22,7 +22,8 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="tasks">📥 下载任务</button>
-    <button class="tab" data-tab="settings">⚙ 引擎与接管设置</button>
+    <button class="tab" data-tab="media" id="mediaTabBtn">🎬 本页媒体</button>
+    <button class="tab" data-tab="settings">⚙ 设置</button>
   </nav>
 
   <div id="toast" class="toast hidden"></div>
@@ -112,7 +113,19 @@
     <div id="taskList" class="tasks"></div>
   </section>
 
-  <!-- Tab 2: All Settings Consolidated -->
+  <!-- Tab 2: Page Media Sniffer (HLS M3U8 + Direct Video/Audio) -->
+  <section id="tab-media" class="tab-pane">
+    <div class="list-header" style="margin-top:0">
+      <span id="mediaSummary">正在检测当前页面媒体流...</span>
+      <div class="list-corner-actions">
+        <button id="refreshMediaBtn" class="corner-chip">刷新</button>
+        <button id="clearMediaBtn" class="link-btn">清空</button>
+      </div>
+    </div>
+    <div id="mediaList" class="tasks"></div>
+  </section>
+
+  <!-- Tab 3: All Settings Consolidated -->
   <section id="tab-settings" class="tab-pane">
     <div class="card">
       <div class="card-title">浏览器接管设置</div>

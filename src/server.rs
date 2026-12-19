@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::downloader::{DownloadRequest, DEFAULT_HANDOVER_MAX_BYTES};
+use crate::downloader::{inspect_hls_playlist, DownloadRequest, DEFAULT_HANDOVER_MAX_BYTES};
 use crate::manager::DownloadManager;
 use crate::security::{
     constant_time_eq, is_allowed_extension_origin, is_valid_loopback_host, remove_session_token,
@@ -71,6 +71,16 @@ pub struct CreateBatchTasksPayload {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct HlsInspectPayload {
+    pub url: String,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub extra_headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ReplaceUrlPayload {
     pub url: String,
     pub original_url: Option<String>,
@@ -109,6 +119,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/speedtest", get(speedtest_status_handler))
         .route("/api/speedtest/start", post(speedtest_start_handler))
         .route("/api/speedtest/stop", post(speedtest_stop_handler))
+        .route("/api/hls/inspect", post(hls_inspect_handler))
         .route("/api/tasks", get(list_tasks_handler).post(create_task_handler))
         .route("/api/tasks/batch", post(create_tasks_batch_handler))
         .route("/api/tasks/clear", post(clear_inactive_handler))
@@ -633,6 +644,37 @@ async fn speedtest_start_handler(
 
 async fn speedtest_stop_handler(State(st): State<ServerState>) -> impl IntoResponse {
     Json(st.speedtest.stop())
+}
+
+async fn hls_inspect_handler(
+    State(st): State<ServerState>,
+    Json(payload): Json<HlsInspectPayload>,
+) -> Response {
+    let url = payload.url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "仅支持 http:// 或 https:// M3U8 链接".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    let cfg = st.manager.get_config();
+    let extra = payload.extra_headers.unwrap_or_default();
+    match inspect_hls_playlist(
+        &cfg,
+        url,
+        payload.user_agent.as_deref(),
+        payload.referer.as_deref(),
+        payload.cookie.as_deref(),
+        &extra,
+    )
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
 }
 
 async fn update_config_handler(

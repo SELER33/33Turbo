@@ -50,6 +50,113 @@ const CAPTURED_HEADER_WHITELIST = new Set([
   "x-requested-with"
 ]);
 const recentRequestMeta = new Map(); // url -> { method, extraHeaders, referer, ts }
+const tabMediaMap = new Map(); // tabId -> Map<url, MediaItem>
+
+function inferMediaName(urlStr, fallbackKind) {
+  try {
+    const u = new URL(urlStr);
+    const last = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+    if (last && last.length <= 120) return last;
+  } catch {}
+  if (fallbackKind === "hls") return "stream.m3u8";
+  if (fallbackKind === "audio") return "audio.mp3";
+  return "video.mp4";
+}
+
+function detectMediaKind(urlStr, contentType, contentLength) {
+  if (!urlStr || isLocalhostUrl(urlStr)) return null;
+  let lowPath = "";
+  try {
+    lowPath = new URL(urlStr).pathname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const ct = String(contentType || "").toLowerCase().split(";")[0].trim();
+
+  // HLS playlist (.m3u8 / mpegurl)
+  if (
+    lowPath.endsWith(".m3u8") ||
+    ct === "application/vnd.apple.mpegurl" ||
+    ct === "application/x-mpegurl" ||
+    ct === "audio/mpegurl"
+  ) {
+    return { kind: "hls", label: "HLS" };
+  }
+
+  // Skip raw HLS/DASH chunk fragments (.ts / .m4s) so the media list stays clean
+  if (lowPath.endsWith(".ts") || lowPath.endsWith(".m4s") || ct === "video/mp2t") {
+    return null;
+  }
+
+  // Direct video streams
+  if (
+    ct.startsWith("video/") ||
+    lowPath.endsWith(".mp4") ||
+    lowPath.endsWith(".webm") ||
+    lowPath.endsWith(".flv") ||
+    lowPath.endsWith(".mkv") ||
+    lowPath.endsWith(".mov")
+  ) {
+    if (contentLength > 0 && contentLength < 128 * 1024) return null;
+    return { kind: "video", label: "视频" };
+  }
+
+  // Direct audio streams
+  if (
+    ct.startsWith("audio/") ||
+    lowPath.endsWith(".mp3") ||
+    lowPath.endsWith(".m4a") ||
+    lowPath.endsWith(".flac") ||
+    lowPath.endsWith(".ogg") ||
+    lowPath.endsWith(".wav")
+  ) {
+    if (contentLength > 0 && contentLength < 64 * 1024) return null;
+    return { kind: "audio", label: "音频" };
+  }
+
+  return null;
+}
+
+function updateTabMediaBadge(tabId) {
+  if (typeof chrome === "undefined" || !chrome.action || tabId < 0) return;
+  const items = tabMediaMap.get(tabId);
+  const count = items ? items.size : 0;
+  try {
+    chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : "" });
+    if (count > 0) {
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" });
+    }
+  } catch {}
+}
+
+function recordDetectedMedia(tabId, urlStr, contentType, contentLength) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  const detected = detectMediaKind(urlStr, contentType, contentLength);
+  if (!detected) return;
+  let bucket = tabMediaMap.get(tabId);
+  if (!bucket) {
+    bucket = new Map();
+    tabMediaMap.set(tabId, bucket);
+  }
+  const reqCtx = getCapturedRequestContext(urlStr, null);
+  const prev = bucket.get(urlStr);
+  bucket.set(urlStr, {
+    url: urlStr,
+    kind: detected.kind,
+    label: detected.label,
+    filename: prev?.filename || inferMediaName(urlStr, detected.kind),
+    size: contentLength > 0 ? contentLength : (prev?.size || 0),
+    contentType: contentType || prev?.contentType || "",
+    referer: reqCtx.referer || prev?.referer || null,
+    extraHeaders: Object.keys(reqCtx.extraHeaders || {}).length ? reqCtx.extraHeaders : (prev?.extraHeaders || {}),
+    ts: Date.now()
+  });
+  while (bucket.size > 40) {
+    const oldest = bucket.keys().next().value;
+    bucket.delete(oldest);
+  }
+  updateTabMediaBadge(tabId);
+}
 
 function pruneRecentRequests(now = Date.now()) {
   for (const [k, v] of recentRequestMeta) {
@@ -490,7 +597,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   if (chrome.webRequest) {
     chrome.webRequest.onBeforeRequest.addListener(
       (details) => {
+        if (details.type === "main_frame" && details.tabId >= 0) {
+          tabMediaMap.delete(details.tabId);
+          updateTabMediaBadge(details.tabId);
+        }
         recordRequestMethod(details.url, details.method);
+        if (details.tabId >= 0 && details.url && /\.m3u8(\?|#|$)/i.test(details.url)) {
+          recordDetectedMedia(details.tabId, details.url, "application/vnd.apple.mpegurl", 0);
+        }
       },
       { urls: ["http://*/*", "https://*/*"] }
     );
@@ -511,6 +625,28 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         ["requestHeaders"]
       );
     }
+    chrome.webRequest.onHeadersReceived.addListener(
+      (details) => {
+        if (details.tabId < 0 || !details.responseHeaders) return;
+        let ct = "";
+        let cl = 0;
+        for (const h of details.responseHeaders) {
+          if (!h || !h.name) continue;
+          const low = h.name.toLowerCase();
+          if (low === "content-type") ct = h.value || "";
+          else if (low === "content-length") cl = parseInt(h.value || "0", 10) || 0;
+        }
+        recordDetectedMedia(details.tabId, details.url, ct, cl);
+      },
+      { urls: ["http://*/*", "https://*/*"] },
+      ["responseHeaders"]
+    );
+  }
+
+  if (chrome.tabs && chrome.tabs.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      tabMediaMap.delete(tabId);
+    });
   }
 
   chrome.runtime.onInstalled.addListener(async () => {
@@ -632,6 +768,57 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       } else if (msg.type === "CANCEL_URL_REFRESH") {
         await chrome.storage.local.remove("pendingUrlRefresh");
         sendResponse({ ok: true });
+      } else if (msg.type === "GET_TAB_MEDIA") {
+        const bucket = tabMediaMap.get(msg.tabId);
+        const items = bucket ? Array.from(bucket.values()) : [];
+        items.sort((a, b) => {
+          if (a.kind === "hls" && b.kind !== "hls") return -1;
+          if (b.kind === "hls" && a.kind !== "hls") return 1;
+          return (b.ts || 0) - (a.ts || 0);
+        });
+        sendResponse({ ok: true, items });
+      } else if (msg.type === "CLEAR_TAB_MEDIA") {
+        if (typeof msg.tabId === "number") {
+          tabMediaMap.delete(msg.tabId);
+          updateTabMediaBadge(msg.tabId);
+        }
+        sendResponse({ ok: true });
+      } else if (msg.type === "INSPECT_HLS") {
+        const online = await ensureEngineRunning(port);
+        if (!online) throw new Error("本地下载引擎未就绪");
+        const cookie = await buildCookieHeader(msg.url);
+        const res = await authFetch(port, "/api/hls/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: msg.url,
+            referer: msg.referer || null,
+            cookie: cookie || null,
+            extra_headers: msg.extraHeaders && Object.keys(msg.extraHeaders).length ? msg.extraHeaders : null,
+            user_agent: navigator.userAgent
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        sendResponse({ ok: true, info: data });
+      } else if (msg.type === "DOWNLOAD_MEDIA") {
+        const online = await ensureEngineRunning(port);
+        if (!online) throw new Error("本地下载引擎未就绪");
+        const useHandover = settings.syncToBrowserDownloads !== false;
+        const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
+        const task = await dispatchToEngine({
+          url: msg.url,
+          originalUrl: msg.url,
+          filename: msg.filename || null,
+          referer: msg.referer || null,
+          extraHeaders: msg.extraHeaders || {},
+          threads: settings.threads,
+          port,
+          browserHandover: useHandover,
+          handoverMaxBytes: maxBytes
+        });
+        notify("TurboDL 已开始下载媒体流", `${task.filename}`);
+        sendResponse({ ok: true, task });
       } else if (msg.type === "PRE_INTERCEPT_CLICK") {
         // Zero-consumption pre-click takeover from content.js for static direct file links
         const url = msg.url;
@@ -848,6 +1035,7 @@ if (typeof module !== "undefined" && module.exports) {
     isExcludedExtension,
     recordRequestMethod,
     recordRequestHeaders,
-    getCapturedRequestContext
+    getCapturedRequestContext,
+    detectMediaKind
   };
 }

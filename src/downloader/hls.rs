@@ -1,0 +1,1278 @@
+use super::client::{
+    apply_safe_extra_headers, build_http2_client, build_http_client, format_error_chain,
+    is_http2_fallback_error, should_use_browser_handover, version_label,
+};
+use super::storage::{
+    append_log, check_disk_space, delete_checkpoint_disk, finalize_file, infer_filename_from_url,
+    sanitize_filename, unique_target_path, weighted_speed,
+};
+use super::types::{
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
+    SegmentState, SegmentView, SpeedLimiter, TaskStatus,
+};
+use crate::config::AppConfig;
+use crate::security::lock_or_recover;
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use reqwest::header::{HeaderMap, HeaderValue, COOKIE, RANGE, REFERER, USER_AGENT};
+use reqwest::{Client, StatusCode};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{watch, Semaphore};
+use url::Url;
+
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HlsVariant {
+    pub url: String,
+    pub bandwidth: Option<u64>,
+    pub resolution: Option<String>,
+    pub codecs: Option<String>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HlsInspectResult {
+    pub is_master: bool,
+    pub encrypted: bool,
+    pub drm_protected: bool,
+    pub is_fmp4: bool,
+    pub total_duration_secs: f64,
+    pub segment_count: usize,
+    pub variants: Vec<HlsVariant>,
+    pub suggested_ext: String,
+}
+
+#[derive(Debug, Clone)]
+enum HlsKeyMethod {
+    None,
+    Aes128 { uri: String, iv: Option<[u8; 16]> },
+    UnsupportedDrm(String),
+}
+
+#[derive(Debug, Clone)]
+struct HlsMediaSegment {
+    index: usize,
+    sequence: u64,
+    url: String,
+    byte_range: Option<(u64, u64)>,
+    key: HlsKeyMethod,
+}
+
+#[derive(Debug, Clone)]
+enum ParsedPlaylist {
+    Master {
+        variants: Vec<HlsVariant>,
+    },
+    Media {
+        init_map_url: Option<String>,
+        segments: Vec<HlsMediaSegment>,
+        total_duration_secs: f64,
+        encrypted: bool,
+        drm_method: Option<String>,
+        is_fmp4: bool,
+    },
+}
+
+/// Returns true if URL clearly points to an HLS `.m3u8` playlist (ignoring query params/fragments).
+pub fn is_hls_url(raw_url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(raw_url) {
+        let low_path = parsed.path().to_ascii_lowercase();
+        if low_path.ends_with(".m3u8") || low_path.ends_with(".m3u") {
+            return true;
+        }
+    }
+    let no_q = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_ascii_lowercase();
+    no_q.ends_with(".m3u8") || no_q.ends_with(".m3u")
+}
+
+fn build_request_headers(
+    ua: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    extra: &HashMap<String, String>,
+    byte_range: Option<(u64, u64)>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    apply_safe_extra_headers(&mut headers, extra);
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            headers.insert(COOKIE, v);
+        }
+    }
+    if let Some((start, end)) = byte_range {
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes={}-{}", start, end)) {
+            headers.insert(RANGE, v);
+        }
+    }
+    headers
+}
+
+async fn fetch_bytes_with_h2_fallback(
+    client: &mut Client,
+    cfg: &AppConfig,
+    url: &str,
+    headers: HeaderMap,
+    timeout_secs: u64,
+) -> Result<(Vec<u8>, String, String), String> {
+    let send_once = |c: Client, h: HeaderMap, u: String| async move {
+        let resp = tokio::time::timeout(Duration::from_secs(timeout_secs), c.get(&u).headers(h).send())
+            .await
+            .map_err(|_| format!("请求超时 ({}s)", timeout_secs))?
+            .map_err(|e| format_error_chain(&e))?;
+        let status = resp.status();
+        let proto = version_label(resp.version());
+        let final_url = resp.url().to_string();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let body = tokio::time::timeout(Duration::from_secs(timeout_secs.max(15)), resp.bytes())
+            .await
+            .map_err(|_| "读取响应体超时".to_string())?
+            .map_err(|e| format_error_chain(&e))?;
+        Ok((body.to_vec(), final_url, proto))
+    };
+
+    match send_once(client.clone(), headers.clone(), url.to_string()).await {
+        Ok(v) => Ok(v),
+        Err(err1) => {
+            let should_try_h2 = err1.contains("HTTP 426")
+                || err1.contains("HTTP 505")
+                || err1.contains("HTTP 400")
+                || err1.contains("HTTP 403")
+                || is_http2_fallback_error(&err1);
+            if should_try_h2 {
+                if let Ok(h2) = build_http2_client(cfg) {
+                    if let Ok(v) = send_once(h2.clone(), headers, url.to_string()).await {
+                        *client = h2;
+                        return Ok(v);
+                    }
+                }
+            }
+            Err(err1)
+        }
+    }
+}
+
+fn parse_attribute_list(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        let key = raw[key_start..i].trim().to_ascii_uppercase();
+        i += 1; // skip '='
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let s = raw[v_start..i].to_string();
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            s
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            raw[v_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+fn resolve_hls_url(base_url: &str, relative: &str) -> Result<String, String> {
+    let trimmed = relative.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    let base = Url::parse(base_url).map_err(|e| format!("无效基础 URL: {}", e))?;
+    base.join(trimmed)
+        .map(|u| u.to_string())
+        .map_err(|e| format!("解析相对路径失败 ({}): {}", trimmed, e))
+}
+
+fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if clean.is_empty() || clean.len() > 32 {
+        return None;
+    }
+    let padded = format!("{:0>32}", clean);
+    let mut out = [0u8; 16];
+    for idx in 0..16 {
+        out[idx] = u8::from_str_radix(&padded[idx * 2..idx * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, String> {
+    let clean_text = text.trim_start_matches('\u{feff}');
+    if !clean_text.lines().any(|l| l.trim() == "#EXTM3U") {
+        return Err("目标内容不是有效的 M3U8 清单（缺少 #EXTM3U 头）".to_string());
+    }
+
+    let lines: Vec<&str> = clean_text.lines().map(|l| l.trim()).collect();
+
+    // 1. Check if Master Playlist (#EXT-X-STREAM-INF)
+    if lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF:")) {
+        let mut variants = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+                let attrs = parse_attribute_list(rest);
+                let bandwidth = attrs
+                    .get("BANDWIDTH")
+                    .or_else(|| attrs.get("AVERAGE-BANDWIDTH"))
+                    .and_then(|v| v.parse::<u64>().ok());
+                let resolution = attrs.get("RESOLUTION").cloned();
+                let codecs = attrs.get("CODECS").cloned();
+                let name = attrs.get("NAME").cloned();
+                // Next non-empty non-comment line is the variant URI
+                let mut j = i + 1;
+                while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
+                    j += 1;
+                }
+                if j < lines.len() {
+                    if let Ok(resolved) = resolve_hls_url(base_url, lines[j]) {
+                        let bw_txt = bandwidth
+                            .map(|b| format!("{:.1} Mbps", b as f64 / 1_000_000.0))
+                            .unwrap_or_default();
+                        let label = match (&resolution, &name, bw_txt.is_empty()) {
+                            (Some(res), _, false) => format!("{} · {}", res, bw_txt),
+                            (Some(res), _, true) => res.clone(),
+                            (None, Some(n), false) => format!("{} · {}", n, bw_txt),
+                            (None, Some(n), true) => n.clone(),
+                            (None, None, false) => bw_txt,
+                            (None, None, true) => format!("流 #{}", variants.len() + 1),
+                        };
+                        variants.push(HlsVariant {
+                            url: resolved,
+                            bandwidth,
+                            resolution,
+                            codecs,
+                            label,
+                        });
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        // Sort highest bandwidth first so default pick is always best quality
+        variants.sort_by(|a, b| b.bandwidth.unwrap_or(0).cmp(&a.bandwidth.unwrap_or(0)));
+        if variants.is_empty() {
+            return Err("Master M3U8 清单中未找到可用的视频流地址".to_string());
+        }
+        return Ok(ParsedPlaylist::Master { variants });
+    }
+
+    // 2. Media Playlist
+    let mut media_sequence: u64 = 0;
+    let mut current_key = HlsKeyMethod::None;
+    let mut init_map_url: Option<String> = None;
+    let mut next_duration: f64 = 0.0;
+    let mut next_byte_range: Option<(u64, u64)> = None;
+    let mut last_byte_range_end: u64 = 0;
+    let mut segments = Vec::new();
+    let mut total_duration = 0.0f64;
+    let mut encrypted = false;
+    let mut drm_method: Option<String> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = rest.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            let attrs = parse_attribute_list(rest);
+            let method = attrs
+                .get("METHOD")
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "NONE".to_string());
+            match method.as_str() {
+                "NONE" => current_key = HlsKeyMethod::None,
+                "AES-128" => {
+                    let uri_raw = attrs
+                        .get("URI")
+                        .ok_or_else(|| "HLS AES-128 缺少密钥 URI".to_string())?;
+                    let uri = resolve_hls_url(base_url, uri_raw)?;
+                    let iv = attrs.get("IV").and_then(|v| parse_hex_iv(v));
+                    encrypted = true;
+                    current_key = HlsKeyMethod::Aes128 { uri, iv };
+                }
+                other => {
+                    encrypted = true;
+                    drm_method = Some(other.to_string());
+                    current_key = HlsKeyMethod::UnsupportedDrm(other.to_string());
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = parse_attribute_list(rest);
+            if let Some(uri_raw) = attrs.get("URI") {
+                if let Ok(resolved) = resolve_hls_url(base_url, uri_raw) {
+                    init_map_url = Some(resolved);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            let parts: Vec<&str> = rest.trim().split('@').collect();
+            if let Ok(len) = parts[0].parse::<u64>() {
+                let offset = if parts.len() > 1 {
+                    parts[1].parse::<u64>().unwrap_or(last_byte_range_end)
+                } else {
+                    last_byte_range_end
+                };
+                if len > 0 {
+                    let end = offset + len - 1;
+                    last_byte_range_end = end + 1;
+                    next_byte_range = Some((offset, end));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let dur_str = rest.split(',').next().unwrap_or("0").trim();
+            next_duration = dur_str.parse::<f64>().unwrap_or(0.0);
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            let seg_url = resolve_hls_url(base_url, line)?;
+            let idx = segments.len();
+            let seq = media_sequence + idx as u64;
+            total_duration += next_duration;
+            segments.push(HlsMediaSegment {
+                index: idx,
+                sequence: seq,
+                url: seg_url,
+                byte_range: next_byte_range.take(),
+                key: current_key.clone(),
+            });
+            next_duration = 0.0;
+        }
+    }
+
+    if segments.is_empty() {
+        return Err("M3U8 清单中未找到可下载的媒体分片".to_string());
+    }
+
+    let is_fmp4 = init_map_url.is_some()
+        || segments.iter().take(3).any(|s| {
+            let p = Url::parse(&s.url)
+                .map(|u| u.path().to_ascii_lowercase())
+                .unwrap_or_default();
+            p.ends_with(".m4s") || p.ends_with(".mp4") || p.ends_with(".m4v")
+        });
+
+    Ok(ParsedPlaylist::Media {
+        init_map_url,
+        segments,
+        total_duration_secs: total_duration,
+        encrypted,
+        drm_method,
+        is_fmp4,
+    })
+}
+
+fn decrypt_aes128_cbc(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    if data.is_empty() || data.len() % 16 != 0 {
+        return Err(format!(
+            "AES-128 分片长度 ({} B) 不是 16 字节对齐，无法解密",
+            data.len()
+        ));
+    }
+    let mut buf = data.to_vec();
+    let decrypted = Aes128CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| "AES-128 解密失败（密钥或填充不匹配）".to_string())?;
+    Ok(decrypted.to_vec())
+}
+
+fn sequence_iv(seq: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[8..16].copy_from_slice(&seq.to_be_bytes());
+    iv
+}
+
+/// Inspect an HLS `.m3u8` URL so the browser extension can display quality variants before downloading.
+pub async fn inspect_hls_playlist(
+    cfg: &AppConfig,
+    url: &str,
+    ua: Option<&str>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    extra_headers: &HashMap<String, String>,
+) -> Result<HlsInspectResult, String> {
+    let mut client = build_http_client(cfg)?;
+    let effective_ua = ua
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.default_user_agent);
+    let headers = build_request_headers(effective_ua, referer, cookie, extra_headers, None);
+    let (bytes, final_url, _) =
+        fetch_bytes_with_h2_fallback(&mut client, cfg, url, headers, 12).await?;
+    let text = String::from_utf8_lossy(&bytes);
+    match parse_m3u8(&final_url, &text)? {
+        ParsedPlaylist::Master { variants } => Ok(HlsInspectResult {
+            is_master: true,
+            encrypted: false,
+            drm_protected: false,
+            is_fmp4: false,
+            total_duration_secs: 0.0,
+            segment_count: 0,
+            variants,
+            suggested_ext: "ts".to_string(),
+        }),
+        ParsedPlaylist::Media {
+            segments,
+            total_duration_secs,
+            encrypted,
+            drm_method,
+            is_fmp4,
+            ..
+        } => Ok(HlsInspectResult {
+            is_master: false,
+            encrypted,
+            drm_protected: drm_method.is_some(),
+            is_fmp4,
+            total_duration_secs,
+            segment_count: segments.len(),
+            variants: Vec::new(),
+            suggested_ext: if is_fmp4 {
+                "mp4".to_string()
+            } else {
+                "ts".to_string()
+            },
+        }),
+    }
+}
+
+fn resolve_hls_output_name(req_filename: Option<&str>, url: &str, is_fmp4: bool) -> String {
+    let target_ext = if is_fmp4 { "mp4" } else { "ts" };
+    let base = req_filename
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| infer_filename_from_url(url));
+    let safe = sanitize_filename(&base);
+    let lower = safe.to_ascii_lowercase();
+    if lower.ends_with(".m3u8") {
+        let stem = &safe[..safe.len() - 5];
+        format!("{}.{}", if stem.is_empty() { "video" } else { stem }, target_ext)
+    } else if lower.ends_with(".m3u") {
+        let stem = &safe[..safe.len() - 4];
+        format!("{}.{}", if stem.is_empty() { "video" } else { stem }, target_ext)
+    } else if lower.ends_with(".mp4") || lower.ends_with(".ts") || lower.ends_with(".mkv") {
+        safe
+    } else {
+        format!("{}.{}", safe, target_ext)
+    }
+}
+
+fn summarize_hls_segment_views(states: &[SegmentState]) -> Vec<SegmentView> {
+    let n = states.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let buckets = n.min(64);
+    let mut out = Vec::with_capacity(buckets);
+    for b in 0..buckets {
+        let lo = b * n / buckets;
+        let hi = ((b + 1) * n / buckets).max(lo + 1).min(n);
+        let slice = &states[lo..hi];
+        let done_cnt = slice.iter().filter(|s| **s == SegmentState::Finished).count();
+        let state = if done_cnt == slice.len() {
+            SegmentState::Finished
+        } else if slice.iter().any(|s| *s == SegmentState::Downloading) {
+            SegmentState::Downloading
+        } else if slice.iter().any(|s| *s == SegmentState::Connecting) {
+            SegmentState::Connecting
+        } else if slice.iter().any(|s| *s == SegmentState::Error) {
+            SegmentState::Error
+        } else {
+            SegmentState::Pending
+        };
+        out.push(SegmentView {
+            id: b,
+            start: lo as u64,
+            end: hi.saturating_sub(1) as u64,
+            done: done_cnt as u64,
+            state,
+        });
+    }
+    out
+}
+
+/// Download an HLS `.m3u8` stream natively in pure Rust:
+/// - Automatically resolves Master Playlists (picking highest bandwidth variant)
+/// - Downloads segments concurrently over HTTP/1.1 (with automatic HTTP/2 fallback)
+/// - Natively decrypts `METHOD=AES-128` (explicit or sequence IV)
+/// - Losslessly assembles MPEG-TS (`.ts`) or fMP4 (`.mp4`) without external FFmpeg!
+pub async fn run_hls_download(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+) -> Result<DownloadOutcome, String> {
+    let mut client = build_http_client(&cfg)?;
+    let started_at = Instant::now();
+    let ua = req
+        .user_agent
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.default_user_agent.clone());
+    let concurrency = req.max_threads.clamp(1, 16);
+    let limiter = Arc::new(SpeedLimiter::new(if req.speed_limit_bps > 0 {
+        req.speed_limit_bps
+    } else {
+        cfg.speed_limit_bps
+    }));
+
+    {
+        let mut snap = lock_or_recover(&snapshot_lock);
+        snap.status = TaskStatus::Running;
+        snap.error = None;
+        snap.url_expired = false;
+        snap.supports_range = Some(true);
+    }
+
+    // 1. Fetch & parse playlist (auto-following Master -> highest-bandwidth Media Playlist)
+    let hdrs = build_request_headers(
+        &ua,
+        req.referer.as_deref(),
+        req.cookie.as_deref(),
+        &req.extra_headers,
+        None,
+    );
+    let (raw_bytes, mut playlist_url, mut proto_label) =
+        fetch_bytes_with_h2_fallback(&mut client, &cfg, &req.url, hdrs.clone(), 15)
+            .await
+            .map_err(|e| format!("拉取 M3U8 清单失败: {}", e))?;
+
+    let mut parsed = parse_m3u8(&playlist_url, &String::from_utf8_lossy(&raw_bytes))?;
+    if let ParsedPlaylist::Master { variants } = parsed {
+        let best = &variants[0];
+        append_log(&format!(
+            "[{}] HLS Master Playlist ({} variants), auto-selected {} -> {}",
+            task_id,
+            variants.len(),
+            best.label,
+            best.url
+        ));
+        let (sub_bytes, sub_url, sub_proto) =
+            fetch_bytes_with_h2_fallback(&mut client, &cfg, &best.url, hdrs, 15)
+                .await
+                .map_err(|e| format!("拉取子清晰度 M3U8 失败: {}", e))?;
+        playlist_url = sub_url;
+        proto_label = sub_proto;
+        parsed = parse_m3u8(&playlist_url, &String::from_utf8_lossy(&sub_bytes))?;
+    }
+
+    let (init_map_url, segments, _total_duration, _encrypted, drm_method, is_fmp4) = match parsed {
+        ParsedPlaylist::Media {
+            init_map_url,
+            segments,
+            total_duration_secs,
+            encrypted,
+            drm_method,
+            is_fmp4,
+        } => (
+            init_map_url,
+            segments,
+            total_duration_secs,
+            encrypted,
+            drm_method,
+            is_fmp4,
+        ),
+        ParsedPlaylist::Master { .. } => {
+            return Err("嵌套过深的 Master M3U8 清单".to_string());
+        }
+    };
+
+    if let Some(drm) = drm_method {
+        let msg = format!(
+            "该视频使用 DRM 版权加密（{}），纯解密不支持绕过 DRM 保护",
+            drm
+        );
+        let mut snap = lock_or_recover(&snapshot_lock);
+        snap.status = TaskStatus::Failed;
+        snap.error = Some(msg.clone());
+        return Err(msg);
+    }
+
+    let seg_count = segments.len();
+    let final_filename = resolve_hls_output_name(req.filename.as_deref(), &req.url, is_fmp4);
+    let seg_dir = req
+        .save_dir
+        .join(format!(".turbodl-hls-{}", task_id));
+    fs::create_dir_all(&seg_dir).map_err(|e| format!("创建 HLS 缓存目录失败: {}", e))?;
+
+    {
+        let mut snap = lock_or_recover(&snapshot_lock);
+        snap.effective_url = playlist_url.clone();
+        snap.filename = final_filename.clone();
+        snap.protocol = Some(format!("HLS · {}", proto_label));
+        snap.total_size = Some(seg_count as u64);
+        snap.downloaded = 0;
+        snap.segments = summarize_hls_segment_views(&vec![SegmentState::Pending; seg_count]);
+    }
+
+    // 2. Pre-fetch all unique AES-128 keys (16 bytes each)
+    let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+    for seg in &segments {
+        if let HlsKeyMethod::Aes128 { uri, .. } = &seg.key {
+            if !key_cache.contains_key(uri) {
+                let kh = build_request_headers(
+                    &ua,
+                    req.referer.as_deref(),
+                    req.cookie.as_deref(),
+                    &req.extra_headers,
+                    None,
+                );
+                let (kbytes, _, _) =
+                    fetch_bytes_with_h2_fallback(&mut client, &cfg, uri, kh, 12)
+                        .await
+                        .map_err(|e| format!("拉取 HLS AES-128 密钥失败: {}", e))?;
+                if kbytes.len() != 16 {
+                    return Err(format!(
+                        "HLS AES-128 密钥长度异常（期望 16 字节，实际 {} 字节）",
+                        kbytes.len()
+                    ));
+                }
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&kbytes);
+                key_cache.insert(uri.clone(), arr);
+            }
+        }
+    }
+    let key_cache = Arc::new(key_cache);
+
+    // 3. Download fMP4 init segment (#EXT-X-MAP) if present
+    let init_path = if let Some(ref map_url) = init_map_url {
+        let ih = build_request_headers(
+            &ua,
+            req.referer.as_deref(),
+            req.cookie.as_deref(),
+            &req.extra_headers,
+            None,
+        );
+        let (ibytes, _, _) = fetch_bytes_with_h2_fallback(&mut client, &cfg, map_url, ih, 15)
+            .await
+            .map_err(|e| format!("拉取 fMP4 初始化分片失败: {}", e))?;
+        let p = seg_dir.join("init.seg");
+        fs::write(&p, &ibytes).map_err(|e| format!("写入初始化分片失败: {}", e))?;
+        Some(p)
+    } else {
+        None
+    };
+
+    // 4. Download all media segments concurrently using Semaphore-bounded workers
+    let seg_states = Arc::new(Mutex::new(vec![SegmentState::Pending; seg_count]));
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let completed_segs = Arc::new(AtomicUsize::new(0));
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let first_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sem = Arc::new(Semaphore::new(concurrency));
+
+    let client_arc = Arc::new(client);
+    let mut handles = Vec::with_capacity(seg_count);
+
+    for seg in segments {
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if *ctrl_rx.borrow() != ControlSignal::Run || lock_or_recover(&first_fatal).is_some() {
+            drop(permit);
+            break;
+        }
+
+        let seg_path = seg_dir.join(format!("{:06}.seg", seg.index));
+        if seg_path.is_file() {
+            if let Ok(meta) = fs::metadata(&seg_path) {
+                if meta.len() > 0 {
+                    downloaded_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                    completed_segs.fetch_add(1, Ordering::Relaxed);
+                    lock_or_recover(&seg_states)[seg.index] = SegmentState::Finished;
+                    drop(permit);
+                    continue;
+                }
+            }
+        }
+
+        let c_ref = client_arc.clone();
+        let req_c = req.clone();
+        let ua_c = ua.clone();
+        let keys_c = key_cache.clone();
+        let states_c = seg_states.clone();
+        let bytes_c = downloaded_bytes.clone();
+        let done_c = completed_segs.clone();
+        let active_c = active_workers.clone();
+        let fatal_c = first_fatal.clone();
+        let limiter_c = limiter.clone();
+        let ctrl_c = ctrl_rx.clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            active_c.fetch_add(1, Ordering::Relaxed);
+            struct Dec(Arc<AtomicUsize>);
+            impl Drop for Dec {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _dec = Dec(active_c);
+
+            let mut last_err = String::new();
+            for attempt in 0..5u32 {
+                if *ctrl_c.borrow() != ControlSignal::Run || lock_or_recover(&fatal_c).is_some() {
+                    return;
+                }
+                lock_or_recover(&states_c)[seg.index] = SegmentState::Connecting;
+                let h = build_request_headers(
+                    &ua_c,
+                    req_c.referer.as_deref(),
+                    req_c.cookie.as_deref(),
+                    &req_c.extra_headers,
+                    seg.byte_range,
+                );
+                let resp_res = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    c_ref.get(&seg.url).headers(h).send(),
+                )
+                .await;
+
+                let raw = match resp_res {
+                    Ok(Ok(resp)) if resp.status().is_success() => {
+                        lock_or_recover(&states_c)[seg.index] = SegmentState::Downloading;
+                        match tokio::time::timeout(Duration::from_secs(20), resp.bytes()).await {
+                            Ok(Ok(b)) => b.to_vec(),
+                            Ok(Err(e)) => {
+                                last_err = format_error_chain(&e);
+                                lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
+                                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                                continue;
+                            }
+                            Err(_) => {
+                                last_err = "读取分片超时".to_string();
+                                lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
+                                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(Ok(resp)) => {
+                        last_err = format!("分片 #{} 返回 HTTP {}", seg.index + 1, resp.status());
+                        lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
+                        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::GONE {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = format_error_chain(&e);
+                        lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
+                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = format!("分片 #{} 连接超时", seg.index + 1);
+                        lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
+                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                };
+
+                limiter_c.acquire(raw.len()).await;
+
+                let plain = match &seg.key {
+                    HlsKeyMethod::None => raw,
+                    HlsKeyMethod::Aes128 { uri, iv } => match keys_c.get(uri) {
+                        Some(key_bytes) => {
+                            let iv_bytes = iv.unwrap_or_else(|| sequence_iv(seg.sequence));
+                            match decrypt_aes128_cbc(&raw, key_bytes, &iv_bytes) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    last_err = e;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            last_err = "缺少对应 AES-128 解密密钥".to_string();
+                            break;
+                        }
+                    },
+                    HlsKeyMethod::UnsupportedDrm(m) => {
+                        last_err = format!("不支持的 DRM 加密方式: {}", m);
+                        break;
+                    }
+                };
+
+                let tmp_seg = PathBuf::from(format!("{}.tmp", seg_path.display()));
+                if let Err(e) = fs::write(&tmp_seg, &plain) {
+                    last_err = format!("写入缓存分片失败: {}", e);
+                    break;
+                }
+                if fs::rename(&tmp_seg, &seg_path).is_err() {
+                    let _ = fs::remove_file(&seg_path);
+                    if let Err(e) = fs::rename(&tmp_seg, &seg_path) {
+                        last_err = format!("保存缓存分片失败: {}", e);
+                        break;
+                    }
+                }
+                bytes_c.fetch_add(plain.len() as u64, Ordering::Relaxed);
+                done_c.fetch_add(1, Ordering::Relaxed);
+                lock_or_recover(&states_c)[seg.index] = SegmentState::Finished;
+                return;
+            }
+
+            let mut f = lock_or_recover(&fatal_c);
+            if f.is_none() {
+                *f = Some(if last_err.is_empty() {
+                    format!("HLS 分片 #{} 下载失败", seg.index + 1)
+                } else {
+                    last_err
+                });
+            }
+        }));
+    }
+
+    // 5. Monitor progress & handle Pause / Cancel while segment workers finish
+    let mut last_tick = Instant::now();
+    let mut last_bytes: u64 = 0;
+    let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(24);
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ctrl = *ctrl_rx.borrow();
+        let done_n = completed_segs.load(Ordering::Relaxed);
+        let cur_bytes = downloaded_bytes.load(Ordering::Relaxed);
+        let cur_active = active_workers.load(Ordering::Relaxed);
+
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f64();
+        if dt >= 0.2 {
+            let delta = cur_bytes.saturating_sub(last_bytes);
+            let inst = ((delta as f64) / dt).round() as u64;
+            last_bytes = cur_bytes;
+            last_tick = now;
+            speed_samples.push_front(inst);
+            if speed_samples.len() > 20 {
+                speed_samples.pop_back();
+            }
+        }
+        let speed = weighted_speed(&speed_samples);
+        let est_total = if done_n > 0 {
+            ((cur_bytes as f64 / done_n as f64) * seg_count as f64).round() as u64
+        } else {
+            0
+        };
+
+        {
+            let st_views = summarize_hls_segment_views(&lock_or_recover(&seg_states));
+            let mut snap = lock_or_recover(&snapshot_lock);
+            snap.downloaded = cur_bytes;
+            snap.total_size = if est_total > 0 { Some(est_total.max(cur_bytes)) } else { None };
+            snap.speed_bps = speed;
+            snap.active_threads = cur_active;
+            snap.segments = st_views;
+        }
+
+        if ctrl == ControlSignal::Cancel {
+            for h in &handles {
+                h.abort();
+            }
+            let _ = fs::remove_dir_all(&seg_dir);
+            delete_checkpoint_disk(&task_id);
+            let mut snap = lock_or_recover(&snapshot_lock);
+            snap.status = TaskStatus::Cancelled;
+            snap.active_threads = 0;
+            snap.speed_bps = 0;
+            snap.resumable = false;
+            return Err("下载已取消".to_string());
+        }
+
+        if ctrl == ControlSignal::Pause {
+            for h in &handles {
+                h.abort();
+            }
+            let mut snap = lock_or_recover(&snapshot_lock);
+            snap.status = TaskStatus::Paused;
+            snap.active_threads = 0;
+            snap.speed_bps = 0;
+            snap.resumable = true;
+            // Re-running this task_id will automatically skip already-saved `.seg` files in `seg_dir`!
+            return Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                task_id: task_id.clone(),
+                url: req.url.clone(),
+                original_url: req.original_url.clone(),
+                effective_url: playlist_url,
+                referer: req.referer.clone(),
+                user_agent: req.user_agent.clone(),
+                extra_headers: HashMap::new(),
+                save_dir: req.save_dir.clone(),
+                total_size: Some(est_total.max(cur_bytes)),
+                supports_range: Some(true),
+                downloaded: cur_bytes,
+                max_threads: concurrency,
+                speed_limit_bps: req.speed_limit_bps,
+                browser_handover: req.browser_handover,
+                handover_max_bytes: req.handover_max_bytes,
+                etag: None,
+                last_modified: None,
+                created_at: snap.created_at,
+                filename: final_filename,
+                temp_path: seg_dir,
+                final_path: PathBuf::new(),
+                segments: snap.segments.clone(),
+            }));
+        }
+
+        if let Some(err) = lock_or_recover(&first_fatal).clone() {
+            for h in &handles {
+                h.abort();
+            }
+            let mut snap = lock_or_recover(&snapshot_lock);
+            snap.status = TaskStatus::Failed;
+            snap.active_threads = 0;
+            snap.speed_bps = 0;
+            snap.error = Some(err.clone());
+            return Err(err);
+        }
+
+        if done_n >= seg_count && cur_active == 0 {
+            break;
+        }
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    // 6. Losslessly assemble all segments in exact order into final `.ts` or `.mp4`!
+    let total_assembled_bytes = downloaded_bytes.load(Ordering::Relaxed)
+        + init_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+    let use_handover = should_use_browser_handover(
+        req.browser_handover,
+        req.handover_max_bytes,
+        Some(total_assembled_bytes),
+    );
+    check_disk_space(&req.save_dir, total_assembled_bytes, 0, use_handover)?;
+
+    let target_dir = if use_handover {
+        req.save_dir
+            .join(".turbodl-staging")
+            .join(uuid::Uuid::new_v4().to_string()[..8].to_string())
+    } else {
+        req.save_dir.clone()
+    };
+    fs::create_dir_all(&target_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    let final_path = unique_target_path(&target_dir, &final_filename);
+    let temp_out = PathBuf::from(format!("{}.turbodl", final_path.display()));
+
+    {
+        let out_file =
+            File::create(&temp_out).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+        let mut copy_buf = vec![0u8; 256 * 1024];
+
+        let mut append_file = |src: &Path| -> Result<(), String> {
+            let f = File::open(src)
+                .map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
+            let mut reader = BufReader::with_capacity(256 * 1024, f);
+            loop {
+                let n = reader
+                    .read(&mut copy_buf)
+                    .map_err(|e| format!("读取分片 IO 错误: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&copy_buf[..n])
+                    .map_err(|e| format!("写入合并文件失败: {}", e))?;
+            }
+            Ok(())
+        };
+
+        if let Some(ref ip) = init_path {
+            append_file(ip)?;
+        }
+        for idx in 0..seg_count {
+            let sp = seg_dir.join(format!("{:06}.seg", idx));
+            append_file(&sp)?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("刷新合并文件失败: {}", e))?;
+    }
+
+    let final_done = finalize_file(&temp_out, &final_path)?;
+    let _ = fs::remove_dir_all(&seg_dir);
+    delete_checkpoint_disk(&task_id);
+
+    let final_len = fs::metadata(&final_done)
+        .map(|m| m.len())
+        .unwrap_or(total_assembled_bytes);
+    let finished_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.05);
+
+    {
+        let mut snap = lock_or_recover(&snapshot_lock);
+        let path_str = final_done.to_string_lossy().to_string();
+        if use_handover {
+            snap.status = TaskStatus::Handover;
+            snap.handover_pending = true;
+            snap.staging_path = Some(path_str.clone());
+        } else {
+            snap.status = TaskStatus::Finished;
+            snap.handover_pending = false;
+            snap.staging_path = None;
+        }
+        snap.filename = final_done
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or(final_filename);
+        snap.save_path = path_str;
+        snap.downloaded = final_len;
+        snap.total_size = Some(final_len);
+        snap.active_threads = 0;
+        snap.speed_bps = 0;
+        snap.resumable = false;
+        snap.finished_at = Some(finished_ts);
+        snap.avg_speed_bps = Some(((final_len as f64) / elapsed_secs).round() as u64);
+        snap.file_exists = Some(!use_handover);
+        snap.segments = summarize_hls_segment_views(&vec![SegmentState::Finished; seg_count]);
+    }
+
+    Ok(DownloadOutcome::Completed {
+        path: final_done,
+        used_handover: use_handover,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::{BlockEncryptMut, KeyIvInit};
+
+    type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+
+    #[test]
+    fn test_parse_hls_master_and_media_with_aes128() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n1080p/index.m3u8\n";
+        let p = parse_m3u8("https://cdn.example.com/v/master.m3u8", master).unwrap();
+        match p {
+            ParsedPlaylist::Master { variants } => {
+                assert_eq!(variants.len(), 2);
+                // Highest bandwidth sorted first!
+                assert_eq!(variants[0].url, "https://cdn.example.com/v/1080p/index.m3u8");
+                assert_eq!(variants[0].resolution.as_deref(), Some("1920x1080"));
+            }
+            _ => panic!("expected Master playlist"),
+        }
+
+        let media = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        let m = parse_m3u8("https://cdn.example.com/v/1080p/index.m3u8", media).unwrap();
+        match m {
+            ParsedPlaylist::Media {
+                segments,
+                encrypted,
+                drm_method,
+                is_fmp4,
+                ..
+            } => {
+                assert_eq!(segments.len(), 2);
+                assert!(encrypted);
+                assert!(drm_method.is_none());
+                assert!(!is_fmp4);
+                assert_eq!(segments[0].sequence, 10);
+                assert_eq!(segments[1].sequence, 11);
+                assert_eq!(segments[0].url, "https://cdn.example.com/v/1080p/seg0.ts");
+            }
+            _ => panic!("expected Media playlist"),
+        }
+    }
+
+    #[test]
+    fn test_aes128_cbc_decrypt_roundtrip() {
+        let key: [u8; 16] = *b"0123456789abcdef";
+        let iv = sequence_iv(42);
+        let plain = b"Hello TurboDL Native Rust HLS AES-128 Stream Segment!";
+        let mut buf = vec![0u8; plain.len() + 16];
+        buf[..plain.len()].copy_from_slice(plain);
+        let ct = Aes128CbcEnc::new(&key.into(), &iv.into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len())
+            .unwrap();
+        let decrypted = decrypt_aes128_cbc(ct, &key, &iv).unwrap();
+        assert_eq!(decrypted, plain);
+    }
+
+    #[tokio::test]
+    async fn test_hls_end_to_end_encrypted_master_to_ts() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let key: [u8; 16] = *b"turbodl-aes-key!";
+        let seg_plain_0: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+        let seg_plain_1: Vec<u8> = (0..2048).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&seg_plain_0);
+        expected.extend_from_slice(&seg_plain_1);
+
+        let encrypt = |data: &[u8], seq: u64| -> Vec<u8> {
+            let iv = sequence_iv(seq);
+            let mut buf = vec![0u8; data.len() + 16];
+            buf[..data.len()].copy_from_slice(data);
+            Aes128CbcEnc::new(&key.into(), &iv.into())
+                .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+                .unwrap()
+                .to_vec()
+        };
+        let ct0 = Arc::new(encrypt(&seg_plain_0, 5));
+        let ct1 = Arc::new(encrypt(&seg_plain_1, 6));
+        let key_arc = Arc::new(key.to_vec());
+
+        let ct0_c = ct0.clone();
+        let ct1_c = ct1.clone();
+        let key_c = key_arc.clone();
+
+        let app = Router::new()
+            .route(
+                "/master.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080\nhigh.m3u8\n"
+                }),
+            )
+            .route(
+                "/high.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-KEY:METHOD=AES-128,URI=\"/enc.key\"\n#EXTINF:5.0,\n/s0.ts\n#EXTINF:5.0,\n/s1.ts\n#EXT-X-ENDLIST\n"
+                }),
+            )
+            .route(
+                "/enc.key",
+                get(move || {
+                    let k = key_c.clone();
+                    async move { k.as_ref().clone().into_response() }
+                }),
+            )
+            .route(
+                "/s0.ts",
+                get(move || {
+                    let b = ct0_c.clone();
+                    async move { b.as_ref().clone().into_response() }
+                }),
+            )
+            .route(
+                "/s1.ts",
+                get(move || {
+                    let b = ct1_c.clone();
+                    async move { b.as_ref().clone().into_response() }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_hls_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+
+        // 1. Inspect master playlist variants
+        let inspect = inspect_hls_playlist(
+            &cfg,
+            &format!("http://{}/master.m3u8", addr),
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert!(inspect.is_master);
+        assert_eq!(inspect.variants.len(), 2);
+        assert_eq!(inspect.variants[0].resolution.as_deref(), Some("1920x1080"));
+
+        // 2. Download via run_hls_download (auto-selects 1080p, fetches key, decrypts, assembles .ts)
+        let req = DownloadRequest {
+            url: format!("http://{}/master.m3u8", addr),
+            original_url: None,
+            filename: Some("demo_video".to_string()),
+            save_dir: tmp_dir.clone(),
+            max_threads: 4,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            extra_headers: HashMap::new(),
+            speed_limit_bps: 0,
+            browser_handover: false,
+            handover_max_bytes: 0,
+        };
+        let snap = Arc::new(Mutex::new(ProgressSnapshot::new("hls-e2e".to_string(), &req)));
+        let (_tx, rx) = watch::channel(ControlSignal::Run);
+        let outcome = run_hls_download("hls-e2e".to_string(), req, cfg, snap.clone(), rx)
+            .await
+            .expect("HLS download should complete cleanly");
+        let out_path = match outcome {
+            DownloadOutcome::Completed { path, .. } => path,
+            DownloadOutcome::Paused(_) => panic!("unexpected pause"),
+        };
+        assert!(out_path.to_string_lossy().ends_with(".ts"));
+        assert_eq!(fs::read(&out_path).unwrap(), expected);
+        assert_eq!(lock_or_recover(&snap).status, TaskStatus::Finished);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

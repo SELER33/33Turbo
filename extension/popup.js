@@ -34,7 +34,11 @@ let taskSearchQuery = "";
 let batchModeOpen = false;
 let cachedAuthToken = "";
 let activeTabHost = "";
+let activeTabId = null;
+let activeTabTitle = "";
 let currentBlacklist = [];
+let detectedMediaItems = [];
+const hlsInspectCache = new Map(); // url -> { loading, error, info }
 
 const endpoint = () => `http://127.0.0.1:${currentPort}`;
 
@@ -183,7 +187,10 @@ function renderSiteQuickBar() {
 async function detectActiveTabHost() {
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const rawUrl = tabs && tabs[0] && tabs[0].url;
+    const tab = tabs && tabs[0];
+    activeTabId = tab && typeof tab.id === "number" ? tab.id : null;
+    activeTabTitle = (tab && tab.title ? tab.title : "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+    const rawUrl = tab && tab.url;
     if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
       activeTabHost = "";
     } else {
@@ -191,9 +198,105 @@ async function detectActiveTabHost() {
       activeTabHost = h === "127.0.0.1" || h === "localhost" || h === "::1" ? "" : h;
     }
   } catch {
+    activeTabId = null;
     activeTabHost = "";
   }
   renderSiteQuickBar();
+  refreshTabMedia();
+}
+
+function fmtDuration(sec) {
+  if (!sec || sec <= 0) return "";
+  const s = Math.round(sec);
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m >= 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}分${r}秒`;
+}
+
+function renderMediaList() {
+  const tabBtn = document.getElementById("mediaTabBtn");
+  const summary = document.getElementById("mediaSummary");
+  const listEl = document.getElementById("mediaList");
+  const count = detectedMediaItems.length;
+  tabBtn.textContent = count > 0 ? `🎬 本页媒体 (${count})` : "🎬 本页媒体";
+  summary.textContent = count > 0 ? `当前页面已嗅探到 ${count} 个音视频流` : "当前页面暂未嗅探到音视频";
+
+  if (!count) {
+    listEl.innerHTML =
+      '<div class="empty">播放网页视频或音频后，这里会自动捕获 HLS (M3U8) 视频流与直链音视频，点一下即可用 Rust 多线程高速下载并自动无损合成。</div>';
+    return;
+  }
+
+  listEl.innerHTML = detectedMediaItems
+    .map((m, idx) => {
+      let host = "";
+      try {
+        host = new URL(m.url).hostname;
+      } catch {}
+      const sizeTxt = m.size > 0 ? fmtBytes(m.size) : m.kind === "hls" ? "流媒体 (M3U8)" : "未知大小";
+      const displayName = m.kind === "hls" && activeTabTitle ? `${activeTabTitle}` : m.filename;
+      const insp = hlsInspectCache.get(m.url);
+      let inspectHtml = "";
+      if (insp) {
+        if (insp.loading) {
+          inspectHtml = `<div class="hls-variants"><span class="muted-small">正在解析 M3U8 清晰度列表...</span></div>`;
+        } else if (insp.error) {
+          inspectHtml = `<div class="task-err">${esc(insp.error)}</div>`;
+        } else if (insp.info) {
+          const info = insp.info;
+          if (info.is_master && info.variants && info.variants.length) {
+            inspectHtml = `<div class="hls-variants">${info.variants
+              .map(
+                (v, vi) =>
+                  `<button class="variant-chip" data-mact="dl-variant" data-idx="${idx}" data-vidx="${vi}">⬇ ${esc(v.label)}</button>`
+              )
+              .join("")}</div>`;
+          } else if (info.drm_protected) {
+            inspectHtml = `<div class="task-err">检测到 DRM 版权加密，暂不支持下载</div>`;
+          } else {
+            const dur = fmtDuration(info.total_duration_secs);
+            const enc = info.encrypted ? " · AES-128 自动解密" : "";
+            inspectHtml = `<div class="hls-variants"><span class="muted-small">共 ${info.segment_count} 片${dur ? " · " + dur : ""} · 输出 .${esc(info.suggested_ext)}${enc}</span></div>`;
+          }
+        }
+      }
+
+      return `
+        <div class="task">
+          <div class="task-head">
+            <div class="task-title">
+              <span class="m-tag m-${m.kind}">${esc(m.label)}</span>
+              <span class="task-name" title="${esc(m.url)}">${esc(displayName)}</span>
+            </div>
+            <div class="actions">
+              ${m.kind === "hls" ? `<button class="btn-mini" data-mact="inspect" data-idx="${idx}">选画质</button>` : ""}
+              <button class="btn-mini primary" data-mact="download" data-idx="${idx}">⬇ 下载</button>
+            </div>
+          </div>
+          <div class="task-meta" style="margin-top:5px">
+            <span>${esc(sizeTxt)}</span>
+            <span>${esc(host)}</span>
+          </div>
+          ${inspectHtml}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function refreshTabMedia() {
+  if (activeTabId === null) {
+    detectedMediaItems = [];
+    renderMediaList();
+    return;
+  }
+  try {
+    const resp = await sendBg({ type: "GET_TAB_MEDIA", tabId: activeTabId });
+    detectedMediaItems = Array.isArray(resp.items) ? resp.items : [];
+  } catch {
+    detectedMediaItems = [];
+  }
+  renderMediaList();
 }
 
 async function loadExtensionSettings() {
@@ -408,7 +511,12 @@ async function refresh() {
         const hasReferer = t.referer && (t.referer.startsWith("http://") || t.referer.startsWith("https://"));
         const canReplace = (t.status === "paused" || t.status === "failed") && t.resumable;
         const showReplaceBox = openReplaceBoxTaskId === t.id && canReplace;
-        const protoBadge = t.protocol === "HTTP/2" ? `<span class="proto-tag" title="已自动回退至 HTTP/2">H2</span>` : "";
+        const protoBadge =
+          t.protocol === "HTTP/2"
+            ? `<span class="proto-tag" title="已自动回退至 HTTP/2">H2</span>`
+            : t.protocol && t.protocol.startsWith("HLS")
+              ? `<span class="m-tag m-hls" title="${esc(t.protocol)}">HLS</span>`
+              : "";
         const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">已移走</span>` : "";
         const avgTxt = t.status === "finished" && t.avg_speed_bps ? `均速 ${fmtBytes(t.avg_speed_bps)}/s · ` : "";
         return `
@@ -571,6 +679,73 @@ for (const tabBtn of document.querySelectorAll(".tab")) {
     document.getElementById(`tab-${tabBtn.dataset.tab}`).classList.add("active");
   });
 }
+
+document.getElementById("refreshMediaBtn").addEventListener("click", refreshTabMedia);
+document.getElementById("clearMediaBtn").addEventListener("click", async () => {
+  if (activeTabId === null) return;
+  await sendBg({ type: "CLEAR_TAB_MEDIA", tabId: activeTabId }).catch(() => {});
+  hlsInspectCache.clear();
+  refreshTabMedia();
+});
+
+document.getElementById("mediaList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-mact]");
+  if (!btn) return;
+  const idx = parseInt(btn.dataset.idx, 10);
+  const item = detectedMediaItems[idx];
+  if (!item) return;
+
+  const act = btn.dataset.mact;
+  if (act === "inspect") {
+    hlsInspectCache.set(item.url, { loading: true });
+    renderMediaList();
+    try {
+      const resp = await sendBg({
+        type: "INSPECT_HLS",
+        url: item.url,
+        referer: item.referer,
+        extraHeaders: item.extraHeaders,
+        port: currentPort
+      });
+      hlsInspectCache.set(item.url, { loading: false, info: resp.info });
+    } catch (err) {
+      hlsInspectCache.set(item.url, { loading: false, error: String(err.message || err) });
+    }
+    renderMediaList();
+    return;
+  }
+
+  let targetUrl = item.url;
+  let suggestedName = item.kind === "hls" && activeTabTitle ? activeTabTitle : item.filename;
+  if (act === "dl-variant") {
+    const vidx = parseInt(btn.dataset.vidx, 10);
+    const insp = hlsInspectCache.get(item.url);
+    const variant = insp?.info?.variants?.[vidx];
+    if (!variant) return;
+    targetUrl = variant.url;
+    if (variant.resolution && activeTabTitle) {
+      suggestedName = `${activeTabTitle}_${variant.resolution}`;
+    }
+  }
+
+  try {
+    await sendBg({
+      type: "DOWNLOAD_MEDIA",
+      url: targetUrl,
+      filename: suggestedName,
+      referer: item.referer,
+      extraHeaders: item.extraHeaders,
+      port: currentPort
+    });
+    showToast("已开始高速下载媒体流，可在「下载任务」查看进度");
+    // Switch to Tasks tab automatically so user sees live progress immediately!
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === "tasks"));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === "tab-tasks"));
+    refresh();
+  } catch (err) {
+    showToast(`启动媒体下载失败：${err.message || err}`, true);
+  }
+});
 
 document.getElementById("toggleSiteBtn").addEventListener("click", async () => {
   if (!activeTabHost) return;

@@ -1,4 +1,5 @@
 mod client;
+mod hls;
 mod storage;
 mod types;
 mod worker;
@@ -9,6 +10,7 @@ pub use client::{
     build_http2_client, build_http_client, is_presigned_url_expired, probe_replacement_url,
     should_use_browser_handover,
 };
+pub use hls::{inspect_hls_playlist, is_hls_url, run_hls_download};
 pub use storage::{
     apply_crash_rollback, check_disk_space, checkpoint_file_path,
     checkpoints_dir, delete_checkpoint_disk, infer_filename_from_url,
@@ -63,6 +65,10 @@ pub async fn run_download(
     ctrl_rx: watch::Receiver<ControlSignal>,
     resume_from: Option<ResumeCheckpoint>,
 ) -> Result<DownloadOutcome, String> {
+    if is_hls_url(&req.url) {
+        return run_hls_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
+    }
+
     let mut active_client = build_http_client(&cfg)?;
     let download_started_at = Instant::now();
     let max_threads = req.max_threads.clamp(1, 64);
