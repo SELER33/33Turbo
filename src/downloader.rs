@@ -162,6 +162,14 @@ pub struct ProgressSnapshot {
     pub handover_pending: bool,
     #[serde(default)]
     pub staging_path: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub avg_speed_bps: Option<u64>,
+    #[serde(default)]
+    pub file_exists: Option<bool>,
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 impl ProgressSnapshot {
@@ -196,6 +204,10 @@ impl ProgressSnapshot {
             resumable: false,
             handover_pending: false,
             staging_path: None,
+            finished_at: None,
+            avg_speed_bps: None,
+            file_exists: None,
+            protocol: None,
         }
     }
 }
@@ -203,11 +215,25 @@ impl ProgressSnapshot {
 /// Build an HTTP/1.1-only reqwest client so each concurrent worker opens a real independent TCP/TLS connection.
 /// Using HTTP/2 would multiplex all range requests onto a single TCP stream, defeating mainland China speedup.
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client, String> {
+    build_http_client_inner(cfg, true)
+}
+
+/// Build an ALPN-capable HTTP/2 + HTTP/1.1 fallback client for servers that explicitly reject HTTP/1.1.
+pub fn build_http2_client(cfg: &AppConfig) -> Result<Client, String> {
+    build_http_client_inner(cfg, false)
+}
+
+fn build_http_client_inner(cfg: &AppConfig, http1_only: bool) -> Result<Client, String> {
     let mut builder = Client::builder()
-        .http1_only()
         .pool_max_idle_per_host(256)
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::limited(10));
+
+    if http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder.http2_adaptive_window(true);
+    }
 
     if let Some(proxy_url) = resolve_proxy_url(cfg) {
         let proxy = Proxy::all(&proxy_url)
@@ -220,6 +246,137 @@ pub fn build_http_client(cfg: &AppConfig) -> Result<Client, String> {
     builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {}", e))
+}
+
+fn version_label(v: reqwest::Version) -> String {
+    match v {
+        reqwest::Version::HTTP_09 => "HTTP/0.9".to_string(),
+        reqwest::Version::HTTP_10 => "HTTP/1.0".to_string(),
+        reqwest::Version::HTTP_11 => "HTTP/1.1".to_string(),
+        reqwest::Version::HTTP_2 => "HTTP/2".to_string(),
+        reqwest::Version::HTTP_3 => "HTTP/3".to_string(),
+        _ => "HTTP".to_string(),
+    }
+}
+
+fn is_http2_fallback_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    low.contains("http2")
+        || low.contains("http/2")
+        || low.contains("h2")
+        || low.contains("alpn")
+        || low.contains("upgrade required")
+        || low.contains("invalid http version")
+        || low.contains("protocol error")
+}
+
+/// Format bytes concisely for user-facing error messages.
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// Query free disk space available to the current user for `dir` (zero third-party crate dependencies).
+#[cfg(windows)]
+pub fn available_disk_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut probe = dir.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    if !probe.exists() {
+        return None;
+    }
+    let wide: Vec<u16> = probe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
+    };
+    if ok != 0 {
+        Some(avail)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn available_disk_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// Pre-check target volume free space before allocating `.turbodl`.
+/// Direct write needs `(total - existing_alloc) + 16 MiB`; browser handover (`<= 1 GiB`) needs `2 * total - existing_alloc + 16 MiB`.
+pub fn check_disk_space(
+    save_dir: &Path,
+    total_size: u64,
+    existing_temp_bytes: u64,
+    use_handover: bool,
+) -> Result<(), String> {
+    let Some(avail) = available_disk_space(save_dir) else {
+        return Ok(());
+    };
+    check_disk_space_against(avail, total_size, existing_temp_bytes, use_handover)
+}
+
+fn check_disk_space_against(
+    avail_bytes: u64,
+    total_size: u64,
+    existing_temp_bytes: u64,
+    use_handover: bool,
+) -> Result<(), String> {
+    const BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+    let gross = if use_handover {
+        total_size.saturating_mul(2)
+    } else {
+        total_size
+    };
+    let needed = gross
+        .saturating_sub(existing_temp_bytes)
+        .saturating_add(BUFFER_BYTES);
+    if avail_bytes < needed {
+        let mode_note = if use_handover {
+            "含浏览器回环双倍缓冲"
+        } else {
+            "直落磁盘模式"
+        };
+        return Err(format!(
+            "磁盘剩余空间不足：目标磁盘仅剩 {}，本次下载需要至少 {}（{}）",
+            format_bytes_human(avail_bytes),
+            format_bytes_human(needed),
+            mode_note
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +400,9 @@ struct SharedTask {
     total_size: Option<u64>,
     supports_range: Option<bool>,
     use_handover: bool,
+    http2_fallback: bool,
+    request_http2_fallback: bool,
+    negotiated_protocol: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
     downloaded: u64,
@@ -454,13 +614,51 @@ pub async fn probe_replacement_url(
     }
     headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
-    let resp = tokio::time::timeout(
+    let mut resp = match tokio::time::timeout(
         Duration::from_secs(12),
-        client.get(url).headers(headers).send(),
+        client.get(url).headers(headers.clone()).send(),
     )
     .await
-    .map_err(|_| "探测新链接超时 (12s)".to_string())?
-    .map_err(|e| format!("无法连接新链接: {}", format_error_chain(&e)))?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let detail = format_error_chain(&e);
+            if is_http2_fallback_error(&detail) {
+                let h2_client = build_http2_client(cfg)?;
+                tokio::time::timeout(
+                    Duration::from_secs(12),
+                    h2_client.get(url).headers(headers.clone()).send(),
+                )
+                .await
+                .map_err(|_| "探测新链接超时 (12s)".to_string())?
+                .map_err(|e2| format!("无法连接新链接: {}", format_error_chain(&e2)))?
+            } else {
+                return Err(format!("无法连接新链接: {}", detail));
+            }
+        }
+        Err(_) => return Err("探测新链接超时 (12s)".to_string()),
+    };
+
+    if matches!(
+        resp.status(),
+        StatusCode::UPGRADE_REQUIRED
+            | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+            | StatusCode::BAD_REQUEST
+    ) || (resp.status() == StatusCode::FORBIDDEN && !is_presigned_url_expired(url))
+    {
+        if let Ok(h2_client) = build_http2_client(cfg) {
+            if let Ok(Ok(r2)) = tokio::time::timeout(
+                Duration::from_secs(12),
+                h2_client.get(url).headers(headers).send(),
+            )
+            .await
+            {
+                if r2.status().is_success() {
+                    resp = r2;
+                }
+            }
+        }
+    }
 
     if !resp.status().is_success() {
         return Err(format!("新链接返回 HTTP 错误 {}", resp.status()));
@@ -529,7 +727,8 @@ pub async fn run_download(
     ctrl_rx: watch::Receiver<ControlSignal>,
     resume_from: Option<ResumeCheckpoint>,
 ) -> Result<DownloadOutcome, String> {
-    let client = build_http_client(&cfg)?;
+    let mut active_client = build_http_client(&cfg)?;
+    let download_started_at = Instant::now();
     let max_threads = req.max_threads.clamp(1, 64);
     let ua = req
         .user_agent
@@ -551,6 +750,10 @@ pub async fn run_download(
     let created_at = snapshot_lock.lock().unwrap().created_at;
     let (shared, spawn_initial_seg0) = if let Some(cp) = resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some()) {
         // Resume from existing paused/failed checkpoint without losing already-written bytes!
+        let existing_len = fs::metadata(&cp.temp_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(total) = cp.total_size {
+            check_disk_space(&cp.save_dir, total, existing_len, false)?;
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -594,6 +797,9 @@ pub async fn run_download(
             total_size: cp.total_size,
             supports_range: cp.supports_range,
             use_handover: use_ho,
+            http2_fallback: false,
+            request_http2_fallback: false,
+            negotiated_protocol: None,
             etag: cp.etag,
             last_modified: cp.last_modified,
             downloaded: cp.downloaded,
@@ -630,6 +836,9 @@ pub async fn run_download(
             total_size: None,
             supports_range: None,
             use_handover: req.browser_handover,
+            http2_fallback: false,
+            request_http2_fallback: false,
+            negotiated_protocol: None,
             etag: None,
             last_modified: None,
             downloaded: 0,
@@ -672,7 +881,7 @@ pub async fn run_download(
             0,
             0,
             true,
-            client.clone(),
+            active_client.clone(),
             req.clone(),
             ua.clone(),
             shared.clone(),
@@ -833,6 +1042,26 @@ pub async fn run_download(
             weighted_speed(&speed_samples)
         };
 
+        // Switch to ALPN HTTP/2 client if HTTP/1.1 initial probe was rejected by an H2-required server.
+        let need_h2_switch = {
+            let mut st = shared.lock().unwrap();
+            if st.request_http2_fallback {
+                st.request_http2_fallback = false;
+                true
+            } else {
+                false
+            }
+        };
+        if need_h2_switch {
+            if let Ok(h2c) = build_http2_client(&cfg) {
+                active_client = h2c;
+                append_log(&format!(
+                    "[{}] switched active client to ALPN HTTP/2 fallback",
+                    task_id
+                ));
+            }
+        }
+
         // Sync UI/API snapshot & evaluate scheduling decisions under lock.
         let mut to_spawn: Vec<(usize, u64, bool)> = Vec::new();
         let outcome: Option<Result<PathBuf, String>> = {
@@ -851,6 +1080,7 @@ pub async fn run_download(
                 snap.speed_bps = current_speed;
                 snap.active_threads = st.active_workers;
                 snap.supports_range = st.supports_range;
+                snap.protocol = st.negotiated_protocol.clone();
                 snap.segments = st.to_segment_views();
             }
 
@@ -1091,6 +1321,11 @@ pub async fn run_download(
                         snap.handover_pending = false;
                         snap.staging_path = None;
                     }
+                    let finished_ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let elapsed_secs = download_started_at.elapsed().as_secs_f64().max(0.05);
                     snap.resumable = false;
                     snap.save_path = path_str;
                     snap.active_threads = 0;
@@ -1098,6 +1333,10 @@ pub async fn run_download(
                     let st = shared.lock().unwrap();
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
+                    snap.finished_at = Some(finished_ts);
+                    snap.avg_speed_bps = Some(((st.downloaded as f64) / elapsed_secs).round() as u64);
+                    snap.file_exists = Some(!used_handover);
+                    snap.protocol = st.negotiated_protocol.clone();
                     snap.segments = st.to_segment_views();
                     return Ok(DownloadOutcome::Completed {
                         path: final_path,
@@ -1157,7 +1396,7 @@ pub async fn run_download(
                 seg_id,
                 gen,
                 is_first,
-                client.clone(),
+                active_client.clone(),
                 req.clone(),
                 ua.clone(),
                 shared.clone(),
@@ -1272,6 +1511,22 @@ async fn worker_run(
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             let detail = format_error_chain(&e);
+            if is_first && is_http2_fallback_error(&detail) {
+                let mut st = shared.lock().unwrap();
+                if st.file.is_none() && !st.http2_fallback {
+                    st.http2_fallback = true;
+                    st.request_http2_fallback = true;
+                    if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                        st.segments[idx].state = SegmentState::Error;
+                        st.segments[idx].next_retry_at = Some(Instant::now());
+                    }
+                    append_log(&format!(
+                        "[seg {}] HTTP/1.1 connection error ({}); scheduling HTTP/2 fallback",
+                        seg_id, detail
+                    ));
+                    return Err(detail);
+                }
+            }
             if try_reclaim_failed_split(&shared, seg_id, gen, &detail) {
                 return Ok(());
             }
@@ -1295,6 +1550,31 @@ async fn worker_run(
 
     let status = resp.status();
     if !status.is_success() {
+        // Automatic HTTP/2 fallback when an HTTP/1.1 initial probe is rejected with 426/505/400 or non-expired 403.
+        if is_first
+            && (matches!(
+                status,
+                StatusCode::UPGRADE_REQUIRED
+                    | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                    | StatusCode::BAD_REQUEST
+            ) || (status == StatusCode::FORBIDDEN && !is_presigned_url_expired(&url)))
+        {
+            let mut st = shared.lock().unwrap();
+            if st.file.is_none() && !st.http2_fallback {
+                st.http2_fallback = true;
+                st.request_http2_fallback = true;
+                if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                    st.segments[idx].state = SegmentState::Error;
+                    st.segments[idx].next_retry_at = Some(Instant::now());
+                }
+                append_log(&format!(
+                    "[seg {}] HTTP/1.1 probe returned {}; scheduling HTTP/2 fallback",
+                    seg_id, status
+                ));
+                return Err(format!("HTTP/1.1 returned {}, retrying via HTTP/2", status));
+            }
+        }
+
         let is_auth_expired = matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED);
         let msg = format!("HTTP 错误 {}", status);
 
@@ -1381,6 +1661,7 @@ async fn worker_run(
     }
 
     let connect_elapsed_ms = connect_started.elapsed().as_millis() as u64;
+    let resp_protocol = version_label(resp.version());
     let final_url = resp.url().to_string();
     let content_length = resp.content_length();
     let content_range_total = parse_total_from_content_range(
@@ -1409,6 +1690,9 @@ async fn worker_run(
         let mut st = shared.lock().unwrap();
         st.connect_total_ms += connect_elapsed_ms;
         st.connect_count += 1;
+        if st.negotiated_protocol.is_none() || resp_protocol == "HTTP/2" {
+            st.negotiated_protocol = Some(resp_protocol);
+        }
 
         if final_url != st.effective_url {
             st.effective_url = final_url.clone();
@@ -1450,6 +1734,12 @@ async fn worker_run(
                 if let Err(e) = fs::create_dir_all(parent) {
                     st.fatal_error = Some(format!("创建下载目录失败: {}", e));
                     return Err(e.to_string());
+                }
+            }
+            if let Some(total) = content_length {
+                if let Err(space_err) = check_disk_space(&req.save_dir, total, 0, use_ho) {
+                    st.fatal_error = Some(space_err.clone());
+                    return Err(space_err);
                 }
             }
             let file = match OpenOptions::new()
@@ -2423,5 +2713,94 @@ mod tests {
         assert!(!should_use_browser_handover(true, one_gib, Some(one_gib + 1)));
         assert!(should_use_browser_handover(true, 0, Some(5 * one_gib)));
         assert!(!should_use_browser_handover(false, one_gib, Some(1024)));
+    }
+
+    #[test]
+    fn test_disk_space_precheck() {
+        let gib = 1024 * 1024 * 1024u64;
+        // Direct write: 5 GiB free is enough for 4 GiB file + 16 MiB buffer
+        assert!(check_disk_space_against(5 * gib, 4 * gib, 0, false).is_ok());
+        // Direct write: 3 GiB free is NOT enough for 4 GiB file
+        let err = check_disk_space_against(3 * gib, 4 * gib, 0, false).unwrap_err();
+        assert!(err.contains("磁盘剩余空间不足"));
+        // Handover requires 2x file size + buffer: 1.5 GiB free fails for 1 GiB file, succeeds for 500 MiB
+        assert!(check_disk_space_against(1500 * 1024 * 1024, gib, 0, true).is_err());
+        assert!(check_disk_space_against(1500 * 1024 * 1024, 500 * 1024 * 1024, 0, true).is_ok());
+        // Live Windows disk check returns Some(>0) on temp_dir
+        #[cfg(windows)]
+        {
+            let avail = available_disk_space(&std::env::temp_dir());
+            assert!(avail.unwrap_or(0) > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http2_fallback_on_426_upgrade_required() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let payload = Arc::new(vec![0x5Au8; 64 * 1024]);
+        let payload_clone = payload.clone();
+
+        // First request (HTTP/1.1 probe) returns 426 Upgrade Required; second request (fallback client) succeeds.
+        let app = Router::new().route(
+            "/h2only.bin",
+            get(move || {
+                let h = hits_clone.clone();
+                let data = payload_clone.clone();
+                async move {
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (StatusCode::UPGRADE_REQUIRED, "HTTP/2 required").into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_LENGTH, data.len().to_string())],
+                            data.as_ref().clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_h2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let req = DownloadRequest {
+            url: format!("http://{}/h2only.bin", addr),
+            original_url: None,
+            filename: Some("h2only.bin".to_string()),
+            save_dir: tmp_dir.clone(),
+            max_threads: 2,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            speed_limit_bps: 0,
+            browser_handover: false,
+            handover_max_bytes: 0,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+        let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("test-h2".to_string(), &req)));
+        let (_tx, rx) = watch::channel(ControlSignal::Run);
+        let outcome = run_download("test-h2".to_string(), req, cfg, snapshot.clone(), rx, None)
+            .await
+            .expect("HTTP/2 fallback should recover from 426 Upgrade Required");
+        let out_path = match outcome {
+            DownloadOutcome::Completed { path, .. } => path,
+            DownloadOutcome::Paused(_) => panic!("unexpected pause"),
+        };
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(fs::read(&out_path).unwrap(), *payload);
+        assert!(snapshot.lock().unwrap().protocol.is_some());
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

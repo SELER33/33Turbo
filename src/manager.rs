@@ -8,9 +8,12 @@ use crate::downloader::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+
+const MAX_HISTORY_ENTRIES: usize = 300;
 
 struct TaskEntry {
     req: DownloadRequest,
@@ -18,12 +21,15 @@ struct TaskEntry {
     ctrl_tx: watch::Sender<ControlSignal>,
     checkpoint: Option<ResumeCheckpoint>,
     handover_started: bool,
+    running_spawned: bool,
+    queued_order: u64,
 }
 
 #[derive(Clone)]
 pub struct DownloadManager {
     config: Arc<Mutex<AppConfig>>,
     tasks: Arc<Mutex<HashMap<String, TaskEntry>>>,
+    next_order: Arc<AtomicU64>,
 }
 
 impl DownloadManager {
@@ -31,6 +37,7 @@ impl DownloadManager {
         let mgr = Self {
             config: Arc::new(Mutex::new(config)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_order: Arc::new(AtomicU64::new(1)),
         };
         mgr.load_history();
         mgr.load_checkpoints();
@@ -56,7 +63,7 @@ impl DownloadManager {
         };
         let cfg = self.get_config();
         let mut map = self.tasks.lock().unwrap();
-        for mut snap in list.into_iter().take(50) {
+        for mut snap in list.into_iter().take(MAX_HISTORY_ENTRIES) {
             if matches!(
                 snap.status,
                 TaskStatus::Running | TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Handover
@@ -68,6 +75,9 @@ impl DownloadManager {
             snap.handover_pending = false;
             snap.staging_path = None;
             snap.resumable = false;
+            if snap.status == TaskStatus::Finished {
+                snap.file_exists = Some(!snap.save_path.is_empty() && Path::new(&snap.save_path).is_file());
+            }
             let (ctrl_tx, _) = watch::channel(ControlSignal::Cancel);
             let req = DownloadRequest {
                 url: snap.url.clone(),
@@ -90,6 +100,8 @@ impl DownloadManager {
                     ctrl_tx,
                     checkpoint: None,
                     handover_started: false,
+                    running_spawned: false,
+                    queued_order: 0,
                 },
             );
         }
@@ -160,6 +172,10 @@ impl DownloadManager {
                 resumable: true,
                 handover_pending: false,
                 staging_path: None,
+                finished_at: None,
+                avg_speed_bps: None,
+                file_exists: None,
+                protocol: None,
             };
 
             let req = DownloadRequest {
@@ -185,6 +201,8 @@ impl DownloadManager {
                     ctrl_tx,
                     checkpoint: Some(cp),
                     handover_started: false,
+                    running_spawned: false,
+                    queued_order: 0,
                 },
             );
         }
@@ -200,14 +218,20 @@ impl DownloadManager {
                     TaskStatus::Finished | TaskStatus::Failed | TaskStatus::Cancelled
                 ) && !t.resumable
             })
-            .take(50)
+            .take(MAX_HISTORY_ENTRIES)
             .collect();
         let path = Self::history_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
         if let Ok(json) = serde_json::to_string_pretty(&list) {
-            let _ = fs::write(path, json);
+            if fs::write(&tmp, json).is_ok() {
+                if path.exists() {
+                    let _ = fs::remove_file(&path);
+                }
+                let _ = fs::rename(&tmp, &path);
+            }
         }
     }
 
@@ -218,12 +242,34 @@ impl DownloadManager {
     pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<AppConfig, String> {
         new_cfg.sanitize();
         new_cfg.save().map_err(|e| format!("保存配置失败: {}", e))?;
-        let mut guard = self.config.lock().unwrap();
-        *guard = new_cfg.clone();
+        {
+            let mut guard = self.config.lock().unwrap();
+            *guard = new_cfg.clone();
+        }
+        // If user increased max_concurrent_tasks, immediately start waiting queued tasks!
+        self.schedule_next();
         Ok(new_cfg)
     }
 
-    pub fn add_task(&self, mut req: DownloadRequest) -> ProgressSnapshot {
+    pub fn add_task(&self, req: DownloadRequest) -> ProgressSnapshot {
+        let snap = self.enqueue_task_inner(req);
+        self.schedule_next();
+        self.get_task(&snap.id).unwrap_or(snap)
+    }
+
+    pub fn add_tasks_batch(&self, reqs: Vec<DownloadRequest>) -> Vec<ProgressSnapshot> {
+        let mut ids = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let snap = self.enqueue_task_inner(req);
+            ids.push(snap.id);
+        }
+        self.schedule_next();
+        ids.into_iter()
+            .filter_map(|id| self.get_task(&id))
+            .collect()
+    }
+
+    fn enqueue_task_inner(&self, mut req: DownloadRequest) -> ProgressSnapshot {
         let cfg = self.get_config();
         if req.save_dir.as_os_str().is_empty() {
             req.save_dir = PathBuf::from(&cfg.download_dir);
@@ -235,25 +281,102 @@ impl DownloadManager {
 
         let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
         let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new(id.clone(), &req)));
-        let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+        let (ctrl_tx, _ctrl_rx) = watch::channel(ControlSignal::Run);
+        let order = self.next_order.fetch_add(1, Ordering::SeqCst);
 
         let initial = snapshot.lock().unwrap().clone();
         {
             let mut map = self.tasks.lock().unwrap();
             map.insert(
-                id.clone(),
+                id,
                 TaskEntry {
-                    req: req.clone(),
-                    snapshot: snapshot.clone(),
+                    req,
+                    snapshot,
                     ctrl_tx,
                     checkpoint: None,
                     handover_started: false,
+                    running_spawned: false,
+                    queued_order: order,
                 },
             );
         }
-
-        self.spawn_task_runner(id, req, cfg, snapshot, ctrl_rx, None);
         initial
+    }
+
+    /// Promote waiting `Queued` tasks into `Running` up to `config.max_concurrent_tasks`.
+    pub fn schedule_next(&self) {
+        let cfg = self.get_config();
+        let max_concurrent = cfg.max_concurrent_tasks.clamp(1, 10);
+        let mut to_launch = Vec::new();
+
+        {
+            let mut map = self.tasks.lock().unwrap();
+            let mut active_running = map.values().filter(|e| e.running_spawned).count();
+
+            while active_running < max_concurrent {
+                let next_id = map
+                    .iter()
+                    .filter(|(_, e)| {
+                        !e.running_spawned && e.snapshot.lock().unwrap().status == TaskStatus::Queued
+                    })
+                    .min_by_key(|(_, e)| e.queued_order)
+                    .map(|(id, _)| id.clone());
+
+                let Some(id) = next_id else {
+                    break;
+                };
+                if let Some(entry) = map.get_mut(&id) {
+                    entry.running_spawned = true;
+                    let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
+                    entry.ctrl_tx = new_tx;
+                    let cp = entry.checkpoint.take();
+                    {
+                        let mut snap = entry.snapshot.lock().unwrap();
+                        snap.status = TaskStatus::Running;
+                        snap.error = None;
+                    }
+                    to_launch.push((
+                        id,
+                        entry.req.clone(),
+                        cfg.clone(),
+                        entry.snapshot.clone(),
+                        new_rx,
+                        cp,
+                    ));
+                    active_running += 1;
+                }
+            }
+        }
+
+        for (id, req, cfg_i, snapshot, ctrl_rx, cp) in to_launch {
+            self.spawn_task_runner(id, req, cfg_i, snapshot, ctrl_rx, cp);
+        }
+    }
+
+    /// Force-start a queued task immediately, bypassing `max_concurrent_tasks`.
+    pub fn start_task_now(&self, id: &str) -> Result<ProgressSnapshot, String> {
+        let cfg = self.get_config();
+        let launch = {
+            let mut map = self.tasks.lock().unwrap();
+            let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
+            let status = entry.snapshot.lock().unwrap().status;
+            if entry.running_spawned || status != TaskStatus::Queued {
+                return Ok(entry.snapshot.lock().unwrap().clone());
+            }
+            entry.running_spawned = true;
+            let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
+            entry.ctrl_tx = new_tx;
+            let cp = entry.checkpoint.take();
+            {
+                let mut snap = entry.snapshot.lock().unwrap();
+                snap.status = TaskStatus::Running;
+                snap.error = None;
+            }
+            (entry.req.clone(), entry.snapshot.clone(), new_rx, cp)
+        };
+        self.spawn_task_runner(id.to_string(), launch.0, cfg, launch.1.clone(), launch.2, launch.3);
+        let out = launch.1.lock().unwrap().clone();
+        Ok(out)
     }
 
     fn spawn_task_runner(
@@ -269,6 +392,12 @@ impl DownloadManager {
         let task_id_for_cb = id.clone();
         tokio::spawn(async move {
             let res = run_download(id, req, cfg, snapshot, ctrl_rx, resume_from).await;
+            {
+                let mut map = mgr.tasks.lock().unwrap();
+                if let Some(entry) = map.get_mut(&task_id_for_cb) {
+                    entry.running_spawned = false;
+                }
+            }
             match res {
                 Ok(DownloadOutcome::Paused(cp)) => {
                     let mut map = mgr.tasks.lock().unwrap();
@@ -311,15 +440,23 @@ impl DownloadManager {
                     mgr.save_history();
                 }
             }
+            // Freeing a concurrency slot immediately wakes the next queued task!
+            mgr.schedule_next();
         });
     }
 
     pub fn pause_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
-        let map = self.tasks.lock().unwrap();
-        let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
-        let snap = entry.snapshot.lock().unwrap();
+        let mut map = self.tasks.lock().unwrap();
+        let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
+        let mut snap = entry.snapshot.lock().unwrap();
         if !matches!(snap.status, TaskStatus::Running | TaskStatus::Queued) {
             return Err("当前状态无法暂停".to_string());
+        }
+        if snap.status == TaskStatus::Queued && !entry.running_spawned {
+            snap.status = TaskStatus::Paused;
+            snap.active_threads = 0;
+            snap.speed_bps = 0;
+            return Ok(snap.clone());
         }
         let _ = entry.ctrl_tx.send(ControlSignal::Pause);
         Ok(snap.clone())
@@ -329,16 +466,17 @@ impl DownloadManager {
     pub fn pause_all_for_shutdown(&self) {
         let map = self.tasks.lock().unwrap();
         for entry in map.values() {
-            let status = entry.snapshot.lock().unwrap().status;
-            if matches!(status, TaskStatus::Running | TaskStatus::Queued) {
+            let mut snap = entry.snapshot.lock().unwrap();
+            if entry.running_spawned && snap.status == TaskStatus::Running {
                 let _ = entry.ctrl_tx.send(ControlSignal::Pause);
+            } else if snap.status == TaskStatus::Queued {
+                snap.status = TaskStatus::Paused;
             }
         }
     }
 
     pub fn resume_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
-        let cfg = self.get_config();
-        let (req, snapshot, cp, ctrl_rx) = {
+        {
             let mut map = self.tasks.lock().unwrap();
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
             let status = entry.snapshot.lock().unwrap().status;
@@ -367,15 +505,16 @@ impl DownloadManager {
                 );
                 return Err("原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string());
             }
-            let cp_taken = entry.checkpoint.take();
-            let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
-            entry.ctrl_tx = new_tx;
-            (entry.req.clone(), entry.snapshot.clone(), cp_taken, new_rx)
-        };
+            entry.running_spawned = false;
+            entry.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
+            let mut snap = entry.snapshot.lock().unwrap();
+            snap.status = TaskStatus::Queued;
+            snap.error = None;
+            snap.url_expired = false;
+        }
 
-        self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, cp);
-        let out = snapshot.lock().unwrap().clone();
-        Ok(out)
+        self.schedule_next();
+        self.get_task(id).ok_or_else(|| "任务不存在".to_string())
     }
 
     /// Replace an expired/broken URL on a paused or failed resumable task and resume from the exact checkpoint!
@@ -473,6 +612,8 @@ impl DownloadManager {
 
             let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
             entry.ctrl_tx = new_tx;
+            // Launch refreshed URL immediately so short-lived signed URLs don't expire waiting in queue!
+            entry.running_spawned = true;
             (entry.req.clone(), entry.snapshot.clone(), cp, new_rx)
         };
 
@@ -512,6 +653,15 @@ impl DownloadManager {
             if let Some(bp) = browser_path.filter(|s| !s.trim().is_empty()) {
                 snap.save_path = bp;
             }
+            if snap.finished_at.is_none() {
+                snap.finished_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                );
+            }
+            snap.file_exists = Some(!snap.save_path.is_empty() && Path::new(&snap.save_path).is_file());
             (staging, snap.clone())
         };
 
@@ -560,6 +710,15 @@ impl DownloadManager {
             snap.handover_pending = false;
             snap.staging_path = None;
             snap.save_path = final_path.to_string_lossy().to_string();
+            snap.file_exists = Some(true);
+            if snap.finished_at.is_none() {
+                snap.finished_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                );
+            }
             snap.clone()
         };
         delete_checkpoint_disk(id);
@@ -592,7 +751,9 @@ impl DownloadManager {
             let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
             let mut snap = entry.snapshot.lock().unwrap();
             let cp = entry.checkpoint.take();
-            if matches!(snap.status, TaskStatus::Paused | TaskStatus::Failed) {
+            if matches!(snap.status, TaskStatus::Paused | TaskStatus::Failed)
+                || (snap.status == TaskStatus::Queued && !entry.running_spawned)
+            {
                 snap.status = TaskStatus::Cancelled;
                 snap.resumable = false;
                 snap.active_threads = 0;
@@ -608,6 +769,7 @@ impl DownloadManager {
         }
         delete_checkpoint_disk(id);
         self.save_history();
+        self.schedule_next();
         true
     }
 
@@ -682,6 +844,7 @@ impl DownloadManager {
             }
             delete_checkpoint_disk(id);
             self.save_history();
+            self.schedule_next();
             return true;
         }
         false
@@ -756,6 +919,9 @@ impl DownloadManager {
         };
         let p = PathBuf::from(&save_path);
         if !p.is_file() {
+            if let Some(entry) = self.tasks.lock().unwrap().get(id) {
+                entry.snapshot.lock().unwrap().file_exists = Some(false);
+            }
             return Err("文件不存在或已被移动".to_string());
         }
 
@@ -796,5 +962,122 @@ fn cleanup_staging_dirs(staged: &Path) {
                 let _ = fs::remove_dir(staging_root);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_max_concurrent_queue_scheduling_and_batch() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let in_flight_c = in_flight.clone();
+        let max_seen_c = max_seen.clone();
+
+        let app = Router::new().route(
+            "/item/:idx",
+            get(move || {
+                let inf = in_flight_c.clone();
+                let ms = max_seen_c.clone();
+                async move {
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    ms.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                    let body = vec![0x42u8; 32 * 1024];
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_LENGTH, body.len().to_string())],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_queue_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+        cfg.download_dir = tmp_dir.to_string_lossy().to_string();
+        cfg.max_concurrent_tasks = 2;
+        cfg.default_threads = 1;
+
+        let mgr = DownloadManager {
+            config: Arc::new(Mutex::new(cfg)),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_order: Arc::new(AtomicU64::new(1)),
+        };
+
+        let reqs: Vec<DownloadRequest> = (1..=4)
+            .map(|i| DownloadRequest {
+                url: format!("http://{}/item/{}", addr, i),
+                original_url: None,
+                filename: Some(format!("batch_{}.bin", i)),
+                save_dir: tmp_dir.clone(),
+                max_threads: 1,
+                user_agent: None,
+                referer: None,
+                cookie: None,
+                speed_limit_bps: 0,
+                browser_handover: false,
+                handover_max_bytes: 0,
+            })
+            .collect();
+
+        let snaps = mgr.add_tasks_batch(reqs);
+        assert_eq!(snaps.len(), 4);
+        let queued_now = snaps
+            .iter()
+            .filter(|s| s.status == TaskStatus::Queued)
+            .count();
+        let running_now = snaps
+            .iter()
+            .filter(|s| s.status == TaskStatus::Running)
+            .count();
+        assert_eq!(running_now, 2, "at most 2 tasks should start immediately");
+        assert_eq!(queued_now, 2, "remaining 2 tasks should wait in Queued state");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = mgr.list_tasks();
+            if list.iter().all(|t| t.status == TaskStatus::Finished) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch queued tasks timed out: {:?}",
+                list.iter().map(|t| (&t.filename, t.status)).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= 2,
+            "server saw {} concurrent tasks, expected <= 2",
+            max_seen.load(Ordering::SeqCst)
+        );
+        for t in mgr.list_tasks() {
+            assert_eq!(t.file_exists, Some(true));
+            assert!(t.finished_at.is_some());
+        }
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

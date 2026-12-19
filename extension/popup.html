@@ -30,11 +30,22 @@
   <!-- Tab 1: Downloads -->
   <section id="tab-tasks" class="tab-pane active">
     <div class="card">
-      <div class="row gap6">
-        <input id="manualUrl" class="grow" placeholder="粘贴下载链接（如 GitHub Release 直链）..." />
+      <div class="row gap6" id="singleUrlRow">
+        <input id="manualUrl" class="grow" placeholder="粘贴下载链接（粘贴多行自动切批量导入）..." />
+        <button id="batchModeBtn" class="btn-mini" title="切换多行批量链接导入（支持 [01-10] 序号通配符）">批量</button>
         <button id="goBtn" class="btn-primary">下载</button>
       </div>
-      <div class="row gap6" style="margin-top:6px">
+      <div id="batchWrap" class="batch-wrap hidden">
+        <textarea id="batchUrls" rows="4" placeholder="每行粘贴一个 http(s):// 链接&#10;支持通配符，例如：https://example.com/part_[01-05].zip"></textarea>
+        <div class="row between gap6" style="margin-top:6px">
+          <span id="batchCount" class="muted-small">已识别 0 条有效链接</span>
+          <div class="row gap6">
+            <button id="batchCancelBtn" class="btn-mini">收起</button>
+            <button id="batchGoBtn" class="btn-primary">批量入队</button>
+          </div>
+        </div>
+      </div>
+      <div class="row gap6" style="margin-top:6px" id="singleMetaRow">
         <input id="manualName" class="grow" placeholder="自定义文件名（可选）" />
         <label class="inline-label">
           线程
@@ -49,6 +60,15 @@
         <button id="speedTestBtn" class="corner-chip" title="使用 Rust HTTP/1.1 多连接进行 6 秒无落盘下载测速">🚀 测速</button>
         <button id="clearFinishedBtn" class="link-btn">清空已结束</button>
       </div>
+    </div>
+
+    <div class="filter-bar">
+      <div class="filter-pills" id="filterPills">
+        <button class="fpill active" data-filter="all">全部</button>
+        <button class="fpill" data-filter="active">进行中</button>
+        <button class="fpill" data-filter="finished">已完成</button>
+      </div>
+      <input id="taskSearch" class="search-input" placeholder="🔍 搜索历史/文件名..." />
     </div>
 
     <div id="speedTestBar" class="speedtest-bar hidden">
@@ -142,13 +162,17 @@
         <label>默认保存目录</label>
         <input id="cfgDir" placeholder="例如 C:\Users\xxx\Downloads" />
       </div>
-      <div class="grid2">
+      <div class="grid3">
         <div class="field">
-          <label>默认并发线程 (1-64)</label>
+          <label>并发线程 (1-64)</label>
           <input id="cfgThreads" type="number" min="1" max="64" value="32" />
         </div>
         <div class="field">
-          <label>全局限速 (MB/s，0 不限)</label>
+          <label>同时下载 (1-10)</label>
+          <input id="cfgConcurrent" type="number" min="1" max="10" value="3" />
+        </div>
+        <div class="field">
+          <label>限速 (MB/s, 0不限)</label>
           <input id="cfgSpeed" type="number" min="0" step="0.5" value="0" />
         </div>
       </div>

@@ -10,6 +10,7 @@ pub struct AppConfig {
     pub port: u16,
     pub download_dir: String,
     pub default_threads: usize,
+    pub max_concurrent_tasks: usize,
     pub speed_limit_bps: u64,
     /// "system" | "none" | "custom"
     pub proxy_mode: String,
@@ -27,6 +28,7 @@ impl Default for AppConfig {
             port: 17890,
             download_dir,
             default_threads: 32,
+            max_concurrent_tasks: 3,
             speed_limit_bps: 0,
             proxy_mode: "system".to_string(),
             custom_proxy: String::new(),
@@ -56,6 +58,7 @@ impl AppConfig {
 
     pub fn sanitize(&mut self) {
         self.default_threads = self.default_threads.clamp(1, 64);
+        self.max_concurrent_tasks = self.max_concurrent_tasks.clamp(1, 10);
         if self.port == 0 {
             self.port = 17890;
         }

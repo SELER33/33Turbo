@@ -46,6 +46,17 @@ pub struct CreateTaskPayload {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CreateBatchTasksPayload {
+    pub urls: Vec<String>,
+    pub save_dir: Option<String>,
+    pub threads: Option<usize>,
+    pub speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub browser_handover: bool,
+    pub handover_max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ReplaceUrlPayload {
     pub url: String,
     pub original_url: Option<String>,
@@ -65,6 +76,7 @@ struct HealthResponse {
     version: &'static str,
     engine: &'static str,
     default_threads: usize,
+    max_concurrent_tasks: usize,
     download_dir: String,
 }
 
@@ -91,6 +103,7 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
         .route("/api/speedtest/start", post(speedtest_start_handler))
         .route("/api/speedtest/stop", post(speedtest_stop_handler))
         .route("/api/tasks", get(list_tasks_handler).post(create_task_handler))
+        .route("/api/tasks/batch", post(create_tasks_batch_handler))
         .route("/api/tasks/clear", post(clear_inactive_handler))
         .route(
             "/api/tasks/:id",
@@ -98,6 +111,7 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
         )
         .route("/api/tasks/:id/pause", post(pause_task_handler))
         .route("/api/tasks/:id/resume", post(resume_task_handler))
+        .route("/api/tasks/:id/start-now", post(start_task_now_handler))
         .route("/api/tasks/:id/replace-url", post(replace_url_handler))
         .route("/api/tasks/:id/cancel", post(cancel_task_handler))
         .route("/api/tasks/:id/retry", post(retry_task_handler))
@@ -184,6 +198,7 @@ async fn health_handler(State(st): State<ServerState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         engine: "turbo-dl",
         default_threads: cfg.default_threads,
+        max_concurrent_tasks: cfg.max_concurrent_tasks,
         download_dir: cfg.download_dir,
     })
 }
@@ -264,6 +279,75 @@ async fn create_task_handler(
 
     let snapshot = st.manager.add_task(req);
     (StatusCode::CREATED, Json(snapshot)).into_response()
+}
+
+async fn create_tasks_batch_handler(
+    State(st): State<ServerState>,
+    Json(payload): Json<CreateBatchTasksPayload>,
+) -> Response {
+    let cfg = st.manager.get_config();
+    let save_dir = payload
+        .save_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+    let threads = payload.threads.unwrap_or(cfg.default_threads).clamp(1, 64);
+    let speed_limit = payload.speed_limit_bps.unwrap_or(cfg.speed_limit_bps);
+    let handover_max = payload
+        .handover_max_bytes
+        .unwrap_or(DEFAULT_HANDOVER_MAX_BYTES);
+
+    let mut seen = std::collections::HashSet::new();
+    let mut reqs = Vec::new();
+    for raw in payload.urls {
+        let u = raw.trim().to_string();
+        if (u.starts_with("http://") || u.starts_with("https://")) && seen.insert(u.clone()) {
+            reqs.push(DownloadRequest {
+                url: u,
+                original_url: None,
+                filename: None,
+                save_dir: save_dir.clone(),
+                max_threads: threads,
+                user_agent: None,
+                referer: None,
+                cookie: None,
+                speed_limit_bps: speed_limit,
+                browser_handover: payload.browser_handover,
+                handover_max_bytes: handover_max,
+            });
+        }
+    }
+
+    if reqs.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "未检测到有效的 http:// 或 https:// 链接".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let created = st.manager.add_tasks_batch(reqs);
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "count": created.len(),
+            "tasks": created
+        })),
+    )
+        .into_response()
+}
+
+async fn start_task_now_handler(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    match st.manager.start_task_now(&id) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
 }
 
 async fn pause_task_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {

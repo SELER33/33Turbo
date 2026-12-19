@@ -253,3 +253,34 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 input:checked + .slider { background: var(--accent); }
 input:checked + .slider:before { transform: translateX(16px); }
+
+.grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+.batch-wrap { margin-top: 6px; }
+.batch-wrap textarea {
+  width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 11px;
+  resize: vertical; min-height: 68px;
+}
+.filter-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 8px;
+}
+.filter-pills { display: flex; gap: 4px; flex-shrink: 0; }
+.fpill {
+  background: var(--card); color: var(--muted); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+}
+.fpill.active {
+  background: rgba(59,130,246,0.22); color: #93c5fd; border-color: rgba(59,130,246,0.45);
+}
+.search-input {
+  flex: 1; min-width: 0; padding: 4px 8px !important; font-size: 11.5px !important;
+  border-radius: 999px !important;
+}
+.proto-tag {
+  font-size: 10px; padding: 1px 5px; border-radius: 999px; flex-shrink: 0;
+  background: rgba(14,165,233,0.2); color: #7dd3fc; font-weight: 600;
+}
+.missing-tag {
+  font-size: 10px; padding: 1px 5px; border-radius: 999px; flex-shrink: 0;
+  background: rgba(245,158,11,0.18); color: #fcd34d;
+}

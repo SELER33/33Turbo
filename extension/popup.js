@@ -26,6 +26,9 @@ let cachedEngineConfig = null;
 let speedTestRunning = false;
 let speedTestDismissed = false;
 let openReplaceBoxTaskId = null;
+let taskFilter = "all";
+let taskSearchQuery = "";
+let batchModeOpen = false;
 
 const endpoint = () => `http://127.0.0.1:${currentPort}`;
 
@@ -102,7 +105,7 @@ function updateEngineHeaderUI(online, subText) {
 }
 
 function setEngineConfigInputsDisabled(disabled) {
-  for (const id of ["cfgDir", "cfgThreads", "cfgSpeed", "cfgProxyMode", "cfgCustomProxy"]) {
+  for (const id of ["cfgDir", "cfgThreads", "cfgConcurrent", "cfgSpeed", "cfgProxyMode", "cfgCustomProxy"]) {
     document.getElementById(id).disabled = disabled;
   }
 }
@@ -128,6 +131,7 @@ async function loadEngineConfig() {
     cachedEngineConfig = cfg;
     document.getElementById("cfgDir").value = cfg.download_dir || "";
     document.getElementById("cfgThreads").value = cfg.default_threads || 32;
+    document.getElementById("cfgConcurrent").value = cfg.max_concurrent_tasks || 3;
     document.getElementById("cfgSpeed").value = cfg.speed_limit_bps ? (cfg.speed_limit_bps / 1048576).toFixed(1) : 0;
     document.getElementById("cfgProxyMode").value = cfg.proxy_mode || "system";
     document.getElementById("cfgCustomProxy").value = cfg.custom_proxy || "";
@@ -161,6 +165,66 @@ async function refreshUrlCaptureBanner() {
   document.getElementById("refreshBannerText").textContent =
     `🔄 等待捕获新链接续传「${pendingUrlRefresh.filename}」（剩余 ${remainSec}s，去网页重击下载即可）`;
   banner.classList.remove("hidden");
+}
+
+function expandWildcardUrl(raw) {
+  const m = raw.match(/\[(\d+)-(\d+)\]/);
+  if (!m) return [raw];
+  const startStr = m[1];
+  const endStr = m[2];
+  const start = parseInt(startStr, 10);
+  const end = parseInt(endStr, 10);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start || end - start > 199) {
+    return [raw];
+  }
+  const pad = startStr.length;
+  const out = [];
+  for (let i = start; i <= end; i++) {
+    const token = String(i).padStart(pad, "0");
+    out.push(raw.replace(m[0], token));
+  }
+  return out;
+}
+
+function parseBatchUrls(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const seen = new Set();
+  const urls = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    // Extract http(s):// URL if surrounded by extra text
+    const match = trimmed.match(/https?:\/\/\S+/i);
+    if (!match) continue;
+    const expanded = expandWildcardUrl(match[0]);
+    for (const u of expanded) {
+      if (!seen.has(u)) {
+        seen.add(u);
+        urls.push(u);
+      }
+    }
+  }
+  return urls;
+}
+
+function setBatchMode(open, initialText = null) {
+  batchModeOpen = open;
+  document.getElementById("batchWrap").classList.toggle("hidden", !open);
+  document.getElementById("singleUrlRow").classList.toggle("hidden", open);
+  document.getElementById("manualName").classList.toggle("hidden", open);
+  if (open) {
+    const ta = document.getElementById("batchUrls");
+    if (initialText !== null) {
+      ta.value = initialText;
+    }
+    updateBatchCount();
+    ta.focus();
+  }
+}
+
+function updateBatchCount() {
+  const urls = parseBatchUrls(document.getElementById("batchUrls").value);
+  document.getElementById("batchCount").textContent = `已识别 ${urls.length} 条有效链接`;
 }
 
 function renderSegments(t) {
@@ -199,6 +263,8 @@ async function refresh() {
     ]);
     renderSpeedTest(stSnap);
     const running = tasks.filter((t) => t.status === "running");
+    const queued = tasks.filter((t) => t.status === "queued");
+    const finished = tasks.filter((t) => t.status === "finished");
     const totalSpeed = running.reduce((acc, t) => acc + (t.speed_bps || 0), 0);
     const totalThreads = running.reduce((acc, t) => acc + (t.active_threads || 0), 0);
 
@@ -211,10 +277,30 @@ async function refresh() {
       loadEngineConfig();
     }
 
-    summaryEl.textContent = `运行中 ${running.length} 个 · 共 ${tasks.length} 个任务`;
+    const qPart = queued.length > 0 ? ` · 排队 ${queued.length}` : "";
+    summaryEl.textContent = `运行 ${running.length}${qPart} · 完成 ${finished.length} · 共 ${tasks.length}`;
 
     if (!tasks.length) {
-      listEl.innerHTML = '<div class="empty">引擎已就绪。在上方粘贴链接，或在 GitHub 直接点击下载。</div>';
+      listEl.innerHTML = '<div class="empty">引擎已就绪。在上方粘贴链接（支持多行批量导入），或在网页直接点击下载。</div>';
+      return;
+    }
+
+    const q = taskSearchQuery.trim().toLowerCase();
+    const filteredTasks = tasks.filter((t) => {
+      if (taskFilter === "active") {
+        if (!["running", "queued", "paused", "handover"].includes(t.status)) return false;
+      } else if (taskFilter === "finished") {
+        if (t.status !== "finished") return false;
+      }
+      if (q) {
+        const hay = `${t.filename || ""} ${t.url || ""} ${t.save_path || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filteredTasks.length) {
+      listEl.innerHTML = '<div class="empty">当前筛选/搜索条件下没有匹配的任务。</div>';
       return;
     }
 
@@ -224,36 +310,41 @@ async function refresh() {
     const wasFocused = activeInput && document.activeElement === activeInput;
 
     const stLabel = { queued: "排队", running: "下载中", paused: "已暂停", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
-    listEl.innerHTML = tasks
+    listEl.innerHTML = filteredTasks
       .map((t) => {
         const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
         const rangeTxt = t.supports_range === false ? "单线程" : t.supports_range === true ? "206 多线程" : "探测中";
         const hasReferer = t.referer && (t.referer.startsWith("http://") || t.referer.startsWith("https://"));
         const canReplace = (t.status === "paused" || t.status === "failed") && t.resumable;
         const showReplaceBox = openReplaceBoxTaskId === t.id && canReplace;
+        const protoBadge = t.protocol === "HTTP/2" ? `<span class="proto-tag" title="已自动回退至 HTTP/2">H2</span>` : "";
+        const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">已移走</span>` : "";
+        const avgTxt = t.status === "finished" && t.avg_speed_bps ? `均速 ${fmtBytes(t.avg_speed_bps)}/s · ` : "";
         return `
           <div class="task">
             <div class="task-head">
               <div class="task-title">
                 <span class="st-tag st-${t.status}">${stLabel[t.status] || t.status}</span>
+                ${protoBadge}${missingBadge}
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
               <div class="actions">
-                ${t.status === "running" || t.status === "queued" ? `<button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${t.status === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${t.id}" title="跳过排队限制立即下载">插队</button><button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${t.status === "running" ? `<button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
                 ${t.status === "paused" && !t.url_expired ? `<button class="btn-mini primary" data-act="resume" data-id="${t.id}">继续</button>` : ""}
                 ${canReplace && hasReferer ? `<button class="btn-mini primary" data-act="auto-refresh-url" data-id="${t.id}" data-name="${esc(t.filename)}" data-url="${esc(t.referer)}" title="打开原网页并自动捕获新链接从断点继续">🔄 换链续传</button>` : ""}
                 ${canReplace ? `<button class="btn-mini" data-act="toggle-replace" data-id="${t.id}" title="手动粘贴新直链从断点续传">贴新链</button>` : ""}
                 ${t.status === "paused" ? `<button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
                 ${(t.status === "failed" || t.status === "cancelled") && !canReplace && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
                 ${(t.status === "failed" || t.status === "cancelled") && !t.url_expired ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
-                ${t.status === "finished" ? `<button class="btn-mini" data-act="open-file" data-id="${t.id}">打开</button><button class="btn-mini" data-act="open" data-id="${t.id}">目录</button>` : ""}
+                ${t.status === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${t.id}">打开</button>` : ""}<button class="btn-mini" data-act="open" data-id="${t.id}">目录</button>` : ""}
                 <button class="btn-mini" data-act="delete" data-id="${t.id}">删除</button>
               </div>
             </div>
             <div class="bar-wrap">${renderSegments(t)}</div>
             <div class="task-meta">
               <span>${fmtBytes(t.downloaded)} / ${t.total_size ? fmtBytes(t.total_size) : "?"} (${pct})</span>
-              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : t.resumable ? `已保留断点缓存 · ${t.segments.length}片` : `${rangeTxt} · ${t.segments.length}片`}</span>
+              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : t.status === "queued" ? "等待并发槽位..." : t.resumable ? `已保留断点缓存 · ${t.segments.length}片` : `${avgTxt}${rangeTxt} · ${t.segments.length}片`}</span>
             </div>
             ${t.error ? `<div class="task-err" title="${esc(t.error)}">${esc(t.error)}</div>` : ""}
             ${showReplaceBox ? `
@@ -398,6 +489,77 @@ document.getElementById("cancelRefreshBtn").addEventListener("click", async () =
   refreshUrlCaptureBanner();
 });
 
+document.getElementById("batchModeBtn").addEventListener("click", () => {
+  const existing = document.getElementById("manualUrl").value.trim();
+  setBatchMode(true, existing ? existing + "\n" : "");
+});
+document.getElementById("batchCancelBtn").addEventListener("click", () => setBatchMode(false));
+document.getElementById("batchUrls").addEventListener("input", updateBatchCount);
+
+// Auto-expand into batch mode if user pastes multi-line URLs into the single input
+document.getElementById("manualUrl").addEventListener("paste", (e) => {
+  const pasted = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+  if (/[\r\n]/.test(pasted.trim()) && /https?:\/\//i.test(pasted)) {
+    e.preventDefault();
+    setBatchMode(true, pasted.trim());
+  }
+});
+
+document.getElementById("batchGoBtn").addEventListener("click", async () => {
+  const urls = parseBatchUrls(document.getElementById("batchUrls").value);
+  if (!urls.length) {
+    showToast("未识别到有效的 http:// 或 https:// 链接", true);
+    return;
+  }
+  const threads = Math.max(1, Math.min(64, parseInt(document.getElementById("manualThreads").value, 10) || 32));
+  try {
+    if (!engineOnline) {
+      await startEngine();
+      if (!engineOnline) return;
+    }
+    const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
+    const directOver1GB = document.getElementById("directWriteOver1GB").checked;
+    const res = await fetch(`${endpoint()}/api/tasks/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        urls,
+        threads,
+        browser_handover: syncBrowser,
+        handover_max_bytes: directOver1GB ? ONE_GIB : 0
+      })
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      showToast(e.error || "批量创建任务失败", true);
+      return;
+    }
+    const data = await res.json();
+    if (syncBrowser) {
+      sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
+    }
+    document.getElementById("batchUrls").value = "";
+    setBatchMode(false);
+    showToast(`已批量入队 ${data.count || urls.length} 个任务（按最大并发数排队）`);
+    refresh();
+  } catch (err) {
+    showToast(`批量请求失败：${err.message || err}`, true);
+  }
+});
+
+document.getElementById("filterPills").addEventListener("click", (e) => {
+  const pill = e.target.closest("button[data-filter]");
+  if (!pill) return;
+  taskFilter = pill.dataset.filter;
+  document.querySelectorAll("#filterPills .fpill").forEach((b) => b.classList.toggle("active", b === pill));
+  refresh();
+});
+
+document.getElementById("taskSearch").addEventListener("input", (e) => {
+  taskSearchQuery = e.target.value || "";
+  refresh();
+});
+
 document.getElementById("goBtn").addEventListener("click", async () => {
   const urlInput = document.getElementById("manualUrl");
   const nameInput = document.getElementById("manualName");
@@ -528,7 +690,10 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   try {
     let res = null;
     if (act === "pause") res = await fetch(`${endpoint()}/api/tasks/${id}/pause`, { method: "POST" });
-    else if (act === "resume") {
+    else if (act === "start-now") {
+      res = await fetch(`${endpoint()}/api/tasks/${id}/start-now`, { method: "POST" });
+      if (res.ok) showToast("已插队立即开始下载");
+    } else if (act === "resume") {
       res = await fetch(`${endpoint()}/api/tasks/${id}/resume`, { method: "POST" });
       if (res.ok) {
         sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
@@ -576,6 +741,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
     .filter(Boolean);
   const port = Math.max(1024, Math.min(65535, parseInt(document.getElementById("extPort").value, 10) || 17890));
   const threads = Math.max(1, Math.min(64, parseInt(document.getElementById("cfgThreads").value, 10) || 32));
+  const maxConcurrent = Math.max(1, Math.min(10, parseInt(document.getElementById("cfgConcurrent").value, 10) || 3));
 
   currentPort = port;
   document.getElementById("manualThreads").value = threads;
@@ -587,6 +753,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
       port,
       download_dir: document.getElementById("cfgDir").value.trim(),
       default_threads: threads,
+      max_concurrent_tasks: maxConcurrent,
       speed_limit_bps: Math.round((parseFloat(document.getElementById("cfgSpeed").value) || 0) * 1048576),
       proxy_mode: document.getElementById("cfgProxyMode").value,
       custom_proxy: document.getElementById("cfgCustomProxy").value.trim()
