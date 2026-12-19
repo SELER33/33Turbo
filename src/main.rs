@@ -248,6 +248,7 @@ fn main() {
                 cookie,
                 speed_limit_bps: cfg.speed_limit_bps,
                 browser_handover: false,
+                handover_max_bytes: 0,
             };
 
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -295,7 +296,7 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
     });
 
     match run_download("cli".to_string(), req, cfg, snapshot.clone(), ctrl_rx, None).await {
-        Ok(DownloadOutcome::Completed(path)) => {
+        Ok(DownloadOutcome::Completed { path, .. }) => {
             printer.abort();
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let s = snapshot.lock().unwrap().clone();

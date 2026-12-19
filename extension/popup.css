@@ -166,6 +166,29 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   transition: width 0.2s linear;
 }
 .st-detail { font-size: 11px; color: var(--muted); }
+.refresh-banner {
+  background: rgba(168,85,247,0.16);
+  border: 1px solid rgba(168,85,247,0.4);
+  color: #e9d5ff;
+  border-radius: 9px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+}
+.replace-box {
+  display: flex;
+  gap: 5px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+}
+.replace-box input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+.row.dimmed { opacity: 0.45; }
 
 .offline-box {
   background: var(--card); border: 1px dashed var(--border);

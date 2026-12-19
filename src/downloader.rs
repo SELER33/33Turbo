@@ -1,6 +1,9 @@
 use crate::config::{resolve_proxy_url, AppConfig};
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_DISPOSITION, COOKIE, RANGE, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE,
+    REFERER, USER_AGENT,
+};
 use reqwest::{Client, Proxy, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -27,6 +30,11 @@ const EXPIRY_SPLIT_MARGIN_SECS: u64 = 8;
 const MAX_SEGMENT_RETRIES: u32 = 6;
 const MAX_INITIAL_PROBE_FAILS: usize = 5;
 
+/// Default handover size threshold: 1 GiB (files > 1 GiB write directly to target dir when enabled).
+pub const DEFAULT_HANDOVER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Crash-recovery rollback window per incomplete segment (64 KiB) to guard against unflushed OS page cache.
+const CRASH_ROLLBACK_BYTES: u64 = 64 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
@@ -41,6 +49,9 @@ pub struct DownloadRequest {
     pub speed_limit_bps: u64,
     #[serde(default)]
     pub browser_handover: bool,
+    /// When `browser_handover == true`, files larger than `handover_max_bytes` (if > 0) write directly to disk.
+    #[serde(default)]
+    pub handover_max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,12 +73,34 @@ pub enum ControlSignal {
     Cancel,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeCheckpoint {
+    pub task_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub original_url: Option<String>,
     pub effective_url: String,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    pub save_dir: PathBuf,
     pub total_size: Option<u64>,
     pub supports_range: Option<bool>,
     pub downloaded: u64,
+    pub max_threads: usize,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub browser_handover: bool,
+    #[serde(default)]
+    pub handover_max_bytes: u64,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
     pub filename: String,
     pub temp_path: PathBuf,
     pub final_path: PathBuf,
@@ -76,7 +109,10 @@ pub struct ResumeCheckpoint {
 
 #[derive(Debug, Clone)]
 pub enum DownloadOutcome {
-    Completed(PathBuf),
+    Completed {
+        path: PathBuf,
+        used_handover: bool,
+    },
     Paused(ResumeCheckpoint),
 }
 
@@ -121,6 +157,8 @@ pub struct ProgressSnapshot {
     #[serde(default)]
     pub url_expired: bool,
     #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
     pub handover_pending: bool,
     #[serde(default)]
     pub staging_path: Option<String>,
@@ -155,6 +193,7 @@ impl ProgressSnapshot {
             created_at: now,
             referer: req.referer.clone(),
             url_expired: false,
+            resumable: false,
             handover_pending: false,
             staging_path: None,
         }
@@ -203,6 +242,9 @@ struct SharedTask {
     last_url_refresh_at: Option<Instant>,
     total_size: Option<u64>,
     supports_range: Option<bool>,
+    use_handover: bool,
+    etag: Option<String>,
+    last_modified: Option<String>,
     downloaded: u64,
     segments: Vec<Segment>,
     next_segment_id: usize,
@@ -334,6 +376,145 @@ impl SpeedLimiter {
     }
 }
 
+pub fn checkpoints_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".turbo-dl")
+        .join("checkpoints")
+}
+
+pub fn checkpoint_file_path(task_id: &str) -> PathBuf {
+    checkpoints_dir().join(format!("{}.json", task_id))
+}
+
+pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
+    let dir = checkpoints_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let dest = checkpoint_file_path(&cp.task_id);
+    let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+    if let Ok(json) = serde_json::to_string_pretty(cp) {
+        if fs::write(&tmp, json).is_ok() {
+            if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            let _ = fs::rename(&tmp, &dest);
+        }
+    }
+}
+
+pub fn delete_checkpoint_disk(task_id: &str) {
+    let dest = checkpoint_file_path(task_id);
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+}
+
+/// Apply conservative 64 KiB rollback on incomplete segments when recovering from an unexpected power-off/reboot.
+pub fn apply_crash_rollback(cp: &mut ResumeCheckpoint) {
+    let mut new_total_done: u64 = 0;
+    for seg in &mut cp.segments {
+        if seg.state != SegmentState::Finished && seg.done > 0 {
+            let back = seg.done.min(CRASH_ROLLBACK_BYTES);
+            seg.done -= back;
+        }
+        new_total_done += seg.done;
+    }
+    cp.downloaded = new_total_done;
+}
+
+/// Probe a replacement URL (e.g. fresh itch.io R2 / GitHub signed URL) using `Range: bytes=0-0`
+/// to verify total file size matches `expected_size` before resuming an existing checkpoint.
+pub async fn probe_replacement_url(
+    cfg: &AppConfig,
+    url: &str,
+    ua: Option<&str>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<String, String> {
+    let client = build_http_client(cfg)?;
+    let mut headers = HeaderMap::new();
+    let effective_ua = ua
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.default_user_agent);
+    if let Ok(v) = HeaderValue::from_str(effective_ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            headers.insert(COOKIE, v);
+        }
+    }
+    headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(12),
+        client.get(url).headers(headers).send(),
+    )
+    .await
+    .map_err(|_| "探测新链接超时 (12s)".to_string())?
+    .map_err(|e| format!("无法连接新链接: {}", format_error_chain(&e)))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("新链接返回 HTTP 错误 {}", resp.status()));
+    }
+
+    let remote_total = parse_total_from_content_range(
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+    )
+    .or_else(|| {
+        if resp.status() == StatusCode::OK {
+            resp.content_length()
+        } else {
+            None
+        }
+    });
+
+    if let (Some(exp), Some(got)) = (expected_size, remote_total) {
+        if exp != got {
+            return Err(format!(
+                "新链接文件大小（{} B）与原任务（{} B）不一致，为防止文件损坏已拒绝换链",
+                got, exp
+            ));
+        }
+    }
+
+    Ok(resp.url().to_string())
+}
+
+fn parse_total_from_content_range(header: Option<&str>) -> Option<u64> {
+    let h = header?;
+    // Format: "bytes 0-0/2755957777"
+    let (_, total_str) = h.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+pub fn should_use_browser_handover(
+    browser_handover: bool,
+    handover_max_bytes: u64,
+    file_size: Option<u64>,
+) -> bool {
+    if !browser_handover {
+        return false;
+    }
+    if handover_max_bytes == 0 {
+        return true;
+    }
+    match file_size {
+        Some(sz) => sz <= handover_max_bytes,
+        None => true,
+    }
+}
+
 pub fn is_presigned_url_expired(url: &str) -> bool {
     parse_presigned_url_expiry(url)
         .map(|exp| Instant::now() >= exp)
@@ -367,13 +548,14 @@ pub async fn run_download(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| req.url.clone());
 
+    let created_at = snapshot_lock.lock().unwrap().created_at;
     let (shared, spawn_initial_seg0) = if let Some(cp) = resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some()) {
-        // Resume from existing paused checkpoint without losing already-written bytes!
+        // Resume from existing paused/failed checkpoint without losing already-written bytes!
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&cp.temp_path)
-            .map_err(|e| format!("无法重新打开暂停缓存文件: {}", e))?;
+            .map_err(|e| format!("无法重新打开断点缓存文件: {}", e))?;
         let mut next_id = 0usize;
         let mut restored_segs = Vec::with_capacity(cp.segments.len());
         for sv in cp.segments {
@@ -394,6 +576,14 @@ pub async fn run_download(
             });
         }
         let exp = parse_presigned_url_expiry(&cp.effective_url);
+        let use_ho = should_use_browser_handover(
+            cp.browser_handover,
+            cp.handover_max_bytes,
+            cp.total_size,
+        ) && cp
+            .final_path
+            .to_string_lossy()
+            .contains(".turbodl-staging");
         let st = SharedTask {
             original_url,
             effective_url: cp.effective_url,
@@ -403,6 +593,9 @@ pub async fn run_download(
             last_url_refresh_at: None,
             total_size: cp.total_size,
             supports_range: cp.supports_range,
+            use_handover: use_ho,
+            etag: cp.etag,
+            last_modified: cp.last_modified,
             downloaded: cp.downloaded,
             segments: restored_segs,
             next_segment_id: next_id.max(1),
@@ -436,6 +629,9 @@ pub async fn run_download(
             last_url_refresh_at: None,
             total_size: None,
             supports_range: None,
+            use_handover: req.browser_handover,
+            etag: None,
+            last_modified: None,
             downloaded: 0,
             segments: vec![Segment {
                 id: 0,
@@ -485,13 +681,45 @@ pub async fn run_download(
         );
     }
 
-    // PCL2-style scheduler loop (50ms tick) + weighted moving average speed & adaptive ramp-up.
+    // PCL2-style scheduler loop (50ms tick) + weighted moving average speed & periodic checkpoint persistence.
     let mut last_tick = Instant::now();
+    let mut last_checkpoint_save = Instant::now();
     let mut last_downloaded: u64 = shared.lock().unwrap().downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
     let mut speed_limit_low: u64 = INITIAL_SPEED_LOW;
     let mut last_split_spawn_at: Option<Instant> = None;
     let max_failures = (max_threads * 2).max(12);
+
+    let build_checkpoint = |st: &SharedTask| -> Option<ResumeCheckpoint> {
+        let temp_path = st.temp_path.clone()?;
+        let final_path = st.final_path.clone()?;
+        if st.total_size.is_none() || st.supports_range == Some(false) {
+            return None;
+        }
+        Some(ResumeCheckpoint {
+            task_id: task_id.clone(),
+            url: req.url.clone(),
+            original_url: req.original_url.clone(),
+            effective_url: st.effective_url.clone(),
+            referer: req.referer.clone(),
+            user_agent: req.user_agent.clone(),
+            save_dir: req.save_dir.clone(),
+            total_size: st.total_size,
+            supports_range: st.supports_range,
+            downloaded: st.downloaded,
+            max_threads,
+            speed_limit_bps: req.speed_limit_bps,
+            browser_handover: req.browser_handover,
+            handover_max_bytes: req.handover_max_bytes,
+            etag: st.etag.clone(),
+            last_modified: st.last_modified.clone(),
+            created_at,
+            filename: st.filename.clone(),
+            temp_path,
+            final_path,
+            segments: st.to_segment_views(),
+        })
+    };
 
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -499,14 +727,15 @@ pub async fn run_download(
         let ctrl = *ctrl_rx.borrow();
         if ctrl == ControlSignal::Cancel {
             cleanup_temp_file(&shared);
+            delete_checkpoint_disk(&task_id);
             let mut snap = snapshot_lock.lock().unwrap();
             snap.status = TaskStatus::Cancelled;
+            snap.resumable = false;
             snap.active_threads = 0;
             snap.speed_bps = 0;
             return Err("下载已取消".to_string());
         }
         if ctrl == ControlSignal::Pause {
-            // Wait briefly for active workers to notice Pause and release Arc<File>, then return checkpoint!
             let wait_start = Instant::now();
             while shared.lock().unwrap().active_workers > 0
                 && wait_start.elapsed() < Duration::from_secs(3)
@@ -519,24 +748,16 @@ pub async fn run_download(
                     let _ = f.sync_data();
                     drop(f);
                 }
-                match (st.temp_path.clone(), st.final_path.clone()) {
-                    (Some(temp_path), Some(final_path)) => Some(ResumeCheckpoint {
-                        effective_url: st.effective_url.clone(),
-                        total_size: st.total_size,
-                        supports_range: st.supports_range,
-                        downloaded: st.downloaded,
-                        filename: st.filename.clone(),
-                        temp_path,
-                        final_path,
-                        segments: st.to_segment_views(),
-                    }),
-                    _ => None,
-                }
+                build_checkpoint(&st)
             };
+            if let Some(ref cp) = cp_opt {
+                save_checkpoint_disk(cp);
+            }
             {
                 let st = shared.lock().unwrap();
                 let mut snap = snapshot_lock.lock().unwrap();
                 snap.status = TaskStatus::Paused;
+                snap.resumable = cp_opt.is_some();
                 snap.active_threads = 0;
                 snap.speed_bps = 0;
                 snap.downloaded = st.downloaded;
@@ -546,16 +767,45 @@ pub async fn run_download(
             return match cp_opt {
                 Some(cp) => Ok(DownloadOutcome::Paused(cp)),
                 None => Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                    task_id: task_id.clone(),
+                    url: req.url.clone(),
+                    original_url: req.original_url.clone(),
                     effective_url: req.url.clone(),
+                    referer: req.referer.clone(),
+                    user_agent: req.user_agent.clone(),
+                    save_dir: req.save_dir.clone(),
                     total_size: None,
                     supports_range: None,
                     downloaded: 0,
+                    max_threads,
+                    speed_limit_bps: req.speed_limit_bps,
+                    browser_handover: req.browser_handover,
+                    handover_max_bytes: req.handover_max_bytes,
+                    etag: None,
+                    last_modified: None,
+                    created_at,
                     filename: snapshot_lock.lock().unwrap().filename.clone(),
                     temp_path: PathBuf::new(),
                     final_path: PathBuf::new(),
                     segments: Vec::new(),
                 })),
             };
+        }
+
+        // Periodically persist crash-proof checkpoint every 2 seconds while running
+        if last_checkpoint_save.elapsed() >= Duration::from_secs(2) {
+            last_checkpoint_save = Instant::now();
+            let cp_snap = {
+                let st = shared.lock().unwrap();
+                if st.downloaded > 0 {
+                    build_checkpoint(&st)
+                } else {
+                    None
+                }
+            };
+            if let Some(cp) = cp_snap {
+                save_checkpoint_disk(&cp);
+            }
         }
 
         let now = Instant::now();
@@ -828,9 +1078,11 @@ pub async fn run_download(
         if let Some(res) = outcome {
             match res {
                 Ok(final_path) => {
+                    delete_checkpoint_disk(&task_id);
+                    let used_handover = shared.lock().unwrap().use_handover;
                     let mut snap = snapshot_lock.lock().unwrap();
                     let path_str = final_path.to_string_lossy().to_string();
-                    if req.browser_handover {
+                    if used_handover {
                         snap.status = TaskStatus::Handover;
                         snap.handover_pending = true;
                         snap.staging_path = Some(path_str.clone());
@@ -839,6 +1091,7 @@ pub async fn run_download(
                         snap.handover_pending = false;
                         snap.staging_path = None;
                     }
+                    snap.resumable = false;
                     snap.save_path = path_str;
                     snap.active_threads = 0;
                     snap.speed_bps = 0;
@@ -846,11 +1099,32 @@ pub async fn run_download(
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
                     snap.segments = st.to_segment_views();
-                    return Ok(DownloadOutcome::Completed(final_path));
+                    return Ok(DownloadOutcome::Completed {
+                        path: final_path,
+                        used_handover,
+                    });
                 }
                 Err(e) => {
-                    cleanup_temp_file(&shared);
                     append_log(&format!("[{}] FAILED url={} err={}", task_id, req.url, e));
+                    // Preserve partial .turbodl + checkpoint on disk if any bytes were downloaded so user can resume or replace URL!
+                    let saved_cp = {
+                        let mut st = shared.lock().unwrap();
+                        if let Some(f) = st.file.take() {
+                            let _ = f.sync_data();
+                            drop(f);
+                        }
+                        if st.downloaded > 0 {
+                            build_checkpoint(&st)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ref cp) = saved_cp {
+                        save_checkpoint_disk(cp);
+                    } else {
+                        cleanup_temp_file(&shared);
+                        delete_checkpoint_disk(&task_id);
+                    }
                     let expired_flag = {
                         let st = shared.lock().unwrap();
                         st.original_url == st.effective_url
@@ -859,8 +1133,15 @@ pub async fn run_download(
                     let mut snap = snapshot_lock.lock().unwrap();
                     snap.status = TaskStatus::Failed;
                     snap.url_expired = expired_flag;
+                    snap.resumable = saved_cp.is_some();
                     snap.error = Some(if expired_flag {
-                        "该临时签名链接已过期（HTTP 403），无法直接重试，请回到原网页重新点击下载获取新链接".to_string()
+                        if saved_cp.is_some() {
+                            "限时签名链接已过期（已保留断点缓存，可点「换链续传」继续下载）".to_string()
+                        } else {
+                            "该临时签名链接已过期（HTTP 403），请点击「来源页」重新下载获取新链接".to_string()
+                        }
+                    } else if saved_cp.is_some() {
+                        format!("{}（已保留断点缓存，可点「继续」或「换链续传」）", e)
                     } else {
                         e.clone()
                     });
@@ -1102,13 +1383,28 @@ async fn worker_run(
     let connect_elapsed_ms = connect_started.elapsed().as_millis() as u64;
     let final_url = resp.url().to_string();
     let content_length = resp.content_length();
+    let content_range_total = parse_total_from_content_range(
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let resp_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let resp_last_mod = resp
+        .headers()
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let content_disp = resp
         .headers()
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // Handle initial response metadata OR validate Range 206 response for split workers.
+    // Handle initial response metadata OR validate Range 206 response for split/resumed workers.
     let file_handle: Arc<File> = {
         let mut st = shared.lock().unwrap();
         st.connect_total_ms += connect_elapsed_ms;
@@ -1121,6 +1417,14 @@ async fn worker_run(
 
         if is_first && st.file.is_none() {
             st.total_size = content_length;
+            st.etag = resp_etag;
+            st.last_modified = resp_last_mod;
+            let use_ho = should_use_browser_handover(
+                req.browser_handover,
+                req.handover_max_bytes,
+                content_length,
+            );
+            st.use_handover = use_ho;
             let resolved_name = req
                 .filename
                 .clone()
@@ -1128,7 +1432,7 @@ async fn worker_run(
                 .or_else(|| content_disp.as_deref().and_then(parse_content_disposition))
                 .unwrap_or_else(|| infer_filename_from_url(&final_url));
             let safe_name = sanitize_filename(&resolved_name);
-            let target_dir = if req.browser_handover {
+            let target_dir = if use_ho {
                 req.save_dir
                     .join(".turbodl-staging")
                     .join(uuid::Uuid::new_v4().to_string()[..8].to_string())
@@ -1178,7 +1482,16 @@ async fn worker_run(
             }
             arc_file
         } else {
-            // Non-first range worker: verify server actually honored Range request.
+            // Non-first range worker: verify server actually honored Range request & file total didn't change.
+            if let (Some(expected_total), Some(got_total)) = (st.total_size, content_range_total) {
+                if expected_total != got_total {
+                    st.fatal_error = Some(format!(
+                        "远端文件总大小已变化（原 {} B，现 {} B），已中止续传防止文件损坏",
+                        expected_total, got_total
+                    ));
+                    return Err("remote file size changed".to_string());
+                }
+            }
             if start_offset > 0 {
                 let expected = st.total_size.map(|t| t.saturating_sub(start_offset));
                 let range_rejected = status != StatusCode::PARTIAL_CONTENT
@@ -1876,6 +2189,7 @@ mod tests {
             cookie: None,
             speed_limit_bps: 0,
             browser_handover: false,
+            handover_max_bytes: DEFAULT_HANDOVER_MAX_BYTES,
         };
         let mut cfg = AppConfig::default();
         cfg.proxy_mode = "none".to_string();
@@ -1887,7 +2201,7 @@ mod tests {
             .await
             .expect("download should succeed");
         let out_path = match outcome {
-            DownloadOutcome::Completed(p) => p,
+            DownloadOutcome::Completed { path, .. } => path,
             DownloadOutcome::Paused(_) => panic!("unexpected pause"),
         };
 
@@ -1989,6 +2303,7 @@ mod tests {
             cookie: None,
             speed_limit_bps: 0,
             browser_handover: false,
+            handover_max_bytes: DEFAULT_HANDOVER_MAX_BYTES,
         };
         let mut cfg = AppConfig::default();
         cfg.proxy_mode = "none".to_string();
@@ -1999,7 +2314,7 @@ mod tests {
             .await
             .expect("download must survive 403 on late splits via reclaim and finish 100%");
         let out_path = match outcome {
-            DownloadOutcome::Completed(p) => p,
+            DownloadOutcome::Completed { path, .. } => path,
             DownloadOutcome::Paused(_) => panic!("unexpected pause"),
         };
         let downloaded = fs::read(&out_path).unwrap();
@@ -2055,6 +2370,7 @@ mod tests {
             cookie: None,
             speed_limit_bps: 0,
             browser_handover: false,
+            handover_max_bytes: DEFAULT_HANDOVER_MAX_BYTES,
         };
         let mut cfg = AppConfig::default();
         cfg.proxy_mode = "none".to_string();
@@ -2070,13 +2386,18 @@ mod tests {
         let outcome1 = run_download("test-pause".to_string(), req.clone(), cfg.clone(), snapshot.clone(), rx1, None)
             .await
             .expect("pause should return checkpoint cleanly");
-        let cp = match outcome1 {
+        let mut cp = match outcome1 {
             DownloadOutcome::Paused(c) => c,
-            DownloadOutcome::Completed(_) => panic!("expected pause before completion"),
+            DownloadOutcome::Completed { .. } => panic!("expected pause before completion"),
         };
         assert!(cp.downloaded > 0, "should have downloaded some bytes before pausing");
         assert!(cp.temp_path.is_file(), "temp file must remain on disk while paused");
         assert_eq!(snapshot.lock().unwrap().status, TaskStatus::Paused);
+
+        // Simulate reboot crash-recovery rollback (64 KiB) + JSON serde round-trip
+        let json = serde_json::to_string(&cp).unwrap();
+        cp = serde_json::from_str(&json).unwrap();
+        apply_crash_rollback(&mut cp);
 
         // Phase 2: Resume from checkpoint and verify 100% byte-exact completion
         let (_tx2, rx2) = watch::channel(ControlSignal::Run);
@@ -2084,13 +2405,23 @@ mod tests {
             .await
             .expect("resume should finish cleanly");
         let out_path = match outcome2 {
-            DownloadOutcome::Completed(p) => p,
+            DownloadOutcome::Completed { path, .. } => path,
             DownloadOutcome::Paused(_) => panic!("expected completion on resume"),
         };
         assert_eq!(fs::read(&out_path).unwrap(), expected);
         assert_eq!(snapshot.lock().unwrap().status, TaskStatus::Finished);
+        delete_checkpoint_disk("test-pause");
 
         server_handle.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_handover_1gb_cutoff() {
+        let one_gib = DEFAULT_HANDOVER_MAX_BYTES;
+        assert!(should_use_browser_handover(true, one_gib, Some(one_gib)));
+        assert!(!should_use_browser_handover(true, one_gib, Some(one_gib + 1)));
+        assert!(should_use_browser_handover(true, 0, Some(5 * one_gib)));
+        assert!(!should_use_browser_handover(false, one_gib, Some(1024)));
     }
 }

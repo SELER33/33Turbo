@@ -1,10 +1,12 @@
-const SETTINGS_VERSION = 3;
+const SETTINGS_VERSION = 4;
+const ONE_GIB = 1024 * 1024 * 1024;
 
 const DEFAULTS = {
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
   syncToBrowserDownloads: true,
+  directWriteOver1GB: true,
   port: 17890,
   interceptMode: "all",
   domains: [
@@ -23,6 +25,7 @@ let engineBusy = false;
 let cachedEngineConfig = null;
 let speedTestRunning = false;
 let speedTestDismissed = false;
+let openReplaceBoxTaskId = null;
 
 const endpoint = () => `http://127.0.0.1:${currentPort}`;
 
@@ -110,6 +113,8 @@ async function loadExtensionSettings() {
   document.getElementById("enabled").checked = !!s.enabled;
   document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
   document.getElementById("syncToBrowserDownloads").checked = s.syncToBrowserDownloads !== false;
+  document.getElementById("directWriteOver1GB").checked = s.directWriteOver1GB !== false;
+  updateHandoverSubToggle();
   document.getElementById("interceptMode").value = s.interceptMode;
   document.getElementById("domains").value = (s.domains || []).join("\n");
   document.getElementById("extPort").value = currentPort;
@@ -137,6 +142,27 @@ function toggleCustomProxyVisibility() {
   document.getElementById("customProxyWrap").classList.toggle("hidden", mode !== "custom");
 }
 
+function updateHandoverSubToggle() {
+  const syncOn = document.getElementById("syncToBrowserDownloads").checked;
+  const sub = document.getElementById("directWriteOver1GB");
+  const row = document.getElementById("directOver1GBRow");
+  sub.disabled = !syncOn;
+  row.classList.toggle("dimmed", !syncOn);
+}
+
+async function refreshUrlCaptureBanner() {
+  const banner = document.getElementById("refreshBanner");
+  const { pendingUrlRefresh } = await chrome.storage.local.get("pendingUrlRefresh");
+  if (!pendingUrlRefresh || Date.now() > pendingUrlRefresh.expiresAt) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const remainSec = Math.max(1, Math.round((pendingUrlRefresh.expiresAt - Date.now()) / 1000));
+  document.getElementById("refreshBannerText").textContent =
+    `🔄 等待捕获新链接续传「${pendingUrlRefresh.filename}」（剩余 ${remainSec}s，去网页重击下载即可）`;
+  banner.classList.remove("hidden");
+}
+
 function renderSegments(t) {
   if (!t.total_size || t.total_size <= 0) {
     const w = t.status === "finished" ? 100 : 35;
@@ -156,6 +182,7 @@ function renderSegments(t) {
 }
 
 async function refresh() {
+  refreshUrlCaptureBanner();
   const listEl = document.getElementById("taskList");
   const summaryEl = document.getElementById("taskSummary");
   try {
@@ -191,12 +218,19 @@ async function refresh() {
       return;
     }
 
+    // Preserve typed URL if user has an inline replace-url input open
+    const activeInput = document.querySelector(".replace-url-input");
+    const preservedDraft = activeInput ? activeInput.value : "";
+    const wasFocused = activeInput && document.activeElement === activeInput;
+
     const stLabel = { queued: "排队", running: "下载中", paused: "已暂停", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
     listEl.innerHTML = tasks
       .map((t) => {
         const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
         const rangeTxt = t.supports_range === false ? "单线程" : t.supports_range === true ? "206 多线程" : "探测中";
         const hasReferer = t.referer && (t.referer.startsWith("http://") || t.referer.startsWith("https://"));
+        const canReplace = (t.status === "paused" || t.status === "failed") && t.resumable;
+        const showReplaceBox = openReplaceBoxTaskId === t.id && canReplace;
         return `
           <div class="task">
             <div class="task-head">
@@ -206,9 +240,12 @@ async function refresh() {
               </div>
               <div class="actions">
                 ${t.status === "running" || t.status === "queued" ? `<button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
-                ${t.status === "paused" ? `<button class="btn-mini primary" data-act="resume" data-id="${t.id}">继续</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
-                ${(t.status === "failed" || t.status === "cancelled") && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
-                ${t.status === "failed" || t.status === "cancelled" ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
+                ${t.status === "paused" && !t.url_expired ? `<button class="btn-mini primary" data-act="resume" data-id="${t.id}">继续</button>` : ""}
+                ${canReplace && hasReferer ? `<button class="btn-mini primary" data-act="auto-refresh-url" data-id="${t.id}" data-name="${esc(t.filename)}" data-url="${esc(t.referer)}" title="打开原网页并自动捕获新链接从断点继续">🔄 换链续传</button>` : ""}
+                ${canReplace ? `<button class="btn-mini" data-act="toggle-replace" data-id="${t.id}" title="手动粘贴新直链从断点续传">贴新链</button>` : ""}
+                ${t.status === "paused" ? `<button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
+                ${(t.status === "failed" || t.status === "cancelled") && !canReplace && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
+                ${(t.status === "failed" || t.status === "cancelled") && !t.url_expired ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
                 ${t.status === "finished" ? `<button class="btn-mini" data-act="open-file" data-id="${t.id}">打开</button><button class="btn-mini" data-act="open" data-id="${t.id}">目录</button>` : ""}
                 <button class="btn-mini" data-act="delete" data-id="${t.id}">删除</button>
               </div>
@@ -216,13 +253,26 @@ async function refresh() {
             <div class="bar-wrap">${renderSegments(t)}</div>
             <div class="task-meta">
               <span>${fmtBytes(t.downloaded)} / ${t.total_size ? fmtBytes(t.total_size) : "?"} (${pct})</span>
-              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : t.status === "paused" ? `已暂停 · 保留 ${t.segments.length} 片进度` : `${rangeTxt} · ${t.segments.length}片`}</span>
+              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : t.resumable ? `已保留断点缓存 · ${t.segments.length}片` : `${rangeTxt} · ${t.segments.length}片`}</span>
             </div>
             ${t.error ? `<div class="task-err" title="${esc(t.error)}">${esc(t.error)}</div>` : ""}
+            ${showReplaceBox ? `
+              <div class="replace-box">
+                <input class="replace-url-input" data-id="${t.id}" placeholder="粘贴新的有效直链，按回车或点确认续传..." value="${esc(preservedDraft)}" />
+                <button class="btn-mini primary" data-act="submit-replace" data-id="${t.id}">续传</button>
+              </div>
+            ` : ""}
           </div>
         `;
       })
       .join("");
+    if (wasFocused) {
+      const restored = document.querySelector(".replace-url-input");
+      if (restored) {
+        restored.focus();
+        restored.selectionStart = restored.selectionEnd = restored.value.length;
+      }
+    }
   } catch {
     updateEngineHeaderUI(false);
     renderSpeedTest(null);
@@ -342,6 +392,11 @@ document.getElementById("toggleEngineBtn").addEventListener("click", () => {
 });
 document.getElementById("bigStartBtn").addEventListener("click", startEngine);
 document.getElementById("cfgProxyMode").addEventListener("change", toggleCustomProxyVisibility);
+document.getElementById("syncToBrowserDownloads").addEventListener("change", updateHandoverSubToggle);
+document.getElementById("cancelRefreshBtn").addEventListener("click", async () => {
+  await sendBg({ type: "CANCEL_URL_REFRESH" }).catch(() => {});
+  refreshUrlCaptureBanner();
+});
 
 document.getElementById("goBtn").addEventListener("click", async () => {
   const urlInput = document.getElementById("manualUrl");
@@ -357,6 +412,7 @@ document.getElementById("goBtn").addEventListener("click", async () => {
       if (!engineOnline) return;
     }
     const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
+    const directOver1GB = document.getElementById("directWriteOver1GB").checked;
     const res = await fetch(`${endpoint()}/api/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -365,7 +421,8 @@ document.getElementById("goBtn").addEventListener("click", async () => {
         filename,
         threads,
         user_agent: navigator.userAgent,
-        browser_handover: syncBrowser
+        browser_handover: syncBrowser,
+        handover_max_bytes: directOver1GB ? ONE_GIB : 0
       })
     });
     if (!res.ok) {
@@ -425,9 +482,47 @@ document.getElementById("stCloseBtn").addEventListener("click", async () => {
 document.getElementById("taskList").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
-  const { id, act, url } = btn.dataset;
+  const { id, act, url, name } = btn.dataset;
   if (act === "open-referer" && url) {
     chrome.tabs.create({ url });
+    return;
+  }
+  if (act === "auto-refresh-url") {
+    try {
+      await sendBg({ type: "START_URL_REFRESH", taskId: id, filename: name, referer: url, port: currentPort });
+      refreshUrlCaptureBanner();
+    } catch (err) {
+      showToast(`启动捕获失败：${err.message || err}`, true);
+    }
+    return;
+  }
+  if (act === "toggle-replace") {
+    openReplaceBoxTaskId = openReplaceBoxTaskId === id ? null : id;
+    refresh();
+    return;
+  }
+  if (act === "submit-replace") {
+    const input = document.querySelector(`.replace-url-input[data-id="${id}"]`);
+    const newUrl = input ? input.value.trim() : "";
+    if (!newUrl) return;
+    try {
+      const res = await fetch(`${endpoint()}/api/tasks/${id}/replace-url`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: newUrl, user_agent: navigator.userAgent })
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        showToast(body.error || `换链失败 (HTTP ${res.status})`, true);
+      } else {
+        openReplaceBoxTaskId = null;
+        sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
+        showToast("已验证新链接，正在从断点续传");
+      }
+    } catch (err) {
+      showToast(`换链请求失败：${err.message || err}`, true);
+    }
+    refresh();
     return;
   }
   try {
@@ -460,10 +555,19 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   refresh();
 });
 
+document.getElementById("taskList").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.classList.contains("replace-url-input")) {
+    const id = e.target.dataset.id;
+    const submitBtn = document.querySelector(`button[data-act="submit-replace"][data-id="${id}"]`);
+    if (submitBtn) submitBtn.click();
+  }
+});
+
 document.getElementById("saveAllBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("enabled").checked;
   const autoStartOnDownload = document.getElementById("autoStartOnDownload").checked;
   const syncToBrowserDownloads = document.getElementById("syncToBrowserDownloads").checked;
+  const directWriteOver1GB = document.getElementById("directWriteOver1GB").checked;
   const interceptMode = document.getElementById("interceptMode").value;
   const domains = document
     .getElementById("domains")
@@ -475,7 +579,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
 
   currentPort = port;
   document.getElementById("manualThreads").value = threads;
-  await chrome.storage.local.set({ settingsVersion: SETTINGS_VERSION, enabled, autoStartOnDownload, syncToBrowserDownloads, interceptMode, domains, port, threads });
+  await chrome.storage.local.set({ settingsVersion: SETTINGS_VERSION, enabled, autoStartOnDownload, syncToBrowserDownloads, directWriteOver1GB, interceptMode, domains, port, threads });
 
   if (engineOnline && cachedEngineConfig) {
     const nextCfg = {

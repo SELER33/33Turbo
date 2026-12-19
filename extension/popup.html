@@ -66,6 +66,13 @@
       <div id="stDetail" class="st-detail"></div>
     </div>
 
+    <div id="refreshBanner" class="refresh-banner hidden">
+      <div class="row between gap6">
+        <span id="refreshBannerText">正在等待捕获新链接...</span>
+        <button id="cancelRefreshBtn" class="btn-mini danger">取消等待</button>
+      </div>
+    </div>
+
     <div id="offlineBox" class="offline-box hidden">
       <div class="offline-icon">🚀</div>
       <div class="offline-title">本地 Rust 下载引擎未运行</div>
@@ -96,9 +103,16 @@
         </label>
       </div>
       <div class="row between item">
-        <span>完成后同步写入浏览器下载列表 (Ctrl+J)</span>
+        <span>回环同步到浏览器列表 (Ctrl+J)（关=直接落盘）</span>
         <label class="switch">
           <input type="checkbox" id="syncToBrowserDownloads" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row between item" id="directOver1GBRow">
+        <span>超过 1 GB 大文件跳过回环直接落盘</span>
+        <label class="switch">
+          <input type="checkbox" id="directWriteOver1GB" />
           <span class="slider"></span>
         </label>
       </div>

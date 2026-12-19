@@ -1,5 +1,6 @@
 const NATIVE_HOST = "com.turbodl.host";
 const HANDOVER_ALARM = "turbodl-handover-check";
+const ONE_GIB = 1024 * 1024 * 1024;
 // Record when this Service Worker booted to filter out historical downloads replayed on startup/reinstall.
 const SW_BOOT_TIME = Date.now();
 const handledDownloadIds = new Set();
@@ -9,13 +10,14 @@ const activeBrowserHandovers = new Map();
 let startingEnginePromise = null;
 let handoverPollTimer = null;
 
-const SETTINGS_VERSION = 3;
+const SETTINGS_VERSION = 4;
 
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
   syncToBrowserDownloads: true,
+  directWriteOver1GB: true,
   port: 17890,
   interceptMode: "all", // "all" (大文件类型，默认) | "domains"
   domains: [
@@ -70,10 +72,6 @@ function sanitizeChromeFilename(name) {
   return cleaned || "download.bin";
 }
 
-/**
- * Determine whether a chrome.downloads.onCreated item is a brand-new active download
- * rather than a historical download replayed by Chrome/Edge on startup or extension install/reload.
- */
 function isFreshActiveDownload(item, nowMs = Date.now(), bootTimeMs = SW_BOOT_TIME) {
   if (!item || typeof item.id !== "number") return false;
   if (item.state !== "in_progress") return false;
@@ -151,7 +149,16 @@ function extractBaseName(pathStr) {
   return last && last.trim() ? last.trim() : null;
 }
 
-async function dispatchToEngine({ url, originalUrl, filename, referer, threads, port, browserHandover }) {
+async function dispatchToEngine({
+  url,
+  originalUrl,
+  filename,
+  referer,
+  threads,
+  port,
+  browserHandover,
+  handoverMaxBytes
+}) {
   const cookie = await buildCookieHeader(url);
   const res = await fetch(`${endpointOf(port)}/api/tasks`, {
     method: "POST",
@@ -164,7 +171,8 @@ async function dispatchToEngine({ url, originalUrl, filename, referer, threads, 
       referer: referer || null,
       cookie: cookie || null,
       user_agent: navigator.userAgent,
-      browser_handover: !!browserHandover
+      browser_handover: !!browserHandover,
+      handover_max_bytes: typeof handoverMaxBytes === "number" ? handoverMaxBytes : ONE_GIB
     })
   });
   if (!res.ok) {
@@ -178,6 +186,28 @@ async function dispatchToEngine({ url, originalUrl, filename, referer, threads, 
   return task;
 }
 
+async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, port }) {
+  const cookie = await buildCookieHeader(url);
+  const res = await fetch(`${endpointOf(port)}/api/tasks/${encodeURIComponent(taskId)}/replace-url`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url,
+      original_url: originalUrl && originalUrl !== url ? originalUrl : null,
+      referer: referer || null,
+      cookie: cookie || null,
+      user_agent: navigator.userAgent
+    })
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `HTTP ${res.status}`);
+  }
+  const task = await res.json();
+  startHandoverWatcher(port);
+  return task;
+}
+
 function notify(title, message) {
   chrome.notifications.create({
     type: "basic",
@@ -185,6 +215,16 @@ function notify(title, message) {
     title,
     message
   });
+}
+
+async function getPendingUrlRefresh() {
+  const { pendingUrlRefresh } = await chrome.storage.local.get("pendingUrlRefresh");
+  if (!pendingUrlRefresh) return null;
+  if (Date.now() > pendingUrlRefresh.expiresAt) {
+    await chrome.storage.local.remove("pendingUrlRefresh");
+    return null;
+  }
+  return pendingUrlRefresh;
 }
 
 async function triggerBrowserHandover(task, port) {
@@ -269,9 +309,10 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     } else if ((cur.settingsVersion || 0) < SETTINGS_VERSION) {
       await chrome.storage.local.set({
         settingsVersion: SETTINGS_VERSION,
-        interceptMode: cur.settingsVersion < 2 ? "all" : (cur.interceptMode || "all"),
+        interceptMode: (cur.settingsVersion || 0) < 2 ? "all" : (cur.interceptMode || "all"),
         autoStartOnDownload: true,
-        syncToBrowserDownloads: true
+        syncToBrowserDownloads: cur.syncToBrowserDownloads !== false,
+        directWriteOver1GB: true
       });
     }
     chrome.contextMenus.removeAll(() => {
@@ -345,6 +386,25 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       } else if (msg.type === "WATCH_HANDOVER") {
         startHandoverWatcher(port);
         sendResponse({ ok: true });
+      } else if (msg.type === "START_URL_REFRESH") {
+        const pending = {
+          taskId: msg.taskId,
+          filename: msg.filename || "文件",
+          port,
+          expiresAt: Date.now() + 180_000
+        };
+        await chrome.storage.local.set({ pendingUrlRefresh: pending });
+        if (msg.referer && (msg.referer.startsWith("http://") || msg.referer.startsWith("https://"))) {
+          chrome.tabs.create({ url: msg.referer });
+        }
+        notify(
+          "TurboDL 等待捕获新链接",
+          `请在原网页重新点击下载「${pending.filename}」，将自动从原进度继续下载！`
+        );
+        sendResponse({ ok: true, pending });
+      } else if (msg.type === "CANCEL_URL_REFRESH") {
+        await chrome.storage.local.remove("pendingUrlRefresh");
+        sendResponse({ ok: true });
       } else {
         sendResponse({ ok: false, error: "未知消息类型" });
       }
@@ -361,11 +421,13 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       await ensureEngineRunning(settings.port);
       const task = await dispatchToEngine({
         url: info.linkUrl,
+        originalUrl: info.linkUrl,
         filename: null,
         referer: tab?.url || info.pageUrl || null,
         threads: settings.threads,
         port: settings.port,
-        browserHandover: settings.syncToBrowserDownloads !== false
+        browserHandover: settings.syncToBrowserDownloads !== false,
+        handoverMaxBytes: settings.directWriteOver1GB !== false ? ONE_GIB : 0
       });
       notify("TurboDL 已开始高速下载", `${task.filename}（最多 ${task.max_threads} 线程）`);
     } catch (err) {
@@ -374,7 +436,6 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   });
 
   chrome.downloads.onCreated.addListener(async (item) => {
-    // CRITICAL: Never re-download historical browser items replayed on startup or extension reinstall!
     if (!isFreshActiveDownload(item)) return;
     if (handledDownloadIds.has(item.id)) return;
 
@@ -382,10 +443,39 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
       return;
     }
-    // CRITICAL: Never intercept TurboDL's own loopback handover stream!
     if (isLocalhostUrl(targetUrl)) return;
 
     const settings = await getSettings();
+
+    // Priority 0: Check if user clicked「🔄 换链续传」and we are waiting to capture a fresh signed URL!
+    const pendingRefresh = await getPendingUrlRefresh();
+    if (pendingRefresh) {
+      handledDownloadIds.add(item.id);
+      await chrome.storage.local.remove("pendingUrlRefresh");
+      try {
+        const online = await ensureEngineRunning(pendingRefresh.port || settings.port);
+        if (!online) throw new Error("本地下载引擎未就绪");
+        const resumed = await replaceTaskUrlInEngine({
+          taskId: pendingRefresh.taskId,
+          url: targetUrl,
+          originalUrl: item.url || null,
+          referer: item.referrer || null,
+          port: pendingRefresh.port || settings.port
+        });
+        await chrome.downloads.cancel(item.id).catch(() => {});
+        await chrome.downloads.erase({ id: item.id }).catch(() => {});
+        notify(
+          "TurboDL 换链续传已启动",
+          `已捕获新链接，正在接着原断点继续下载「${resumed.filename}」！`
+        );
+        return;
+      } catch (err) {
+        notify("TurboDL 换链续传失败", String(err.message || err));
+        // Fall through or stop so user sees what happened; don't cancel browser download on mismatch!
+        return;
+      }
+    }
+
     if (!settings.enabled) return;
 
     // 探测到任何新下载时，直接自动静默启动下载引擎
@@ -415,6 +505,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     if (!online) return;
 
     try {
+      const useHandover = settings.syncToBrowserDownloads !== false;
+      const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
       const task = await dispatchToEngine({
         url: targetUrl,
         originalUrl: item.url || null,
@@ -422,11 +514,17 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         referer: item.referrer || null,
         threads: settings.threads,
         port: settings.port,
-        browserHandover: settings.syncToBrowserDownloads !== false
+        browserHandover: useHandover,
+        handoverMaxBytes: maxBytes
       });
       await chrome.downloads.cancel(item.id).catch(() => {});
       await chrome.downloads.erase({ id: item.id }).catch(() => {});
-      notify("TurboDL 已接管高速下载", `${task.filename}（完成后将同步到浏览器下载列表）`);
+      const hint = !useHandover
+        ? "完成后直接落盘到下载目录"
+        : maxBytes > 0
+          ? "≤1GB 同步浏览器列表，>1GB 直接落盘"
+          : "完成后同步到浏览器下载列表";
+      notify("TurboDL 已接管高速下载", `${task.filename}（${hint}）`);
     } catch (err) {
       console.warn("[TurboDL] 接管失败，回退浏览器下载:", err);
     }

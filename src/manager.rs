@@ -1,7 +1,9 @@
 use crate::config::AppConfig;
 use crate::downloader::{
-    is_presigned_url_expired, run_download, sanitize_filename, unique_target_path, ControlSignal,
-    DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint, TaskStatus,
+    apply_crash_rollback, checkpoint_file_path, checkpoints_dir, delete_checkpoint_disk,
+    is_presigned_url_expired, probe_replacement_url, run_download, sanitize_filename,
+    save_checkpoint_disk, unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest,
+    ProgressSnapshot, ResumeCheckpoint, TaskStatus,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -31,6 +33,7 @@ impl DownloadManager {
             tasks: Arc::new(Mutex::new(HashMap::new())),
         };
         mgr.load_history();
+        mgr.load_checkpoints();
         mgr
     }
 
@@ -64,6 +67,7 @@ impl DownloadManager {
             snap.speed_bps = 0;
             snap.handover_pending = false;
             snap.staging_path = None;
+            snap.resumable = false;
             let (ctrl_tx, _) = watch::channel(ControlSignal::Cancel);
             let req = DownloadRequest {
                 url: snap.url.clone(),
@@ -76,6 +80,7 @@ impl DownloadManager {
                 cookie: None,
                 speed_limit_bps: cfg.speed_limit_bps,
                 browser_handover: false,
+                handover_max_bytes: 0,
             };
             map.insert(
                 snap.id.clone(),
@@ -90,6 +95,101 @@ impl DownloadManager {
         }
     }
 
+    /// Scan `~/.turbo-dl/checkpoints/*.json` on engine startup to restore interrupted/paused tasks across reboots!
+    fn load_checkpoints(&self) {
+        let dir = checkpoints_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+
+        let mut map = self.tasks.lock().unwrap();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut cp: ResumeCheckpoint = match serde_json::from_str(&raw) {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+            };
+            if !cp.temp_path.is_file() || cp.total_size.is_none() {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+
+            // Conservative 64 KiB rollback on incomplete segments guards against unexpected power-off page cache loss.
+            apply_crash_rollback(&mut cp);
+
+            let expired = cp
+                .original_url
+                .as_deref()
+                .map(|o| o.is_empty() || o == cp.effective_url)
+                .unwrap_or(true)
+                && is_presigned_url_expired(&cp.effective_url);
+
+            let snap = ProgressSnapshot {
+                id: cp.task_id.clone(),
+                url: cp.url.clone(),
+                effective_url: cp.effective_url.clone(),
+                filename: cp.filename.clone(),
+                save_path: cp.final_path.to_string_lossy().to_string(),
+                status: TaskStatus::Paused,
+                total_size: cp.total_size,
+                downloaded: cp.downloaded,
+                speed_bps: 0,
+                active_threads: 0,
+                max_threads: cp.max_threads.clamp(1, 64),
+                supports_range: cp.supports_range,
+                error: if expired {
+                    Some("断点缓存已恢复，但原临时链接已过期；请点「换链续传」继续下载".to_string())
+                } else {
+                    None
+                },
+                segments: cp.segments.clone(),
+                created_at: cp.created_at,
+                referer: cp.referer.clone(),
+                url_expired: expired,
+                resumable: true,
+                handover_pending: false,
+                staging_path: None,
+            };
+
+            let req = DownloadRequest {
+                url: cp.url.clone(),
+                original_url: cp.original_url.clone(),
+                filename: Some(cp.filename.clone()),
+                save_dir: cp.save_dir.clone(),
+                max_threads: cp.max_threads.clamp(1, 64),
+                user_agent: cp.user_agent.clone(),
+                referer: cp.referer.clone(),
+                cookie: None,
+                speed_limit_bps: cp.speed_limit_bps,
+                browser_handover: cp.browser_handover,
+                handover_max_bytes: cp.handover_max_bytes,
+            };
+
+            let (ctrl_tx, _) = watch::channel(ControlSignal::Pause);
+            map.insert(
+                cp.task_id.clone(),
+                TaskEntry {
+                    req,
+                    snapshot: Arc::new(Mutex::new(snap)),
+                    ctrl_tx,
+                    checkpoint: Some(cp),
+                    handover_started: false,
+                },
+            );
+        }
+    }
+
     fn save_history(&self) {
         let list: Vec<ProgressSnapshot> = self
             .list_tasks()
@@ -98,7 +198,7 @@ impl DownloadManager {
                 matches!(
                     t.status,
                     TaskStatus::Finished | TaskStatus::Failed | TaskStatus::Cancelled
-                )
+                ) && !t.resumable
             })
             .take(50)
             .collect();
@@ -167,7 +267,6 @@ impl DownloadManager {
     ) {
         let mgr = self.clone();
         let task_id_for_cb = id.clone();
-        let wants_handover = req.browser_handover;
         tokio::spawn(async move {
             let res = run_download(id, req, cfg, snapshot, ctrl_rx, resume_from).await;
             match res {
@@ -177,24 +276,38 @@ impl DownloadManager {
                         entry.checkpoint = Some(cp);
                     }
                 }
-                Ok(DownloadOutcome::Completed(_)) if wants_handover => {
-                    let mgr_fb = mgr.clone();
-                    let tid = task_id_for_cb.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(35)).await;
-                        let should_fallback = {
-                            let map = mgr_fb.tasks.lock().unwrap();
-                            map.get(&tid).map(|e| {
-                                let s = e.snapshot.lock().unwrap();
-                                s.status == TaskStatus::Handover && !e.handover_started
-                            })
-                        };
-                        if should_fallback == Some(true) {
-                            let _ = mgr_fb.fallback_handover(&tid);
-                        }
-                    });
+                Ok(DownloadOutcome::Completed { used_handover, .. }) => {
+                    if used_handover {
+                        let mgr_fb = mgr.clone();
+                        let tid = task_id_for_cb.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(35)).await;
+                            let should_fallback = {
+                                let map = mgr_fb.tasks.lock().unwrap();
+                                map.get(&tid).map(|e| {
+                                    let s = e.snapshot.lock().unwrap();
+                                    s.status == TaskStatus::Handover && !e.handover_started
+                                })
+                            };
+                            if should_fallback == Some(true) {
+                                let _ = mgr_fb.fallback_handover(&tid);
+                            }
+                        });
+                    } else {
+                        mgr.save_history();
+                    }
                 }
-                _ => {
+                Err(_) => {
+                    // If a partial checkpoint was saved on failure, keep it loaded in TaskEntry for resume/replace-url.
+                    let cp_path = checkpoint_file_path(&task_id_for_cb);
+                    if let Ok(raw) = fs::read_to_string(&cp_path) {
+                        if let Ok(cp) = serde_json::from_str::<ResumeCheckpoint>(&raw) {
+                            let mut map = mgr.tasks.lock().unwrap();
+                            if let Some(entry) = map.get_mut(&task_id_for_cb) {
+                                entry.checkpoint = Some(cp);
+                            }
+                        }
+                    }
                     mgr.save_history();
                 }
             }
@@ -212,16 +325,28 @@ impl DownloadManager {
         Ok(snap.clone())
     }
 
+    /// Gracefully pause all running/queued tasks before engine shutdown or Windows reboot so checkpoints persist on disk!
+    pub fn pause_all_for_shutdown(&self) {
+        let map = self.tasks.lock().unwrap();
+        for entry in map.values() {
+            let status = entry.snapshot.lock().unwrap().status;
+            if matches!(status, TaskStatus::Running | TaskStatus::Queued) {
+                let _ = entry.ctrl_tx.send(ControlSignal::Pause);
+            }
+        }
+    }
+
     pub fn resume_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
         let cfg = self.get_config();
         let (req, snapshot, cp, ctrl_rx) = {
             let mut map = self.tasks.lock().unwrap();
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
             let status = entry.snapshot.lock().unwrap().status;
-            if status != TaskStatus::Paused {
-                return Err("该任务未处于暂停状态".to_string());
+            let is_resumable = entry.snapshot.lock().unwrap().resumable;
+            if status != TaskStatus::Paused && !(status == TaskStatus::Failed && is_resumable) {
+                return Err("该任务未处于可续传状态".to_string());
             }
-            let cp = entry.checkpoint.take();
+            let cp = entry.checkpoint.clone();
             let check_url = cp
                 .as_ref()
                 .map(|c| c.effective_url.as_str())
@@ -233,26 +358,125 @@ impl DownloadManager {
                 .map(|o| !o.is_empty() && o != check_url)
                 .unwrap_or(false);
             if !has_permanent_origin && is_presigned_url_expired(check_url) {
-                if let Some(ref c) = cp {
-                    if c.temp_path.is_file() {
-                        let _ = fs::remove_file(&c.temp_path);
-                    }
-                }
+                // Keep the checkpoint & .turbodl intact so user can click「换链续传」!
                 let mut snap = entry.snapshot.lock().unwrap();
-                snap.status = TaskStatus::Failed;
                 snap.url_expired = true;
                 snap.error = Some(
-                    "暂停期间该限时签名链接已过期，无法直接续传；请点击「来源页」重新点击下载获取新链接"
+                    "该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载"
                         .to_string(),
                 );
-                return Err("暂停期间该限时签名链接已过期，请回到来源页重新下载".to_string());
+                return Err("原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string());
             }
+            let cp_taken = entry.checkpoint.take();
+            let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
+            entry.ctrl_tx = new_tx;
+            (entry.req.clone(), entry.snapshot.clone(), cp_taken, new_rx)
+        };
+
+        self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, cp);
+        let out = snapshot.lock().unwrap().clone();
+        Ok(out)
+    }
+
+    /// Replace an expired/broken URL on a paused or failed resumable task and resume from the exact checkpoint!
+    pub async fn replace_url_and_resume(
+        &self,
+        id: &str,
+        new_url: String,
+        new_original_url: Option<String>,
+        new_referer: Option<String>,
+        new_cookie: Option<String>,
+        new_ua: Option<String>,
+    ) -> Result<ProgressSnapshot, String> {
+        let trimmed = new_url.trim().to_string();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Err("仅支持 http:// 或 https:// 下载链接".to_string());
+        }
+
+        let cfg = self.get_config();
+        let (expected_size, fallback_ua, fallback_ref) = {
+            let map = self.tasks.lock().unwrap();
+            let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
+            let snap = entry.snapshot.lock().unwrap();
+            if matches!(snap.status, TaskStatus::Running | TaskStatus::Handover) {
+                return Err("任务正在运行中，请先暂停再换链".to_string());
+            }
+            let cp = entry
+                .checkpoint
+                .as_ref()
+                .ok_or_else(|| "该任务没有可用的断点缓存，请直接重新下载".to_string())?;
+            if !cp.temp_path.is_file() {
+                return Err("断点缓存文件 .turbodl 已丢失，无法换链续传".to_string());
+            }
+            (
+                cp.total_size,
+                entry.req.user_agent.clone(),
+                entry.req.referer.clone(),
+            )
+        };
+
+        let ua_to_use = new_ua.clone().or(fallback_ua);
+        let ref_to_use = new_referer.clone().or(fallback_ref);
+
+        // Probe new URL & verify remote file size matches existing checkpoint before overwriting!
+        let probed_final_url = probe_replacement_url(
+            &cfg,
+            &trimmed,
+            ua_to_use.as_deref(),
+            ref_to_use.as_deref(),
+            new_cookie.as_deref(),
+            expected_size,
+        )
+        .await?;
+
+        let (req, snapshot, cp, ctrl_rx) = {
+            let mut map = self.tasks.lock().unwrap();
+            let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
+            let mut cp = entry
+                .checkpoint
+                .take()
+                .ok_or_else(|| "断点缓存已不可用".to_string())?;
+
+            cp.url = trimmed.clone();
+            cp.original_url = new_original_url.clone().or_else(|| cp.original_url.clone());
+            cp.effective_url = probed_final_url.clone();
+            if let Some(ref r) = ref_to_use {
+                cp.referer = Some(r.clone());
+            }
+            if let Some(ref u) = ua_to_use {
+                cp.user_agent = Some(u.clone());
+            }
+            save_checkpoint_disk(&cp);
+
+            entry.req.url = trimmed.clone();
+            if let Some(o) = new_original_url {
+                entry.req.original_url = Some(o);
+            }
+            if let Some(r) = ref_to_use {
+                entry.req.referer = Some(r);
+            }
+            if let Some(c) = new_cookie {
+                entry.req.cookie = Some(c);
+            }
+            if let Some(u) = ua_to_use {
+                entry.req.user_agent = Some(u);
+            }
+
+            {
+                let mut snap = entry.snapshot.lock().unwrap();
+                snap.url = trimmed;
+                snap.effective_url = probed_final_url;
+                snap.url_expired = false;
+                snap.error = None;
+                snap.status = TaskStatus::Running;
+            }
+
             let (new_tx, new_rx) = watch::channel(ControlSignal::Run);
             entry.ctrl_tx = new_tx;
             (entry.req.clone(), entry.snapshot.clone(), cp, new_rx)
         };
 
-        self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, cp);
+        self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, Some(cp));
         let out = snapshot.lock().unwrap().clone();
         Ok(out)
     }
@@ -294,6 +518,7 @@ impl DownloadManager {
         if let Some(staged) = staging_to_delete {
             cleanup_staging_file(&staged);
         }
+        delete_checkpoint_disk(id);
         self.save_history();
         Ok(updated)
     }
@@ -337,6 +562,7 @@ impl DownloadManager {
             snap.save_path = final_path.to_string_lossy().to_string();
             snap.clone()
         };
+        delete_checkpoint_disk(id);
         self.save_history();
         Ok(updated)
     }
@@ -366,8 +592,9 @@ impl DownloadManager {
             let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
             let mut snap = entry.snapshot.lock().unwrap();
             let cp = entry.checkpoint.take();
-            if snap.status == TaskStatus::Paused {
+            if matches!(snap.status, TaskStatus::Paused | TaskStatus::Failed) {
                 snap.status = TaskStatus::Cancelled;
+                snap.resumable = false;
                 snap.active_threads = 0;
                 snap.speed_bps = 0;
             }
@@ -375,14 +602,30 @@ impl DownloadManager {
         };
         if let Some(tmp) = paused_temp {
             if tmp.is_file() {
-                let _ = fs::remove_file(tmp);
+                let _ = fs::remove_file(&tmp);
+                cleanup_staging_dirs(&tmp);
             }
         }
+        delete_checkpoint_disk(id);
         self.save_history();
         true
     }
 
     pub fn retry_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
+        // If this failed task still has a valid resumable checkpoint and non-expired link, resume it directly!
+        let can_direct_resume = {
+            let map = self.tasks.lock().unwrap();
+            map.get(id)
+                .map(|e| {
+                    let s = e.snapshot.lock().unwrap();
+                    s.resumable && e.checkpoint.is_some()
+                })
+                .unwrap_or(false)
+        };
+        if can_direct_resume {
+            return self.resume_task(id);
+        }
+
         let mut req = {
             let map = self.tasks.lock().unwrap();
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
@@ -393,7 +636,6 @@ impl DownloadManager {
             entry.req.clone()
         };
 
-        // If we saved a permanent original_url (e.g., GitHub release link before 302), retry from original_url!
         if let Some(ref orig) = req.original_url {
             if !orig.trim().is_empty() && orig != &req.url {
                 req.url = orig.clone();
@@ -402,7 +644,6 @@ impl DownloadManager {
             return Err("该临时签名链接已过期（一次性直链），无法直接重试，请点击「来源页」回到原网页重新点击下载".to_string());
         }
 
-        // Remove the old failed/cancelled task so the UI replaces it cleanly instead of leaving duplicate dead cards.
         self.remove_task(id);
         Ok(self.add_task(req))
     }
@@ -435,9 +676,11 @@ impl DownloadManager {
             }
             if let Some(p) = opt_paused {
                 if p.is_file() {
-                    let _ = fs::remove_file(p);
+                    let _ = fs::remove_file(&p);
+                    cleanup_staging_dirs(&p);
                 }
             }
+            delete_checkpoint_disk(id);
             self.save_history();
             return true;
         }
@@ -445,22 +688,31 @@ impl DownloadManager {
     }
 
     pub fn clear_inactive(&self) -> usize {
-        let removed = {
-            let mut map = self.tasks.lock().unwrap();
-            let before = map.len();
-            map.retain(|_, entry| {
-                let status = entry.snapshot.lock().unwrap().status;
-                matches!(
-                    status,
-                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused | TaskStatus::Handover
-                )
-            });
-            before.saturating_sub(map.len())
+        let removed_ids: Vec<String> = {
+            let map = self.tasks.lock().unwrap();
+            map.iter()
+                .filter_map(|(id, entry)| {
+                    let s = entry.snapshot.lock().unwrap();
+                    let keep = matches!(
+                        s.status,
+                        TaskStatus::Queued
+                            | TaskStatus::Running
+                            | TaskStatus::Paused
+                            | TaskStatus::Handover
+                    ) || s.resumable;
+                    if !keep {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         };
-        if removed > 0 {
-            self.save_history();
+        let count = removed_ids.len();
+        for id in removed_ids {
+            self.remove_task(&id);
         }
-        removed
+        count
     }
 
     pub fn open_folder(&self, id: &str) -> Result<(), String> {

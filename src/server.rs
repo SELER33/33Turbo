@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::downloader::DownloadRequest;
+use crate::downloader::{DownloadRequest, DEFAULT_HANDOVER_MAX_BYTES};
 use crate::manager::DownloadManager;
 use crate::speedtest::SpeedTestManager;
 use axum::extract::{Path, State};
@@ -42,6 +42,16 @@ pub struct CreateTaskPayload {
     pub speed_limit_bps: Option<u64>,
     #[serde(default)]
     pub browser_handover: bool,
+    pub handover_max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplaceUrlPayload {
+    pub url: String,
+    pub original_url: Option<String>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -88,6 +98,7 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
         )
         .route("/api/tasks/:id/pause", post(pause_task_handler))
         .route("/api/tasks/:id/resume", post(resume_task_handler))
+        .route("/api/tasks/:id/replace-url", post(replace_url_handler))
         .route("/api/tasks/:id/cancel", post(cancel_task_handler))
         .route("/api/tasks/:id/retry", post(retry_task_handler))
         .route("/api/tasks/:id/open-folder", post(open_folder_handler))
@@ -178,15 +189,13 @@ async fn health_handler(State(st): State<ServerState>) -> Json<HealthResponse> {
 }
 
 async fn shutdown_handler(State(st): State<ServerState>) -> impl IntoResponse {
-    // Cancel active tasks cleanly before exiting
-    for t in st.manager.list_tasks() {
-        st.manager.cancel_task(&t.id);
-    }
+    // Gracefully pause running tasks so their checkpoints & .turbodl files persist across restarts!
+    st.manager.pause_all_for_shutdown();
     let tx = st.shutdown_tx.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
         let _ = tx.send(true);
-        // Do not hang on idle browser HTTP/1.1 Keep-Alive sockets once tasks are cancelled.
+        // Do not hang on idle browser HTTP/1.1 Keep-Alive sockets once checkpoints are flushed.
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         std::process::exit(0);
     });
@@ -248,6 +257,9 @@ async fn create_task_handler(
         cookie: payload.cookie,
         speed_limit_bps: payload.speed_limit_bps.unwrap_or(cfg.speed_limit_bps),
         browser_handover: payload.browser_handover,
+        handover_max_bytes: payload
+            .handover_max_bytes
+            .unwrap_or(DEFAULT_HANDOVER_MAX_BYTES),
     };
 
     let snapshot = st.manager.add_task(req);
@@ -263,6 +275,28 @@ async fn pause_task_handler(State(st): State<ServerState>, Path(id): Path<String
 
 async fn resume_task_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
     match st.manager.resume_task(&id) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn replace_url_handler(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+    Json(payload): Json<ReplaceUrlPayload>,
+) -> Response {
+    match st
+        .manager
+        .replace_url_and_resume(
+            &id,
+            payload.url,
+            payload.original_url,
+            payload.referer,
+            payload.cookie,
+            payload.user_agent,
+        )
+        .await
+    {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
     }
@@ -497,14 +531,12 @@ fn spawn_windows_shutdown_listener(manager: DownloadManager) {
                 WM_ENDSESSION => {
                     if w_param != 0 {
                         if let Some(mgr) = MANAGER_REF.get() {
-                            for t in mgr.list_tasks() {
-                                mgr.cancel_task(&t.id);
-                            }
+                            mgr.pause_all_for_shutdown();
                         }
                         if let Some(tx) = SESSION_SHUTDOWN_TX.get() {
                             let _ = tx.send(true);
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        std::thread::sleep(std::time::Duration::from_millis(320));
                         std::process::exit(0);
                     }
                     0
