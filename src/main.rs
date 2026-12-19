@@ -6,6 +6,7 @@ mod manager;
 mod native_host;
 mod portable;
 mod server;
+mod speedtest;
 
 use clap::{Parser, Subcommand};
 use config::AppConfig;

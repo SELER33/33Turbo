@@ -45,7 +45,25 @@
 
     <div class="list-header">
       <span id="taskSummary">暂无任务</span>
-      <button id="clearFinishedBtn" class="link-btn">清空已结束</button>
+      <div class="list-corner-actions">
+        <button id="speedTestBtn" class="corner-chip" title="使用 Rust HTTP/1.1 多连接进行 6 秒无落盘下载测速">🚀 测速</button>
+        <button id="clearFinishedBtn" class="link-btn">清空已结束</button>
+      </div>
+    </div>
+
+    <div id="speedTestBar" class="speedtest-bar hidden">
+      <div class="row between">
+        <div class="st-left">
+          <span id="stTitle" class="st-title">测速中...</span>
+          <span id="stNode" class="muted-small"></span>
+        </div>
+        <div class="row gap6">
+          <span id="stSpeed" class="st-speed">--</span>
+          <button id="stCloseBtn" class="st-close" title="关闭测速条">×</button>
+        </div>
+      </div>
+      <div class="st-prog"><div id="stProgFill" class="st-prog-fill" style="width:0%"></div></div>
+      <div id="stDetail" class="st-detail"></div>
     </div>
 
     <div id="offlineBox" class="offline-box hidden">

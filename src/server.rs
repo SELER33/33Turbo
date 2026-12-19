@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::downloader::DownloadRequest;
 use crate::manager::DownloadManager;
+use crate::speedtest::SpeedTestManager;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -19,7 +20,13 @@ static SESSION_SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 #[derive(Clone)]
 struct ServerState {
     manager: DownloadManager,
+    speedtest: SpeedTestManager,
     shutdown_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SpeedTestStartPayload {
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +69,7 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
     spawn_windows_shutdown_listener(manager.clone());
     let state = ServerState {
         manager,
+        speedtest: SpeedTestManager::new(),
         shutdown_tx,
     };
 
@@ -69,6 +77,9 @@ pub async fn run_server(manager: DownloadManager, port: u16) -> Result<(), Strin
         .route("/", get(health_handler))
         .route("/api/health", get(health_handler))
         .route("/api/shutdown", post(shutdown_handler))
+        .route("/api/speedtest", get(speedtest_status_handler))
+        .route("/api/speedtest/start", post(speedtest_start_handler))
+        .route("/api/speedtest/stop", post(speedtest_stop_handler))
         .route("/api/tasks", get(list_tasks_handler).post(create_task_handler))
         .route("/api/tasks/clear", post(clear_inactive_handler))
         .route(
@@ -388,6 +399,23 @@ fn percent_encode_rfc5987(input: &str) -> String {
 
 async fn get_config_handler(State(st): State<ServerState>) -> Json<AppConfig> {
     Json(st.manager.get_config())
+}
+
+async fn speedtest_status_handler(State(st): State<ServerState>) -> impl IntoResponse {
+    Json(st.speedtest.status())
+}
+
+async fn speedtest_start_handler(
+    State(st): State<ServerState>,
+    payload: Option<Json<SpeedTestStartPayload>>,
+) -> impl IntoResponse {
+    let cfg = st.manager.get_config();
+    let custom_url = payload.and_then(|p| p.0.url);
+    Json(st.speedtest.start(cfg, custom_url))
+}
+
+async fn speedtest_stop_handler(State(st): State<ServerState>) -> impl IntoResponse {
+    Json(st.speedtest.stop())
 }
 
 async fn update_config_handler(

@@ -21,6 +21,8 @@ let currentPort = 17890;
 let engineOnline = false;
 let engineBusy = false;
 let cachedEngineConfig = null;
+let speedTestRunning = false;
+let speedTestDismissed = false;
 
 const endpoint = () => `http://127.0.0.1:${currentPort}`;
 
@@ -164,7 +166,11 @@ async function refresh() {
     if (!healthRes.ok) throw new Error("offline");
 
     const wasOffline = !engineOnline;
-    const tasks = await fetch(`${endpoint()}/api/tasks`).then((r) => r.json());
+    const [tasks, stSnap] = await Promise.all([
+      fetch(`${endpoint()}/api/tasks`).then((r) => r.json()),
+      fetch(`${endpoint()}/api/speedtest`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+    ]);
+    renderSpeedTest(stSnap);
     const running = tasks.filter((t) => t.status === "running");
     const totalSpeed = running.reduce((acc, t) => acc + (t.speed_bps || 0), 0);
     const totalThreads = running.reduce((acc, t) => acc + (t.active_threads || 0), 0);
@@ -219,8 +225,68 @@ async function refresh() {
       .join("");
   } catch {
     updateEngineHeaderUI(false);
+    renderSpeedTest(null);
     summaryEl.textContent = "引擎未启动";
     listEl.innerHTML = "";
+  }
+}
+
+function renderSpeedTest(st) {
+  const btn = document.getElementById("speedTestBtn");
+  const bar = document.getElementById("speedTestBar");
+  if (!st || st.phase === "idle") {
+    speedTestRunning = false;
+    btn.textContent = "🚀 测速";
+    btn.className = "corner-chip";
+    bar.classList.add("hidden");
+    return;
+  }
+
+  speedTestRunning = !!st.running;
+  if (speedTestRunning) {
+    speedTestDismissed = false;
+    btn.textContent = "⏹ 停测";
+    btn.className = "corner-chip testing";
+  } else {
+    btn.textContent = "🚀 测速";
+    btn.className = "corner-chip";
+  }
+
+  if (speedTestDismissed && !speedTestRunning) {
+    bar.classList.add("hidden");
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  const titleEl = document.getElementById("stTitle");
+  const nodeEl = document.getElementById("stNode");
+  const speedEl = document.getElementById("stSpeed");
+  const fillEl = document.getElementById("stProgFill");
+  const detailEl = document.getElementById("stDetail");
+
+  nodeEl.textContent = st.node || "";
+  const pct = st.duration_ms > 0 ? Math.min(100, (st.elapsed_ms / st.duration_ms) * 100) : 0;
+
+  if (st.phase === "probing") {
+    titleEl.textContent = "探测测速节点";
+    speedEl.textContent = "...";
+    fillEl.style.width = "12%";
+    detailEl.textContent = "正在建立 HTTP/1.1 连接...";
+  } else if (st.phase === "testing") {
+    titleEl.textContent = "多线程测速中";
+    speedEl.textContent = `${fmtBytes(st.current_bps)}/s`;
+    fillEl.style.width = `${Math.max(8, pct).toFixed(1)}%`;
+    detailEl.textContent = `均速 ${fmtBytes(st.avg_bps)}/s · 峰值 ${fmtBytes(st.peak_bps)}/s · ${st.active_threads}T · 已测 ${fmtBytes(st.downloaded_bytes)} (${(st.elapsed_ms / 1000).toFixed(1)}s)`;
+  } else if (st.phase === "done") {
+    titleEl.textContent = "测速完成";
+    speedEl.textContent = `${fmtBytes(st.avg_bps)}/s`;
+    fillEl.style.width = "100%";
+    detailEl.textContent = `平均 ${fmtBytes(st.avg_bps)}/s · 峰值 ${fmtBytes(st.peak_bps)}/s · 共拉取 ${fmtBytes(st.downloaded_bytes)}（未写盘）`;
+  } else {
+    titleEl.textContent = "测速失败";
+    speedEl.textContent = "--";
+    fillEl.style.width = "0%";
+    detailEl.textContent = st.error || "无法连接测速节点";
   }
 }
 
@@ -323,6 +389,37 @@ document.getElementById("clearFinishedBtn").addEventListener("click", async () =
   if (!engineOnline) return;
   await fetch(`${endpoint()}/api/tasks/clear`, { method: "POST" }).catch(() => {});
   refresh();
+});
+
+document.getElementById("speedTestBtn").addEventListener("click", async () => {
+  try {
+    if (speedTestRunning) {
+      await fetch(`${endpoint()}/api/speedtest/stop`, { method: "POST" });
+      refresh();
+      return;
+    }
+    if (!engineOnline) {
+      await startEngine();
+      if (!engineOnline) return;
+    }
+    speedTestDismissed = false;
+    await fetch(`${endpoint()}/api/speedtest/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    refresh();
+  } catch (err) {
+    showToast(`测速启动失败：${err.message || err}`, true);
+  }
+});
+
+document.getElementById("stCloseBtn").addEventListener("click", async () => {
+  speedTestDismissed = true;
+  if (speedTestRunning && engineOnline) {
+    await fetch(`${endpoint()}/api/speedtest/stop`, { method: "POST" }).catch(() => {});
+  }
+  document.getElementById("speedTestBar").classList.add("hidden");
 });
 
 document.getElementById("taskList").addEventListener("click", async (e) => {
