@@ -390,10 +390,25 @@ async fn create_task_handler(
     (StatusCode::CREATED, Json(snapshot)).into_response()
 }
 
+const MAX_BATCH_URLS: usize = 200;
+
 async fn create_tasks_batch_handler(
     State(st): State<ServerState>,
     Json(payload): Json<CreateBatchTasksPayload>,
 ) -> Response {
+    if payload.urls.len() > MAX_BATCH_URLS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: format!(
+                    "单次批量导入最多支持 {} 条链接（当前传入 {} 条），请分批提交",
+                    MAX_BATCH_URLS,
+                    payload.urls.len()
+                ),
+            }),
+        )
+            .into_response();
+    }
     let cfg = st.manager.get_config();
     let configured_dir = PathBuf::from(&cfg.download_dir);
     let save_dir = match payload.save_dir.filter(|s| !s.trim().is_empty()) {
@@ -1138,5 +1153,30 @@ mod tests {
         assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\archive.zip")));
         assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\report.pdf")));
         assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\movie.mp4")));
+    }
+
+    #[tokio::test]
+    async fn test_security_batch_endpoint_enforces_max_200_urls() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_sec5_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let token = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+        let (addr, _mgr, srv) = spawn_test_server(tmp.clone(), token).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let urls: Vec<String> = (0..201)
+            .map(|i| format!("https://example.com/file_{}.bin", i))
+            .collect();
+        let resp = client
+            .post(format!("http://{}/api/tasks/batch", addr))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "urls": urls }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

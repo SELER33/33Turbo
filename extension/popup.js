@@ -89,7 +89,21 @@ const fmtBytes = (b) => {
 };
 
 const esc = (s) =>
-  String(s || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+  String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+
+const ALLOWED_TASK_STATUSES = new Set(["queued", "running", "paused", "handover", "finished", "failed", "cancelled"]);
+const ALLOWED_SEG_STATES = new Set(["pending", "connecting", "downloading", "finished", "error"]);
+const ALLOWED_MEDIA_KINDS = new Set(["hls", "dash", "av-mp4", "video", "audio"]);
+
+const safeClassToken = (val, allowed, fallback) => {
+  const s = String(val || "").toLowerCase();
+  return allowed.has(s) ? s : fallback;
+};
+
+const safeInt = (val) => {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+};
 
 let toastTimer = null;
 function showToast(msg, isErr = false) {
@@ -263,37 +277,38 @@ function renderMediaList() {
           } else if (m.kind === "dash" && info.variants && info.variants.length) {
             const dur = fmtDuration(info.total_duration_secs);
             const audioTxt = info.has_audio ? " · 含音轨自动合流 MP4" : "";
-            inspectHtml = `<div class="hls-variants"><div class="muted-small" style="width:100%">${dur ? "时长 " + dur : "MPEG-DASH"}${audioTxt}</div>${info.variants
+            inspectHtml = `<div class="hls-variants"><div class="muted-small" style="width:100%">${dur ? "时长 " + esc(dur) : "MPEG-DASH"}${audioTxt}</div>${info.variants
               .map(
                 (v, vi) =>
-                  `<button class="variant-chip" data-mact="dl-dash-variant" data-idx="${idx}" data-vidx="${vi}">⬇ ${esc(v.label)}</button>`
+                  `<button class="variant-chip" data-mact="dl-dash-variant" data-idx="${safeInt(idx)}" data-vidx="${safeInt(vi)}">⬇ ${esc(v.label)}</button>`
               )
               .join("")}</div>`;
           } else if (info.is_master && info.variants && info.variants.length) {
             inspectHtml = `<div class="hls-variants">${info.variants
               .map(
                 (v, vi) =>
-                  `<button class="variant-chip" data-mact="dl-variant" data-idx="${idx}" data-vidx="${vi}">⬇ ${esc(v.label)}</button>`
+                  `<button class="variant-chip" data-mact="dl-variant" data-idx="${safeInt(idx)}" data-vidx="${safeInt(vi)}">⬇ ${esc(v.label)}</button>`
               )
               .join("")}</div>`;
           } else {
             const dur = fmtDuration(info.total_duration_secs);
             const enc = info.encrypted ? " · AES-128 自动解密" : "";
-            inspectHtml = `<div class="hls-variants"><span class="muted-small">共 ${info.segment_count} 片${dur ? " · " + dur : ""} · 输出 .${esc(info.suggested_ext || "mp4")}${enc}</span></div>`;
+            inspectHtml = `<div class="hls-variants"><span class="muted-small">共 ${safeInt(info.segment_count)} 片${dur ? " · " + esc(dur) : ""} · 输出 .${esc(info.suggested_ext || "mp4")}${enc}</span></div>`;
           }
         }
       }
 
+      const safeKind = safeClassToken(m.kind, ALLOWED_MEDIA_KINDS, "video");
       return `
         <div class="task">
           <div class="task-head">
             <div class="task-title">
-              <span class="m-tag m-${m.kind}">${esc(m.label)}</span>
+              <span class="m-tag m-${safeKind}">${esc(m.label)}</span>
               <span class="task-name" title="${esc(m.url)}">${esc(displayName)}</span>
             </div>
             <div class="actions">
-              ${m.kind === "hls" || m.kind === "dash" ? `<button class="btn-mini" data-mact="inspect" data-idx="${idx}">选画质</button>` : ""}
-              <button class="btn-mini primary" data-mact="download" data-idx="${idx}">${m.kind === "av-mp4" || m.kind === "dash" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
+              ${safeKind === "hls" || safeKind === "dash" ? `<button class="btn-mini" data-mact="inspect" data-idx="${safeInt(idx)}">选画质</button>` : ""}
+              <button class="btn-mini primary" data-mact="download" data-idx="${safeInt(idx)}">${safeKind === "av-mp4" || safeKind === "dash" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
             </div>
           </div>
           <div class="task-meta" style="margin-top:5px">
@@ -445,19 +460,22 @@ function updateBatchCount() {
 }
 
 function renderSegments(t) {
-  if (!t.total_size || t.total_size <= 0) {
+  const totalSize = Number(t.total_size) || 0;
+  const downloaded = Number(t.downloaded) || 0;
+  if (totalSize <= 0) {
     const w = t.status === "finished" ? 100 : 35;
     return `<div class="seg-bar seg-${t.status === "finished" ? "finished" : "downloading"}" style="left:0;width:${w}%"></div>`;
   }
-  if (!t.segments || t.segments.length === 0) {
-    const w = Math.min(100, (t.downloaded / t.total_size) * 100);
-    return `<div class="seg-bar seg-downloading" style="left:0;width:${w}%"></div>`;
+  if (!Array.isArray(t.segments) || t.segments.length === 0) {
+    const w = Math.max(0, Math.min(100, (downloaded / totalSize) * 100));
+    return `<div class="seg-bar seg-downloading" style="left:0;width:${w.toFixed(3)}%"></div>`;
   }
   return t.segments
     .map((s) => {
-      const left = (s.start / t.total_size) * 100;
-      const width = Math.max(0.5, (s.done / t.total_size) * 100);
-      return `<div class="seg-bar seg-${s.state}" style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%"></div>`;
+      const left = Math.max(0, Math.min(100, ((Number(s.start) || 0) / totalSize) * 100));
+      const width = Math.max(0.5, Math.min(100, ((Number(s.done) || 0) / totalSize) * 100));
+      const segState = safeClassToken(s.state, ALLOWED_SEG_STATES, "pending");
+      return `<div class="seg-bar seg-${segState}" style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%"></div>`;
     })
     .join("");
 }
@@ -546,37 +564,42 @@ async function refresh() {
                   : "";
         const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">已移走</span>` : "";
         const avgTxt = t.status === "finished" && t.avg_speed_bps ? `均速 ${fmtBytes(t.avg_speed_bps)}/s · ` : "";
+        const safeStatus = safeClassToken(t.status, ALLOWED_TASK_STATUSES, "failed");
+        const safeId = esc(t.id);
+        const segCount = Array.isArray(t.segments) ? t.segments.length : 0;
+        const activeT = safeInt(t.active_threads);
+        const maxT = safeInt(t.max_threads);
         return `
           <div class="task">
             <div class="task-head">
               <div class="task-title">
-                <span class="st-tag st-${t.status}">${stLabel[t.status] || t.status}</span>
+                <span class="st-tag st-${safeStatus}">${esc(stLabel[safeStatus] || safeStatus)}</span>
                 ${protoBadge}${missingBadge}
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
               <div class="actions">
-                ${t.status === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${t.id}" title="跳过排队限制立即下载">插队</button><button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
-                ${t.status === "running" ? `<button class="btn-mini warn" data-act="pause" data-id="${t.id}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
-                ${t.status === "paused" && !t.url_expired ? `<button class="btn-mini primary" data-act="resume" data-id="${t.id}">继续</button>` : ""}
-                ${canReplace && hasReferer ? `<button class="btn-mini primary" data-act="auto-refresh-url" data-id="${t.id}" data-name="${esc(t.filename)}" data-url="${esc(t.referer)}" title="打开原网页并自动捕获新链接从断点继续">🔄 换链续传</button>` : ""}
-                ${canReplace ? `<button class="btn-mini" data-act="toggle-replace" data-id="${t.id}" title="手动粘贴新直链从断点续传">贴新链</button>` : ""}
-                ${t.status === "paused" ? `<button class="btn-mini danger" data-act="cancel" data-id="${t.id}">取消</button>` : ""}
-                ${(t.status === "failed" || t.status === "cancelled") && !canReplace && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
-                ${(t.status === "failed" || t.status === "cancelled") && !t.url_expired ? `<button class="btn-mini" data-act="retry" data-id="${t.id}">重试</button>` : ""}
-                ${t.status === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${t.id}">打开</button>` : ""}<button class="btn-mini" data-act="open" data-id="${t.id}">目录</button>` : ""}
-                <button class="btn-mini" data-act="delete" data-id="${t.id}">删除</button>
+                ${safeStatus === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${safeId}" title="跳过排队限制立即下载">插队</button><button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
+                ${safeStatus === "running" ? `<button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
+                ${safeStatus === "paused" && !t.url_expired ? `<button class="btn-mini primary" data-act="resume" data-id="${safeId}">继续</button>` : ""}
+                ${canReplace && hasReferer ? `<button class="btn-mini primary" data-act="auto-refresh-url" data-id="${safeId}" data-name="${esc(t.filename)}" data-url="${esc(t.referer)}" title="打开原网页并自动捕获新链接从断点继续">🔄 换链续传</button>` : ""}
+                ${canReplace ? `<button class="btn-mini" data-act="toggle-replace" data-id="${safeId}" title="手动粘贴新直链从断点续传">贴新链</button>` : ""}
+                ${safeStatus === "paused" ? `<button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
+                ${(safeStatus === "failed" || safeStatus === "cancelled") && !canReplace && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
+                ${(safeStatus === "failed" || safeStatus === "cancelled") && !t.url_expired ? `<button class="btn-mini" data-act="retry" data-id="${safeId}">重试</button>` : ""}
+                ${safeStatus === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${safeId}">打开</button>` : ""}<button class="btn-mini" data-act="open" data-id="${safeId}">目录</button>` : ""}
+                <button class="btn-mini" data-act="delete" data-id="${safeId}">删除</button>
               </div>
             </div>
             <div class="bar-wrap">${renderSegments(t)}</div>
             <div class="task-meta">
-              <span>${fmtBytes(t.downloaded)} / ${t.total_size ? fmtBytes(t.total_size) : "?"} (${pct})</span>
-              <span>${t.status === "running" ? `${fmtBytes(t.speed_bps)}/s · ${t.active_threads}/${t.max_threads}T · ${t.segments.length}片` : t.status === "queued" ? "等待并发槽位..." : t.resumable ? `已保留断点缓存 · ${t.segments.length}片` : `${avgTxt}${rangeTxt} · ${t.segments.length}片`}</span>
+              <span>${esc(fmtBytes(t.downloaded))} / ${t.total_size ? esc(fmtBytes(t.total_size)) : "?"} (${esc(pct)})</span>
+              <span>${safeStatus === "running" ? `${esc(fmtBytes(t.speed_bps))}/s · ${activeT}/${maxT}T · ${segCount}片` : safeStatus === "queued" ? "等待并发槽位..." : t.resumable ? `已保留断点缓存 · ${segCount}片` : `${esc(avgTxt)}${esc(rangeTxt)} · ${segCount}片`}</span>
             </div>
             ${t.error ? `<div class="task-err" title="${esc(t.error)}">${esc(t.error)}</div>` : ""}
             ${showReplaceBox ? `
               <div class="replace-box">
-                <input class="replace-url-input" data-id="${t.id}" placeholder="粘贴新的有效直链，按回车或点确认续传..." value="${esc(preservedDraft)}" />
-                <button class="btn-mini primary" data-act="submit-replace" data-id="${t.id}">续传</button>
+                <input class="replace-url-input" data-id="${safeId}" placeholder="粘贴新的有效直链，按回车或点确认续传..." value="${esc(preservedDraft)}" />
+                <button class="btn-mini primary" data-act="submit-replace" data-id="${safeId}">续传</button>
               </div>
             ` : ""}
           </div>
@@ -671,7 +694,7 @@ async function startEngine() {
     showToast("下载引擎已在后台静默启动（无黑窗）");
   } catch (err) {
     const msg = String(err.message || err);
-    errBox.textContent = `启动失败：${msg}。如移动过目录，请运行一次 turbo-dl.exe register-host --extension-id ${chrome.runtime.id}`;
+    errBox.textContent = `启动失败：${msg}。如移动过目录，请运行一次 Turbo-DL.exe register-host --extension-id ${chrome.runtime.id}`;
     errBox.classList.remove("hidden");
     showToast("启动引擎失败", true);
   } finally {

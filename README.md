@@ -25,7 +25,7 @@
 
 ## 核心特性
 
-- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `turbo-dl.exe`（约 **3.0 MB**），复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
+- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `Turbo-DL.exe`（约 **3.5 MB**），复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
 - **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，支持探测到下载时自动唤醒。
 - **跨重启持久化断点续传 + 过期链接换链续传**：
   - 每 2 秒及暂停/失败/系统关机（`WM_ENDSESSION`）时原子落盘断点至 `~/.turbo-dl/checkpoints/*.json`，引擎重启后自动恢复并执行 64 KiB 安全回退与 `Content-Range` 大小校验；
@@ -49,7 +49,11 @@
 - **本地 API 三层防护（v0.4.1+）**：
   1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许固定扩展 ID（`cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
   2. **严格 `Host` 与 `Origin` 校验**：精确校验 `Host` 必须为 `127.0.0.1:<port>` / `localhost:<port>`（阻断 DNS Rebinding）；精确比对 `Origin` 必须等于本扩展 ID（阻断 `localhost.evil.com` 等前缀绕过）。
-  3. **路径护栏 & 可执行文件保护**：任务 `save_dir` 限制在已配置的默认下载目录内并禁止 `..` 路径穿越；全局配置禁止设置为 Windows 系统/程序/自启动目录；点击打开 `.exe/.msi/.bat/.ps1/.lnk` 等高危可执行文件时自动降级为资源管理器定位，绝不静默执行；浏览器回环流使用单次有效、短时过期的随机 `handover_token`。
+  3. **路径护栏 & 可执行文件保护**：任务 `save_dir` 限制在已配置的默认下载目录内并禁止 `..` 路径穿越；全局配置禁止设置为 Windows 系统/程序/自启动目录；文件名自动净化 Windows 保留设备名（`CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）并限制最大长度；点击打开 `.exe/.msi/.bat/.ps1/.lnk` 等高危可执行文件时自动降级为资源管理器定位，绝不静默执行；浏览器回环流使用单次有效、短时过期的随机 `handover_token`。
+- **流媒体安全与 DoS 防护（v0.6.1+）**：
+  1. **HLS / DASH 内网 SSRF 拦截**：公网清单引用的子播放列表、密钥、`#EXT-X-MAP`、`<BaseURL>` 及分片（含每跳 3xx 重定向与 DNS 解析结果）均禁止访问回环、链路本地（如 `169.254.169.254`）与内网私有 IP；同时保留用户主动下载局域网 NAS 清单的兼容性。
+  2. **跨源凭据隔离**：拉取流媒体子资源及跨源重定向时，`Authorization` 仅限严格同源发送，`Cookie` 仅限同源/同站（且禁止 HTTPS→HTTP 降级）发送，彻底杜绝第三方域名窃取登录态。
+  3. **真实用户点击校验 & 内存上限**：前置点击拦截仅响应 `e.isTrusted === true` 的真实用户点击；清单（8 MiB）、AES 密钥（1 KiB）、分片总数（20,000 片）、XML 嵌套深度（64 层）及批量导入（200 条/次）均设有严格上限。
 - **扩展权限透明说明**：为支持全站大文件接管时透传登录态（如 GitHub 私有仓库、itch.io 付费包等），扩展申请了 `<all_urls>` 与 `cookies` 权限。Cookie 仅在接管下载瞬间透传给本地 `127.0.0.1` 引擎，**绝不写入断点文件、历史记录或日志文件，也不会上传至任何第三方服务器**。
 - **校验与签名说明**：每个 Release 均附带 `SHA256SUMS.txt` 校验和文件及 GitHub Actions SLSA 构建溯源证明（CI 依赖均固定至 40 位 Commit SHA）。本项目为个人开源项目，未购买商业 Authenticode 代码签名证书；如遇 Windows SmartScreen 提示，可核对 `SHA256SUMS.txt` 或自行从源码执行 `cargo build --release` 构建。
 
@@ -57,18 +61,18 @@
 
 ## 快速开始（单文件免编译）
 
-### 1. 获取 `turbo-dl.exe` 并核验校验和
-从本仓库 [Releases](../../releases) 下载 `turbo-dl.exe`（约 **3.0 MB**）与 `SHA256SUMS.txt`，放到任意常用目录（或 U 盘）中。可用 PowerShell 校验完整性：
+### 1. 获取 `Turbo-DL.exe` 并核验校验和
+从本仓库 [Releases](../../releases) 下载 `Turbo-DL.exe`（约 **3.5 MB**）与 `SHA256SUMS.txt`，放到任意常用目录（或 U 盘）中。可用 PowerShell 校验完整性：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\turbo-dl.exe
+Get-FileHash -Algorithm SHA256 .\Turbo-DL.exe
 Get-Content .\SHA256SUMS.txt
 ```
 
-### 2. 双击 `turbo-dl.exe`（一次性便携安装）
+### 2. 双击 `Turbo-DL.exe`（一次性安装）
 双击后**不会弹出黑窗**，程序会自动完成：
 1. 在同目录释放内嵌的 `TurboDL-Extension/` 浏览器扩展；
-2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `turbo-dl.exe` 路径）；
+2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `Turbo-DL.exe` 路径）；
 3. 自动在后台静默启动下载引擎（仅监听 `127.0.0.1:17890`）；
 4. 自动将 `TurboDL-Extension` 路径复制到剪贴板并弹出安装引导对话框。
 
@@ -95,14 +99,14 @@ cargo build --release
 支持的可选命令行子命令：
 
 ```powershell
-# 静默可移植安装（释放扩展 + 注册宿主机 + 后台启引擎，不弹窗）
-.\turbo-dl.exe install --silent
+# 静默安装（释放扩展 + 注册宿主机 + 后台启引擎，不弹窗）
+.\Turbo-DL.exe install --silent
 
 # 干净卸载（停止后台引擎 + 清理浏览器 Native Messaging 注册表项）
-.\turbo-dl.exe uninstall
+.\Turbo-DL.exe uninstall
 
 # 命令行直接多线程高速下载单个 URL
-.\turbo-dl.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
+.\Turbo-DL.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
 ```
 
 ---

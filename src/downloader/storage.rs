@@ -351,6 +351,55 @@ fn from_hex(b: u8) -> Option<u8> {
     }
 }
 
+const MAX_FILENAME_CHARS: usize = 180;
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn split_filename_ext(name: &str) -> (&str, &str) {
+    let low = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if low.ends_with(compound) && name.len() > compound.len() {
+            let cut = name.len() - compound.len();
+            return (&name[..cut], &name[cut..]);
+        }
+    }
+    if let Some(dot) = name.rfind('.') {
+        let ext = &name[dot..];
+        let ext_chars = ext.chars().count();
+        if dot > 0 && ext_chars > 1 && ext_chars <= 16 {
+            return (&name[..dot], ext);
+        }
+    }
+    (name, "")
+}
+
 pub fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -360,11 +409,49 @@ pub fn sanitize_filename(name: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
-        "download.bin".to_string()
+        return "download.bin".to_string();
+    }
+
+    // Preserve extension while truncating overly long filenames (UTF-8 char safe) to stay within Windows MAX_PATH
+    let mut safe = if trimmed.chars().count() > MAX_FILENAME_CHARS {
+        let (stem, ext) = split_filename_ext(trimmed);
+        let ext_chars = ext.chars().count();
+        let max_stem = MAX_FILENAME_CHARS.saturating_sub(ext_chars).max(1);
+        let trunc_stem: String = stem.chars().take(max_stem).collect();
+        let trunc_stem = trunc_stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        if trunc_stem.is_empty() {
+            format!("download{}", ext)
+        } else {
+            format!("{}{}", trunc_stem, ext)
+        }
     } else {
         trimmed.to_string()
+    };
+
+    // Guard against Windows reserved DOS device names (e.g. CON, NUL, PRN, AUX, COM1..9, LPT1..9),
+    // including variants with extensions or trailing spaces before the first dot like `CON.mp4` or `nul .txt`.
+    let base_before_dot = safe.split('.').next().unwrap_or(&safe);
+    if is_windows_reserved_device_name(base_before_dot) {
+        safe = format!("_{}", safe);
+        if safe.chars().count() > MAX_FILENAME_CHARS {
+            let (stem, ext) = split_filename_ext(&safe);
+            let max_stem = MAX_FILENAME_CHARS.saturating_sub(ext.chars().count()).max(2);
+            let trunc_stem: String = stem.chars().take(max_stem).collect();
+            safe = format!(
+                "{}{}",
+                trunc_stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace()),
+                ext
+            );
+        }
+    }
+
+    let final_clean = safe.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_clean.is_empty() {
+        "download.bin".to_string()
+    } else {
+        final_clean.to_string()
     }
 }
 
@@ -391,4 +478,29 @@ pub(crate) fn unique_target_path(dir: &Path, filename: &str) -> PathBuf {
         }
     }
     dir.join(format!("{}_{}", uuid::Uuid::new_v4(), filename))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_filename_windows_reserved_and_max_length() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("con.mp4"), "_con.mp4");
+        assert_eq!(sanitize_filename("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_filename("COM1.tar.gz"), "_COM1.tar.gz");
+        assert_eq!(sanitize_filename("lpt9 .zip"), "_lpt9 .zip");
+        assert_eq!(sanitize_filename("normal_name...   "), "normal_name");
+        assert_eq!(sanitize_filename("   ...  "), "download.bin");
+
+        let long_stem = "测".repeat(250);
+        let long_mp4 = sanitize_filename(&format!("{}.mp4", long_stem));
+        assert!(long_mp4.chars().count() <= MAX_FILENAME_CHARS);
+        assert!(long_mp4.ends_with(".mp4"));
+
+        let long_targz = sanitize_filename(&format!("{}.tar.gz", "a".repeat(250)));
+        assert!(long_targz.chars().count() <= MAX_FILENAME_CHARS);
+        assert!(long_targz.ends_with(".tar.gz"));
+    }
 }

@@ -1,7 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+use url::{Host, Url};
 
 use crate::native_host::DEFAULT_EXTENSION_ID;
 
@@ -228,4 +232,372 @@ pub fn is_dangerous_executable_path(path: &Path) -> bool {
             | "chm"
             | "url"
     )
+}
+
+/// Returns true if an IPv4 address is loopback, private LAN, link-local (incl. cloud metadata),
+/// CGNAT, multicast, broadcast, unspecified, or reserved.
+/// Note: intentionally does NOT block `198.18.0.0/15` because Clash/Mihomo/Surge TUN Fake-IP
+/// drivers commonly map public domains into `198.18.0.0/15` on Windows.
+pub fn is_private_or_local_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || o[0] == 0 // "this" network 0.0.0.0/8
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+        || o[0] >= 240 // Reserved 240.0.0.0/4
+}
+
+/// Returns true if an IPv6 address is loopback, unspecified, ULA (`fc00::/7`), link-local (`fe80::/10`),
+/// site-local (`fec0::/10`), multicast, or wraps a private/local IPv4 address.
+pub fn is_private_or_local_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_or_local_ipv4(v4);
+    }
+    #[allow(deprecated)]
+    if let Some(v4) = ip.to_ipv4() {
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            return is_private_or_local_ipv4(v4);
+        }
+    }
+    let s0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (s0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
+        || (s0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (s0 & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
+}
+
+pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_local_ipv4(v4),
+        IpAddr::V6(v6) => is_private_or_local_ipv6(v6),
+    }
+}
+
+fn is_link_local_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_link_local()
+            } else {
+                (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+}
+
+pub fn is_local_or_private_hostname(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "metadata.google.internal"
+        || h == "instance-data"
+    {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return is_private_or_local_ip(ip);
+    }
+    false
+}
+
+/// Static URL classification (scheme + host/IP literal, no DNS lookup).
+pub fn is_private_or_local_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => is_private_or_local_ipv4(v4),
+        Some(Host::Ipv6(v6)) => is_private_or_local_ipv6(v6),
+        Some(Host::Domain(d)) => is_local_or_private_hostname(d),
+        None => true,
+    }
+}
+
+fn is_link_local_metadata_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => v4.is_link_local(),
+        Some(Host::Ipv6(v6)) => is_link_local_metadata_ip(IpAddr::V6(v6)),
+        Some(Host::Domain(d)) => {
+            let low = d.trim_end_matches('.').to_ascii_lowercase();
+            low == "metadata.google.internal" || low == "metadata.azure.internal"
+        }
+        None => false,
+    }
+}
+
+/// Synchronously validate a sub-resource URL referenced inside an HLS/DASH manifest.
+/// - Only `http://` and `https://` schemes are allowed.
+/// - If the top-level manifest is public, blocks all loopback/private/link-local/internal sub-resources.
+/// - Even for LAN manifests (e.g. home NAS), blocks cross-host cloud link-local metadata endpoints (`169.254.0.0/16`).
+pub fn validate_media_subresource_url_sync(
+    manifest_url: &str,
+    target_url: &str,
+) -> Result<Url, String> {
+    let target = Url::parse(target_url).map_err(|e| format!("无效的媒体子资源 URL: {}", e))?;
+    if target.scheme() != "http" && target.scheme() != "https" {
+        return Err(format!(
+            "安全拦截：不支持的媒体子资源协议 ({})",
+            target.scheme()
+        ));
+    }
+    let manifest = Url::parse(manifest_url).map_err(|e| format!("无效的清单 URL: {}", e))?;
+    let manifest_is_private = is_private_or_local_url(&manifest);
+
+    if !manifest_is_private && is_private_or_local_url(&target) {
+        return Err(format!(
+            "安全拦截：公网流媒体清单禁止访问本机或内网地址 ({})",
+            target.host_str().unwrap_or("unknown")
+        ));
+    }
+    if is_link_local_metadata_url(&target) && !is_same_origin(&manifest, &target) {
+        return Err(format!(
+            "安全拦截：禁止流媒体清单访问链路本地元数据地址 ({})",
+            target.host_str().unwrap_or("unknown")
+        ));
+    }
+    Ok(target)
+}
+
+/// Async SSRF validation including DNS resolution check when connecting directly (no HTTP proxy),
+/// stopping DNS Rebinding / `localtest.me -> 127.0.0.1` bypasses on public manifests.
+pub async fn validate_media_subresource_url_async(
+    manifest_url: &str,
+    target_url: &str,
+    using_proxy: bool,
+) -> Result<Url, String> {
+    let target = validate_media_subresource_url_sync(manifest_url, target_url)?;
+    let manifest = Url::parse(manifest_url).map_err(|e| format!("无效的清单 URL: {}", e))?;
+    if !using_proxy && !is_private_or_local_url(&manifest) {
+        if let Some(Host::Domain(domain)) = target.host() {
+            let port = target.port_or_known_default().unwrap_or(80);
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::net::lookup_host((domain, port)),
+            )
+            .await
+            {
+                for sa in addrs {
+                    if is_private_or_local_ip(sa.ip()) {
+                        return Err(format!(
+                            "安全拦截：公网流媒体子资源域名 {} 解析到本机或内网 IP ({})，已阻止 SSRF 风险",
+                            domain,
+                            sa.ip()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// Exact Same-Origin check (`scheme + host + port`).
+pub fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.port_or_known_default() == b.port_or_known_default()
+        && match (a.host_str(), b.host_str()) {
+            (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+            _ => false,
+        }
+}
+
+fn registrable_site_key(host: &str) -> String {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.parse::<IpAddr>().is_ok() {
+        return h;
+    }
+    let labels: Vec<&str> = h.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "com.tw", "edu.tw", "gov.tw", "co.jp", "ne.jp", "or.jp", "ac.jp", "com.au",
+        "net.au", "org.au", "com.br", "co.kr", "com.sg", "com.my", "com.mx", "co.in", "co.nz",
+        "co.za", "com.tr", "com.vn",
+    ];
+    if MULTI_PART_PUBLIC_SUFFIXES.contains(&last2.as_str()) {
+        format!("{}.{}", labels[labels.len() - 3], last2)
+    } else {
+        last2
+    }
+}
+
+/// Same-Site check for scoping `Cookie` forwarding across subdomains of the same registrable domain.
+/// Also prevents HTTPS -> HTTP protocol downgrade cookie leaks.
+pub fn is_same_site(manifest: &Url, target: &Url) -> bool {
+    if is_same_origin(manifest, target) {
+        return true;
+    }
+    if manifest.scheme().eq_ignore_ascii_case("https")
+        && !target.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    match (manifest.host(), target.host()) {
+        (Some(Host::Domain(da)), Some(Host::Domain(db))) => {
+            registrable_site_key(da) == registrable_site_key(db)
+        }
+        (Some(Host::Ipv4(a)), Some(Host::Ipv4(b))) => a == b,
+        (Some(Host::Ipv6(a)), Some(Host::Ipv6(b))) => a == b,
+        _ => false,
+    }
+}
+
+/// Filter `cookie` and `extra_headers` for a media sub-resource URL:
+/// - `Authorization` / `Proxy-Authorization`: ONLY forwarded on exact Same-Origin.
+/// - `Cookie`: ONLY forwarded on Same-Origin or Same-Site (same registrable domain, no HTTPS->HTTP downgrade).
+/// - Anti-hotlink headers (`Referer`, `Origin`, `User-Agent`, etc.) remain intact.
+pub fn scope_media_credentials<'a>(
+    manifest_url: &str,
+    target_url: &str,
+    cookie: Option<&'a str>,
+    extra_headers: &HashMap<String, String>,
+) -> (Option<&'a str>, HashMap<String, String>) {
+    let (same_origin, same_site) = match (Url::parse(manifest_url), Url::parse(target_url)) {
+        (Ok(m), Ok(t)) => (is_same_origin(&m, &t), is_same_site(&m, &t)),
+        _ => (false, false),
+    };
+
+    let scoped_cookie = if same_site { cookie } else { None };
+    let scoped_extra = extra_headers
+        .iter()
+        .filter(|(k, _)| {
+            let low = k.trim().to_ascii_lowercase();
+            if low == "authorization" || low == "proxy-authorization" {
+                same_origin
+            } else if low == "cookie" {
+                same_site
+            } else {
+                true
+            }
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    (scoped_cookie, scoped_extra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_media_ssrf_blocks_public_to_private_and_allows_lan_nas() {
+        let pub_manifest = "https://video.example.com/hls/master.m3u8";
+        for bad in [
+            "http://127.0.0.1:17890/api/health",
+            "http://localhost:8080/key.bin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/admin",
+            "http://10.0.0.1/seg.ts",
+            "http://172.16.0.5/seg.ts",
+            "http://[::1]:8080/seg.ts",
+            "http://[::ffff:127.0.0.1]/seg.ts",
+            "file:///C:/Windows/win.ini",
+        ] {
+            let err = validate_media_subresource_url_sync(pub_manifest, bad)
+                .expect_err(&format!("should block {}", bad));
+            assert!(err.starts_with("安全拦截"), "unexpected err for {}: {}", bad, err);
+        }
+
+        // Public -> Public allowed
+        assert!(validate_media_subresource_url_sync(
+            pub_manifest,
+            "https://cdn.othervideo.net/chunk_001.ts"
+        )
+        .is_ok());
+
+        // LAN NAS manifest -> same LAN allowed, but cloud link-local metadata still blocked
+        let lan_manifest = "http://192.168.1.10:8080/live/stream.m3u8";
+        assert!(validate_media_subresource_url_sync(
+            lan_manifest,
+            "http://192.168.1.10:8080/live/seg0.ts"
+        )
+        .is_ok());
+        assert!(validate_media_subresource_url_sync(
+            lan_manifest,
+            "http://169.254.169.254/latest/meta-data/"
+        )
+        .is_err());
+
+        // Clash/Mihomo TUN Fake-IP (198.18.0.0/15) must NOT be falsely blocked
+        assert!(!is_private_or_local_ipv4(Ipv4Addr::new(198, 18, 0, 42)));
+    }
+
+    #[test]
+    fn test_media_credential_scoping_same_origin_and_same_site() {
+        let mut extra = HashMap::new();
+        extra.insert("authorization".to_string(), "Bearer secret-jwt".to_string());
+        extra.insert("origin".to_string(), "https://www.example.com".to_string());
+
+        let manifest = "https://www.example.com/watch/master.m3u8";
+
+        // 1. Exact Same-Origin: keeps Cookie + Authorization
+        let (ck1, ex1) = scope_media_credentials(
+            manifest,
+            "https://www.example.com/keys/aes.key",
+            Some("sid=abc"),
+            &extra,
+        );
+        assert_eq!(ck1, Some("sid=abc"));
+        assert_eq!(ex1.get("authorization").map(|s| s.as_str()), Some("Bearer secret-jwt"));
+
+        // 2. Same-Site subdomain: keeps Cookie, strips Authorization
+        let (ck2, ex2) = scope_media_credentials(
+            manifest,
+            "https://cdn.example.com/seg0.ts",
+            Some("sid=abc"),
+            &extra,
+        );
+        assert_eq!(ck2, Some("sid=abc"));
+        assert!(!ex2.contains_key("authorization"));
+        assert_eq!(ex2.get("origin").map(|s| s.as_str()), Some("https://www.example.com"));
+
+        // 3. HTTPS -> HTTP downgrade on Same-Site: strips BOTH Cookie and Authorization
+        let (ck3, ex3) = scope_media_credentials(
+            manifest,
+            "http://cdn.example.com/seg0.ts",
+            Some("sid=abc"),
+            &extra,
+        );
+        assert_eq!(ck3, None);
+        assert!(!ex3.contains_key("authorization"));
+
+        // 4. Cross-site third-party host: strips BOTH Cookie and Authorization
+        let (ck4, ex4) = scope_media_credentials(
+            manifest,
+            "https://evil.attacker.org/steal.key",
+            Some("sid=abc"),
+            &extra,
+        );
+        assert_eq!(ck4, None);
+        assert!(!ex4.contains_key("authorization"));
+        assert!(ex4.contains_key("origin"));
+
+        // 5. Multi-part public suffix (co.uk): distinct domains must NOT share Cookie
+        let (ck5, _) = scope_media_credentials(
+            "https://site-a.co.uk/m.m3u8",
+            "https://site-b.co.uk/seg.ts",
+            Some("sid=abc"),
+            &extra,
+        );
+        assert_eq!(ck5, None);
+    }
 }

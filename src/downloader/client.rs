@@ -1,11 +1,13 @@
 use super::storage::percent_decode;
 use crate::config::{resolve_proxy_url, AppConfig};
+use crate::security::{scope_media_credentials, validate_media_subresource_url_async};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE, COOKIE, LOCATION, RANGE, REFERER, USER_AGENT,
 };
-use reqwest::{Client, Proxy, StatusCode};
+use reqwest::{Client, Proxy, Response, StatusCode};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use url::Url;
 
 const ALLOWED_EXTRA_HEADERS: &[&str] = &[
     "origin",
@@ -69,19 +71,38 @@ pub(crate) fn strip_sensitive_headers(extra: &HashMap<String, String>) -> HashMa
 /// Build an HTTP/1.1-only reqwest client so each concurrent worker opens a real independent TCP/TLS connection.
 /// Using HTTP/2 would multiplex all range requests onto a single TCP stream, defeating mainland China speedup.
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client, String> {
-    build_http_client_inner(cfg, true)
+    build_http_client_inner(cfg, true, true)
 }
 
 /// Build an ALPN-capable HTTP/2 + HTTP/1.1 fallback client for servers that explicitly reject HTTP/1.1.
 pub fn build_http2_client(cfg: &AppConfig) -> Result<Client, String> {
-    build_http_client_inner(cfg, false)
+    build_http_client_inner(cfg, false, true)
 }
 
-fn build_http_client_inner(cfg: &AppConfig, http1_only: bool) -> Result<Client, String> {
+/// Build an HTTP/1.1 client with automatic redirects disabled so HLS/DASH sub-resources validate
+/// every redirect hop against SSRF rules and strip cross-origin/cross-site credentials per hop.
+pub(super) fn build_media_http_client(cfg: &AppConfig) -> Result<Client, String> {
+    build_http_client_inner(cfg, true, false)
+}
+
+/// Build an HTTP/2-capable client with automatic redirects disabled for HLS/DASH fallback.
+pub(super) fn build_media_http2_client(cfg: &AppConfig) -> Result<Client, String> {
+    build_http_client_inner(cfg, false, false)
+}
+
+fn build_http_client_inner(
+    cfg: &AppConfig,
+    http1_only: bool,
+    follow_redirects: bool,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .pool_max_idle_per_host(256)
         .tcp_nodelay(true)
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .redirect(if follow_redirects {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            reqwest::redirect::Policy::none()
+        });
 
     if http1_only {
         builder = builder.http1_only();
@@ -100,6 +121,222 @@ fn build_http_client_inner(cfg: &AppConfig, http1_only: bool) -> Result<Client, 
     builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {}", e))
+}
+
+pub(super) const MAX_MEDIA_MANIFEST_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+pub(super) const MAX_HLS_KEY_BYTES: usize = 1024; // 1 KiB (AES-128 key is 16 bytes)
+pub(super) const MAX_MEDIA_SEGMENT_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per segment
+pub(super) const MAX_MEDIA_SEGMENTS: usize = 20_000;
+
+/// Build request headers for a media URL (`target_url`) scoped to `manifest_url`:
+/// - `Authorization` only sent on exact Same-Origin
+/// - `Cookie` only sent on Same-Origin / Same-Site (no HTTPS -> HTTP downgrade)
+/// - Anti-hotlink headers (`User-Agent`, `Referer`, whitelisted extra headers) preserved
+pub(super) fn build_scoped_media_headers(
+    manifest_url: &str,
+    target_url: &str,
+    ua: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    extra: &HashMap<String, String>,
+    byte_range: Option<(u64, u64)>,
+) -> HeaderMap {
+    let (scoped_cookie, scoped_extra) =
+        scope_media_credentials(manifest_url, target_url, cookie, extra);
+    let mut headers = HeaderMap::new();
+    apply_safe_extra_headers(&mut headers, &scoped_extra);
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = scoped_cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            headers.insert(COOKIE, v);
+        }
+    }
+    if let Some((start, end)) = byte_range {
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes={}-{}", start, end)) {
+            headers.insert(RANGE, v);
+        }
+    }
+    headers
+}
+
+/// Stream a response body up to `max_bytes` within `timeout_secs` to prevent unbounded OOM DoS.
+pub(super) async fn read_bounded_bytes(
+    mut resp: Response,
+    max_bytes: usize,
+    timeout_secs: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!(
+                "{} 体积 ({} B) 超过安全上限 ({} B)，已拒绝下载",
+                label, cl, max_bytes
+            ));
+        }
+    }
+    let cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(256 * 1024))
+        .unwrap_or(8 * 1024);
+    let read_fut = async move {
+        let mut buf = Vec::with_capacity(cap);
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format_error_chain(&e))? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "{} 响应体超过安全上限 ({} B)，已中止读取",
+                    label, max_bytes
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, String>(buf)
+    };
+    tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut)
+        .await
+        .map_err(|_| format!("读取{}超时 ({}s)", label, timeout_secs))?
+}
+
+/// Send an HTTP GET for an HLS/DASH resource with manual redirect handling (up to 5 hops):
+/// validates SSRF (including DNS resolution when not behind an HTTP proxy) and re-scopes
+/// `Cookie` & `Authorization` headers on EVERY hop.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_media_request_safe(
+    client: &Client,
+    using_proxy: bool,
+    manifest_url: &str,
+    target_url: &str,
+    ua: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    extra: &HashMap<String, String>,
+    byte_range: Option<(u64, u64)>,
+    timeout_secs: u64,
+) -> Result<(Response, String), String> {
+    const MAX_REDIRECTS: usize = 5;
+    let mut current_url = target_url.to_string();
+
+    for hop in 0..=MAX_REDIRECTS {
+        validate_media_subresource_url_async(manifest_url, &current_url, using_proxy).await?;
+        let headers = build_scoped_media_headers(
+            manifest_url,
+            &current_url,
+            ua,
+            referer,
+            cookie,
+            extra,
+            byte_range,
+        );
+        let resp = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            client.get(&current_url).headers(headers).send(),
+        )
+        .await
+        .map_err(|_| format!("请求超时 ({}s)", timeout_secs))?
+        .map_err(|e| format_error_chain(&e))?;
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_REDIRECTS {
+                return Err("重定向次数超过安全上限 (5 次)".to_string());
+            }
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("重定向响应 ({}) 缺少 Location 头", resp.status()))?;
+            let base = Url::parse(&current_url).map_err(|e| format!("无效 URL: {}", e))?;
+            let next = base
+                .join(loc.trim())
+                .map_err(|e| format!("无效重定向目标 ({}): {}", loc, e))?;
+            current_url = next.to_string();
+            continue;
+        }
+
+        return Ok((resp, current_url));
+    }
+
+    Err("重定向次数超过安全上限".to_string())
+}
+
+/// Fetch a bounded HLS/DASH payload (manifest, key, init segment) with SSRF/credential guards
+/// and automatic HTTP/2 fallback when the remote rejects HTTP/1.1.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_media_bytes_safe(
+    client: &mut Client,
+    cfg: &AppConfig,
+    manifest_url: &str,
+    target_url: &str,
+    ua: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    extra: &HashMap<String, String>,
+    byte_range: Option<(u64, u64)>,
+    timeout_secs: u64,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(Vec<u8>, String, String), String> {
+    let using_proxy = resolve_proxy_url(cfg).is_some();
+    let attempt = |c: Client| {
+        let m_url = manifest_url.to_string();
+        let t_url = target_url.to_string();
+        let ua_s = ua.to_string();
+        let ref_s = referer.map(|s| s.to_string());
+        let ck_s = cookie.map(|s| s.to_string());
+        let ex = extra.clone();
+        let lbl = label.to_string();
+        async move {
+            let (resp, final_url) = send_media_request_safe(
+                &c,
+                using_proxy,
+                &m_url,
+                &t_url,
+                &ua_s,
+                ref_s.as_deref(),
+                ck_s.as_deref(),
+                &ex,
+                byte_range,
+                timeout_secs,
+            )
+            .await?;
+            let status = resp.status();
+            let proto = version_label(resp.version());
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            let body = read_bounded_bytes(resp, max_bytes, timeout_secs.max(15), &lbl).await?;
+            Ok((body, final_url, proto))
+        }
+    };
+
+    match attempt(client.clone()).await {
+        Ok(v) => Ok(v),
+        Err(err1) => {
+            // Never fallback to H2 if the request was intentionally blocked by our security/size guard
+            if err1.starts_with("安全拦截") || err1.contains("超过安全上限") {
+                return Err(err1);
+            }
+            let should_try_h2 = err1.contains("HTTP 426")
+                || err1.contains("HTTP 505")
+                || err1.contains("HTTP 400")
+                || err1.contains("HTTP 403")
+                || is_http2_fallback_error(&err1);
+            if should_try_h2 {
+                if let Ok(h2) = build_media_http2_client(cfg) {
+                    if let Ok(v) = attempt(h2.clone()).await {
+                        *client = h2;
+                        return Ok(v);
+                    }
+                }
+            }
+            Err(err1)
+        }
+    }
 }
 
 pub(super) fn version_label(v: reqwest::Version) -> String {

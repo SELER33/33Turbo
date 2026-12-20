@@ -1,6 +1,7 @@
 use super::client::{
-    apply_safe_extra_headers, build_http2_client, build_http_client, format_error_chain,
-    is_http2_fallback_error, should_use_browser_handover, version_label,
+    build_media_http_client, fetch_media_bytes_safe, read_bounded_bytes, send_media_request_safe,
+    should_use_browser_handover, MAX_MEDIA_MANIFEST_BYTES, MAX_MEDIA_SEGMENTS,
+    MAX_MEDIA_SEGMENT_BYTES,
 };
 use super::dual::run_dual_av_download;
 use super::mp4mux::mux_av_to_mp4;
@@ -13,9 +14,11 @@ use super::types::{
     ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, SegmentState, SegmentView,
     SpeedLimiter, TaskStatus,
 };
-use crate::config::AppConfig;
-use crate::security::lock_or_recover;
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE, RANGE, REFERER, USER_AGENT};
+use crate::config::{resolve_proxy_url, AppConfig};
+use crate::security::{
+    lock_or_recover, scope_media_credentials, validate_media_subresource_url_async,
+    validate_media_subresource_url_sync,
+};
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -199,12 +202,16 @@ fn parse_xml_attrs(raw: &str) -> HashMap<String, String> {
     map
 }
 
+const MAX_XML_DEPTH: usize = 64;
+const MAX_XML_NODES: usize = 50_000;
+
 fn parse_xml_document(src: &str) -> Result<XmlNode, String> {
     let s = src.trim_start_matches('\u{feff}');
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut stack: Vec<XmlNode> = Vec::new();
     let mut root: Option<XmlNode> = None;
+    let mut node_count: usize = 0;
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -290,6 +297,13 @@ fn parse_xml_document(src: &str) -> Result<XmlNode, String> {
                 } else {
                     HashMap::new()
                 };
+                node_count += 1;
+                if node_count > MAX_XML_NODES {
+                    return Err(format!(
+                        "MPD XML 节点总数超过安全上限 ({})，已拒绝解析",
+                        MAX_XML_NODES
+                    ));
+                }
                 let node = XmlNode {
                     name,
                     attrs,
@@ -303,6 +317,12 @@ fn parse_xml_document(src: &str) -> Result<XmlNode, String> {
                         root = Some(node);
                     }
                 } else {
+                    if stack.len() >= MAX_XML_DEPTH {
+                        return Err(format!(
+                            "MPD XML 嵌套深度超过安全上限 ({})，已拒绝解析",
+                            MAX_XML_DEPTH
+                        ));
+                    }
                     stack.push(node);
                 }
             }
@@ -366,30 +386,34 @@ fn parse_iso8601_duration(raw: &str) -> Option<f64> {
     }
 }
 
-fn resolve_dash_url(base: &str, rel: &str) -> Result<String, String> {
+fn resolve_dash_url(manifest_anchor_url: &str, base: &str, rel: &str) -> Result<String, String> {
     let trimmed = rel.trim();
-    if trimmed.is_empty() {
-        return Ok(base.to_string());
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Ok(trimmed.to_string());
-    }
-    let b = Url::parse(base).map_err(|e| format!("无效基础 URL: {}", e))?;
-    b.join(trimmed)
-        .map(|u| u.to_string())
-        .map_err(|e| format!("解析 DASH URL 失败 ({}): {}", trimmed, e))
+    let candidate = if trimmed.is_empty() {
+        base.to_string()
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        let b = Url::parse(base).map_err(|e| format!("无效基础 URL: {}", e))?;
+        b.join(trimmed)
+            .map(|u| u.to_string())
+            .map_err(|e| format!("解析 DASH URL 失败 ({}): {}", trimmed, e))?
+    };
+    validate_media_subresource_url_sync(manifest_anchor_url, &candidate)?;
+    Ok(candidate)
 }
 
-fn apply_base_url(parent_base: &str, node: &XmlNode) -> String {
+fn apply_base_url(
+    manifest_anchor_url: &str,
+    parent_base: &str,
+    node: &XmlNode,
+) -> Result<String, String> {
     if let Some(b) = node.child("BaseURL") {
         let t = b.text.trim();
         if !t.is_empty() {
-            if let Ok(joined) = resolve_dash_url(parent_base, t) {
-                return joined;
-            }
+            return resolve_dash_url(manifest_anchor_url, parent_base, t);
         }
     }
-    parent_base.to_string()
+    Ok(parent_base.to_string())
 }
 
 fn has_drm_protection(node: &XmlNode) -> bool {
@@ -490,6 +514,7 @@ fn parse_byte_range(raw: &str) -> Option<(u64, u64)> {
 }
 
 fn build_track_source_from_template(
+    manifest_anchor_url: &str,
     tmpl: &XmlNode,
     base_url: &str,
     rep_id: &str,
@@ -508,7 +533,7 @@ fn build_track_source_from_template(
 
     let init_url = if let Some(init_tmpl) = tmpl.attr("initialization") {
         let expanded = expand_dash_template(init_tmpl, rep_id, bandwidth, start_number, 0);
-        Some(resolve_dash_url(base_url, &expanded)?)
+        Some(resolve_dash_url(manifest_anchor_url, base_url, &expanded)?)
     } else {
         None
     };
@@ -548,10 +573,16 @@ fn build_track_source_from_template(
                 (r_raw as u64).saturating_add(1)
             };
 
-            let capped = repeat_count.min(20_000);
-            for _ in 0..capped {
+            let remaining = MAX_MEDIA_SEGMENTS.saturating_sub(segments.len()) as u64;
+            if repeat_count > remaining {
+                return Err(format!(
+                    "DASH 分片总数超过安全上限 ({} 片)，已拒绝解析",
+                    MAX_MEDIA_SEGMENTS
+                ));
+            }
+            for _ in 0..repeat_count {
                 let expanded = expand_dash_template(media_tmpl, rep_id, bandwidth, cur_num, cur_time);
-                let url = resolve_dash_url(base_url, &expanded)?;
+                let url = resolve_dash_url(manifest_anchor_url, base_url, &expanded)?;
                 segments.push(DashSegment {
                     url,
                     byte_range: None,
@@ -567,17 +598,22 @@ fn build_track_source_from_template(
             .filter(|&v| v > 0)
             .ok_or_else(|| "DASH SegmentTemplate 缺少 duration 或 SegmentTimeline".to_string())?;
         let count = if total_duration_secs > 0.0 {
-            ((total_duration_secs * timescale as f64) / seg_dur as f64)
-                .ceil()
-                .clamp(1.0, 20_000.0) as u64
+            let raw_count = ((total_duration_secs * timescale as f64) / seg_dur as f64).ceil();
+            if raw_count > MAX_MEDIA_SEGMENTS as f64 {
+                return Err(format!(
+                    "DASH 分片总数超过安全上限 ({} 片)，已拒绝解析",
+                    MAX_MEDIA_SEGMENTS
+                ));
+            }
+            raw_count.max(1.0) as u64
         } else {
             return Err("DASH 清单缺少总时长 (mediaPresentationDuration)，无法计算分片数量".to_string());
         };
         for idx in 0..count {
-            let num = start_number + idx;
+            let num = start_number.saturating_add(idx);
             let time = idx.saturating_mul(seg_dur);
             let expanded = expand_dash_template(media_tmpl, rep_id, bandwidth, num, time);
-            let url = resolve_dash_url(base_url, &expanded)?;
+            let url = resolve_dash_url(manifest_anchor_url, base_url, &expanded)?;
             segments.push(DashSegment {
                 url,
                 byte_range: None,
@@ -591,17 +627,27 @@ fn build_track_source_from_template(
     Ok(DashTrackSource::Segmented { init_url, segments })
 }
 
-fn build_track_source_from_list(list: &XmlNode, base_url: &str) -> Result<DashTrackSource, String> {
+fn build_track_source_from_list(
+    manifest_anchor_url: &str,
+    list: &XmlNode,
+    base_url: &str,
+) -> Result<DashTrackSource, String> {
     let init_url = list
         .child("Initialization")
         .and_then(|n| n.attr("sourceURL"))
-        .map(|s| resolve_dash_url(base_url, s))
+        .map(|s| resolve_dash_url(manifest_anchor_url, base_url, s))
         .transpose()?;
 
     let mut segments = Vec::new();
     for seg_node in list.children_named("SegmentURL") {
+        if segments.len() >= MAX_MEDIA_SEGMENTS {
+            return Err(format!(
+                "DASH SegmentList 分片总数超过安全上限 ({} 片)，已拒绝解析",
+                MAX_MEDIA_SEGMENTS
+            ));
+        }
         let media = seg_node.attr("media").unwrap_or("");
-        let url = resolve_dash_url(base_url, media)?;
+        let url = resolve_dash_url(manifest_anchor_url, base_url, media)?;
         let byte_range = seg_node.attr("mediaRange").and_then(parse_byte_range);
         segments.push(DashSegment { url, byte_range });
     }
@@ -611,13 +657,17 @@ fn build_track_source_from_list(list: &XmlNode, base_url: &str) -> Result<DashTr
     Ok(DashTrackSource::Segmented { init_url, segments })
 }
 
-fn parse_mpd(manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
+fn parse_mpd(
+    manifest_anchor_url: &str,
+    manifest_url: &str,
+    xml_text: &str,
+) -> Result<ParsedMpd, String> {
     let mpd = parse_xml_document(xml_text)?;
     if mpd.name != "MPD" {
         return Err(format!("根元素不是 <MPD>（实际为 <{}>）", mpd.name));
     }
 
-    let mpd_base = apply_base_url(manifest_url, &mpd);
+    let mpd_base = apply_base_url(manifest_anchor_url, manifest_url, &mpd)?;
     let mpd_duration = mpd
         .attr("mediaPresentationDuration")
         .and_then(parse_iso8601_duration)
@@ -629,7 +679,7 @@ fn parse_mpd(manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
     let mut total_duration = mpd_duration;
 
     for period in mpd.children_named("Period") {
-        let period_base = apply_base_url(&mpd_base, period);
+        let period_base = apply_base_url(manifest_anchor_url, &mpd_base, period)?;
         let period_dur = period
             .attr("duration")
             .and_then(parse_iso8601_duration)
@@ -642,7 +692,7 @@ fn parse_mpd(manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
             if has_drm_protection(aset) {
                 drm_protected = true;
             }
-            let aset_base = apply_base_url(&period_base, aset);
+            let aset_base = apply_base_url(manifest_anchor_url, &period_base, aset)?;
             let aset_mime = aset.attr("mimeType").unwrap_or("");
             let aset_ctype = aset.attr("contentType").unwrap_or("");
             let aset_codecs = aset.attr("codecs");
@@ -653,7 +703,7 @@ fn parse_mpd(manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
                 if has_drm_protection(rep) {
                     drm_protected = true;
                 }
-                let rep_base = apply_base_url(&aset_base, rep);
+                let rep_base = apply_base_url(manifest_anchor_url, &aset_base, rep)?;
                 let rep_id = rep
                     .attr("id")
                     .map(|s| s.to_string())
@@ -695,6 +745,7 @@ fn parse_mpd(manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
 
                 let source = if let Some(tmpl) = rep.child("SegmentTemplate").or(aset_tmpl) {
                     match build_track_source_from_template(
+                        manifest_anchor_url,
                         tmpl,
                         &rep_base,
                         &rep_id,
@@ -702,14 +753,21 @@ fn parse_mpd(manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
                         period_dur.max(mpd_duration),
                     ) {
                         Ok(src) => src,
+                        Err(e) if e.starts_with("安全拦截") || e.contains("超过安全上限") => {
+                            return Err(e);
+                        }
                         Err(_) => continue,
                     }
                 } else if let Some(list) = rep.child("SegmentList").or(aset_list) {
-                    match build_track_source_from_list(list, &rep_base) {
+                    match build_track_source_from_list(manifest_anchor_url, list, &rep_base) {
                         Ok(src) => src,
+                        Err(e) if e.starts_with("安全拦截") || e.contains("超过安全上限") => {
+                            return Err(e);
+                        }
                         Err(_) => continue,
                     }
                 } else if rep_base != manifest_url {
+                    validate_media_subresource_url_sync(manifest_anchor_url, &rep_base)?;
                     DashTrackSource::SingleFile { url: rep_base }
                 } else {
                     continue;
@@ -789,79 +847,33 @@ fn codec_short_tag(codecs: Option<&str>) -> &'static str {
     }
 }
 
-fn build_headers(
+async fn fetch_mpd_text(
+    client: &mut Client,
+    cfg: &AppConfig,
+    manifest_anchor_url: &str,
+    url: &str,
     ua: &str,
     referer: Option<&str>,
     cookie: Option<&str>,
     extra: &HashMap<String, String>,
-    byte_range: Option<(u64, u64)>,
-) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    apply_safe_extra_headers(&mut headers, extra);
-    if let Ok(v) = HeaderValue::from_str(ua) {
-        headers.insert(USER_AGENT, v);
-    }
-    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
-        if let Ok(v) = HeaderValue::from_str(r.trim()) {
-            headers.insert(REFERER, v);
-        }
-    }
-    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
-        if let Ok(v) = HeaderValue::from_str(c.trim()) {
-            headers.insert(COOKIE, v);
-        }
-    }
-    if let Some((start, end)) = byte_range {
-        if let Ok(v) = HeaderValue::from_str(&format!("bytes={}-{}", start, end)) {
-            headers.insert(RANGE, v);
-        }
-    }
-    headers
-}
-
-async fn fetch_mpd_text(
-    client: &mut Client,
-    cfg: &AppConfig,
-    url: &str,
-    headers: HeaderMap,
 ) -> Result<(String, String, String), String> {
-    let send_once = |c: Client, h: HeaderMap, u: String| async move {
-        let resp = tokio::time::timeout(Duration::from_secs(15), c.get(&u).headers(h).send())
-            .await
-            .map_err(|_| "拉取 MPD 清单超时 (15s)".to_string())?
-            .map_err(|e| format_error_chain(&e))?;
-        let status = resp.status();
-        let proto = version_label(resp.version());
-        let final_url = resp.url().to_string();
-        if !status.is_success() {
-            return Err(format!("HTTP {}", status.as_u16()));
-        }
-        let text = tokio::time::timeout(Duration::from_secs(15), resp.text())
-            .await
-            .map_err(|_| "读取 MPD 内容超时".to_string())?
-            .map_err(|e| format_error_chain(&e))?;
-        Ok((text, final_url, proto))
-    };
-
-    match send_once(client.clone(), headers.clone(), url.to_string()).await {
-        Ok(v) => Ok(v),
-        Err(err1) => {
-            let try_h2 = err1.contains("HTTP 426")
-                || err1.contains("HTTP 505")
-                || err1.contains("HTTP 400")
-                || err1.contains("HTTP 403")
-                || is_http2_fallback_error(&err1);
-            if try_h2 {
-                if let Ok(h2) = build_http2_client(cfg) {
-                    if let Ok(v) = send_once(h2.clone(), headers, url.to_string()).await {
-                        *client = h2;
-                        return Ok(v);
-                    }
-                }
-            }
-            Err(err1)
-        }
-    }
+    let (bytes, final_url, proto) = fetch_media_bytes_safe(
+        client,
+        cfg,
+        manifest_anchor_url,
+        url,
+        ua,
+        referer,
+        cookie,
+        extra,
+        None,
+        15,
+        MAX_MEDIA_MANIFEST_BYTES,
+        "MPD 清单",
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok((text, final_url, proto))
 }
 
 /// Inspect a DASH `.mpd` URL so the browser extension can display quality variants before downloading.
@@ -873,13 +885,22 @@ pub async fn inspect_dash_mpd(
     cookie: Option<&str>,
     extra_headers: &HashMap<String, String>,
 ) -> Result<DashInspectResult, String> {
-    let mut client = build_http_client(cfg)?;
+    let mut client = build_media_http_client(cfg)?;
     let effective_ua = ua
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&cfg.default_user_agent);
-    let hdrs = build_headers(effective_ua, referer, cookie, extra_headers, None);
-    let (xml, final_url, _) = fetch_mpd_text(&mut client, cfg, url, hdrs).await?;
-    let parsed = parse_mpd(&final_url, &xml)?;
+    let (xml, final_url, _) = fetch_mpd_text(
+        &mut client,
+        cfg,
+        url,
+        url,
+        effective_ua,
+        referer,
+        cookie,
+        extra_headers,
+    )
+    .await?;
+    let parsed = parse_mpd(url, &final_url, &xml)?;
 
     let has_audio = !parsed.audio_tracks.is_empty();
     let variants: Vec<DashVariant> = parsed
@@ -950,6 +971,8 @@ fn resolve_dash_output_name(req_filename: Option<&str>, url: &str, audio_only: b
 #[allow(clippy::too_many_arguments)]
 async fn download_segmented_dash_track(
     client: Arc<Client>,
+    using_proxy: bool,
+    manifest_anchor_url: &str,
     init_url: Option<String>,
     segments: Vec<DashSegment>,
     work_dir: &Path,
@@ -965,24 +988,24 @@ async fn download_segmented_dash_track(
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<(), String> {
     let init_path = if let Some(ref iu) = init_url {
-        let h = build_headers(
+        let (resp, _) = send_media_request_safe(
+            &client,
+            using_proxy,
+            manifest_anchor_url,
+            iu,
             ua,
             req.referer.as_deref(),
             req.cookie.as_deref(),
             &req.extra_headers,
             None,
-        );
-        let resp = tokio::time::timeout(Duration::from_secs(15), client.get(iu).headers(h).send())
-            .await
-            .map_err(|_| "拉取 DASH 初始化段超时".to_string())?
-            .map_err(|e| format!("拉取 DASH 初始化段失败: {}", format_error_chain(&e)))?;
+            15,
+        )
+        .await
+        .map_err(|e| format!("拉取 DASH 初始化段失败: {}", e))?;
         if !resp.status().is_success() {
             return Err(format!("DASH 初始化段返回 HTTP {}", resp.status()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("读取 DASH 初始化段失败: {}", format_error_chain(&e)))?;
+        let bytes = read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 初始化段").await?;
         let ip = work_dir.join(format!("{}_init.seg", prefix));
         fs::write(&ip, &bytes).map_err(|e| format!("写入初始化段失败: {}", e))?;
         downloaded_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -1009,6 +1032,7 @@ async fn download_segmented_dash_track(
         let c_ref = client.clone();
         let req_c = req.clone();
         let ua_c = ua.to_string();
+        let anchor_c = manifest_anchor_url.to_string();
         let lim_c = limiter.clone();
         let bytes_c = downloaded_bytes.clone();
         let done_c = completed_segs.clone();
@@ -1032,35 +1056,35 @@ async fn download_segmented_dash_track(
                 if *ctrl_c.borrow() != ControlSignal::Run || lock_or_recover(&err_c).is_some() {
                     return;
                 }
-                let h = build_headers(
+                let resp_res = send_media_request_safe(
+                    &c_ref,
+                    using_proxy,
+                    &anchor_c,
+                    &seg.url,
                     &ua_c,
                     req_c.referer.as_deref(),
                     req_c.cookie.as_deref(),
                     &req_c.extra_headers,
                     seg.byte_range,
-                );
-                let resp_res = tokio::time::timeout(
-                    Duration::from_secs(12),
-                    c_ref.get(&seg.url).headers(h).send(),
+                    12,
                 )
                 .await;
                 let data = match resp_res {
-                    Ok(Ok(r)) if r.status().is_success() => {
-                        match tokio::time::timeout(Duration::from_secs(20), r.bytes()).await {
-                            Ok(Ok(b)) => b.to_vec(),
-                            Ok(Err(e)) => {
-                                last_err = format_error_chain(&e);
-                                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
-                                continue;
-                            }
-                            Err(_) => {
-                                last_err = "读取 DASH 分片超时".to_string();
+                    Ok((r, _)) if r.status().is_success() => {
+                        match read_bounded_bytes(r, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 分片").await
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                last_err = e;
+                                if last_err.contains("超过安全上限") {
+                                    break;
+                                }
                                 tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
                                 continue;
                             }
                         }
                     }
-                    Ok(Ok(r)) => {
+                    Ok((r, _)) => {
                         last_err = format!("DASH 分片 #{} 返回 HTTP {}", idx + 1, r.status());
                         if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::GONE {
                             break;
@@ -1068,13 +1092,11 @@ async fn download_segmented_dash_track(
                         tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
                         continue;
                     }
-                    Ok(Err(e)) => {
-                        last_err = format_error_chain(&e);
-                        tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
-                        continue;
-                    }
-                    Err(_) => {
-                        last_err = format!("DASH 分片 #{} 连接超时", idx + 1);
+                    Err(e) => {
+                        last_err = e;
+                        if last_err.starts_with("安全拦截") {
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -1150,7 +1172,9 @@ pub async fn run_dash_download(
     snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<DownloadOutcome, String> {
-    let mut client = build_http_client(&cfg)?;
+    let mut client = build_media_http_client(&cfg)?;
+    let using_proxy = resolve_proxy_url(&cfg).is_some();
+    let manifest_anchor_url = req.url.clone();
     let started_at = Instant::now();
     let ua = req
         .user_agent
@@ -1166,24 +1190,26 @@ pub async fn run_dash_download(
         snap.protocol = Some("DASH 解析中".to_string());
     }
 
-    let hdrs = build_headers(
+    let (xml, final_url, proto_label) = fetch_mpd_text(
+        &mut client,
+        &cfg,
+        &manifest_anchor_url,
+        &req.url,
         &ua,
         req.referer.as_deref(),
         req.cookie.as_deref(),
         &req.extra_headers,
-        None,
-    );
-    let (xml, final_url, proto_label) = fetch_mpd_text(&mut client, &cfg, &req.url, hdrs)
-        .await
-        .map_err(|e| {
-            let msg = format!("拉取 DASH MPD 清单失败: {}", e);
-            let mut snap = lock_or_recover(&snapshot_lock);
-            snap.status = TaskStatus::Failed;
-            snap.error = Some(msg.clone());
-            msg
-        })?;
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("拉取 DASH MPD 清单失败: {}", e);
+        let mut snap = lock_or_recover(&snapshot_lock);
+        snap.status = TaskStatus::Failed;
+        snap.error = Some(msg.clone());
+        msg
+    })?;
 
-    let parsed = parse_mpd(&final_url, &xml).map_err(|e| {
+    let parsed = parse_mpd(&manifest_anchor_url, &final_url, &xml).map_err(|e| {
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Failed;
         snap.error = Some(e.clone());
@@ -1223,6 +1249,20 @@ pub async fn run_dash_download(
                 ..
             }),
         ) => {
+            validate_media_subresource_url_async(&manifest_anchor_url, v_url, using_proxy).await?;
+            validate_media_subresource_url_async(&manifest_anchor_url, a_url, using_proxy).await?;
+            let (v_ck, v_extra) = scope_media_credentials(
+                &manifest_anchor_url,
+                v_url,
+                req.cookie.as_deref(),
+                &req.extra_headers,
+            );
+            let (a_ck, a_extra) = scope_media_credentials(
+                &manifest_anchor_url,
+                a_url,
+                v_ck,
+                &v_extra,
+            );
             append_log(&format!(
                 "[{}] DASH SingleFile dual-track ({} + {}) -> run_dual_av_download",
                 task_id, v_url, a_url
@@ -1230,6 +1270,8 @@ pub async fn run_dash_download(
             let mut sub_req = req.clone();
             sub_req.url = v_url.clone();
             sub_req.audio_url = None;
+            sub_req.cookie = a_ck.map(|s| s.to_string());
+            sub_req.extra_headers = a_extra;
             sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, false));
             return run_dual_av_download(task_id, sub_req, a_url.clone(), cfg, snapshot_lock, ctrl_rx).await;
         }
@@ -1240,8 +1282,17 @@ pub async fn run_dash_download(
             }),
             None,
         ) => {
+            validate_media_subresource_url_async(&manifest_anchor_url, v_url, using_proxy).await?;
+            let (ck, extra) = scope_media_credentials(
+                &manifest_anchor_url,
+                v_url,
+                req.cookie.as_deref(),
+                &req.extra_headers,
+            );
             let mut sub_req = req.clone();
             sub_req.url = v_url.clone();
+            sub_req.cookie = ck.map(|s| s.to_string());
+            sub_req.extra_headers = extra;
             sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, false));
             return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, None).await;
         }
@@ -1252,8 +1303,17 @@ pub async fn run_dash_download(
                 ..
             }),
         ) => {
+            validate_media_subresource_url_async(&manifest_anchor_url, a_url, using_proxy).await?;
+            let (ck, extra) = scope_media_credentials(
+                &manifest_anchor_url,
+                a_url,
+                req.cookie.as_deref(),
+                &req.extra_headers,
+            );
             let mut sub_req = req.clone();
             sub_req.url = a_url.clone();
+            sub_req.cookie = ck.map(|s| s.to_string());
+            sub_req.extra_headers = extra;
             sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, true));
             return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, None).await;
         }
@@ -1362,6 +1422,8 @@ pub async fn run_dash_download(
             }) => {
                 download_segmented_dash_track(
                     client_arc.clone(),
+                    using_proxy,
+                    &manifest_anchor_url,
                     init_url,
                     segments,
                     &work_dir,
@@ -1385,6 +1447,8 @@ pub async fn run_dash_download(
             }) => {
                 download_segmented_dash_track(
                     client_arc.clone(),
+                    using_proxy,
+                    &manifest_anchor_url,
                     None,
                     vec![DashSegment { url, byte_range: None }],
                     &work_dir,
@@ -1414,6 +1478,8 @@ pub async fn run_dash_download(
             }) => {
                 download_segmented_dash_track(
                     client_arc.clone(),
+                    using_proxy,
+                    &manifest_anchor_url,
                     init_url,
                     segments,
                     &work_dir,
@@ -1437,6 +1503,8 @@ pub async fn run_dash_download(
             }) => {
                 download_segmented_dash_track(
                     client_arc.clone(),
+                    using_proxy,
+                    &manifest_anchor_url,
                     None,
                     vec![DashSegment { url, byte_range: None }],
                     &work_dir,
@@ -1651,7 +1719,12 @@ mod tests {
           </Period>
         </MPD>"#;
 
-        let parsed = parse_mpd("https://cdn.example.com/dash/stream.mpd", mpd_xml).unwrap();
+        let parsed = parse_mpd(
+            "https://cdn.example.com/dash/stream.mpd",
+            "https://cdn.example.com/dash/stream.mpd",
+            mpd_xml,
+        )
+        .unwrap();
         assert!(!parsed.drm_protected);
         assert_eq!(parsed.video_tracks.len(), 2);
         assert_eq!(parsed.video_tracks[0].id, "1080p");
@@ -1669,7 +1742,12 @@ mod tests {
 
         // DRM detection check
         let drm_xml = r#"<MPD mediaPresentationDuration="PT10S"><Period><AdaptationSet mimeType="video/mp4"><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/><Representation id="v1" bandwidth="1000"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
-        let drm_parsed = parse_mpd("https://cdn.example.com/drm.mpd", drm_xml).unwrap();
+        let drm_parsed = parse_mpd(
+            "https://cdn.example.com/drm.mpd",
+            "https://cdn.example.com/drm.mpd",
+            drm_xml,
+        )
+        .unwrap();
         assert!(drm_parsed.drm_protected);
     }
 
@@ -1828,5 +1906,39 @@ mod tests {
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_dash_ssrf_xml_depth_and_segment_limit_rejected() {
+        // 1. Public MPD referencing cloud metadata via BaseURL -> SSRF blocked
+        let ssrf_mpd = r#"<MPD mediaPresentationDuration="PT4S"><BaseURL>http://169.254.169.254/latest/</BaseURL><Period><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000"><BaseURL>meta-data</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+        let err = parse_mpd(
+            "https://public.example.com/video.mpd",
+            "https://public.example.com/video.mpd",
+            ssrf_mpd,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("安全拦截"), "unexpected err: {}", err);
+
+        // 2. Multiple <S> elements exceeding global 20,000 segment cap -> rejected
+        let bomb_mpd = r#"<MPD mediaPresentationDuration="PT100000S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" media="seg_$Number$.m4s"><SegmentTimeline><S t="0" d="1" r="15000"/><S d="1" r="15000"/></SegmentTimeline></SegmentTemplate><Representation id="v1" bandwidth="1000"/></AdaptationSet></Period></MPD>"#;
+        let bomb_err = parse_mpd(
+            "https://public.example.com/bomb.mpd",
+            "https://public.example.com/bomb.mpd",
+            bomb_mpd,
+        )
+        .unwrap_err();
+        assert!(bomb_err.contains("超过安全上限"), "unexpected err: {}", bomb_err);
+
+        // 3. Deeply nested XML (> 64 levels) -> rejected
+        let mut deep_xml = String::new();
+        for _ in 0..80 {
+            deep_xml.push_str("<a>");
+        }
+        for _ in 0..80 {
+            deep_xml.push_str("</a>");
+        }
+        let depth_err = parse_xml_document(&deep_xml).unwrap_err();
+        assert!(depth_err.contains("超过安全上限"), "unexpected err: {}", depth_err);
     }
 }

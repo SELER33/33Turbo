@@ -99,9 +99,14 @@
     }
   }
 
+  let lastInterceptUrl = "";
+  let lastInterceptAt = 0;
+
   document.addEventListener(
     "click",
     (e) => {
+      // Security: ignore synthetic script-dispatched clicks (e.g. malicious page calling a.click())
+      if (!e.isTrusted) return;
       if (!cfg.enabled || !cfg.preClickIntercept) return;
       if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) {
         return;
@@ -117,6 +122,15 @@
       }
 
       if (!isHighConfidenceDownloadLink(a, url)) return;
+
+      const now = Date.now();
+      if (url.href === lastInterceptUrl && now - lastInterceptAt < 500) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      lastInterceptUrl = url.href;
+      lastInterceptAt = now;
 
       e.preventDefault();
       e.stopPropagation();

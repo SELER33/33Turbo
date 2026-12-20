@@ -1059,11 +1059,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         sendResponse({ ok: true, task });
       } else if (msg.type === "PRE_INTERCEPT_CLICK") {
         // Zero-consumption pre-click takeover from content.js for static direct file links
-        const url = msg.url;
+        const url = typeof msg.url === "string" ? msg.url.trim() : "";
+        const validSenderTab = !!(sender && sender.tab && typeof sender.tab.id === "number" && sender.tab.id >= 0);
+        const validScheme = url.startsWith("http://") || url.startsWith("https://");
         if (
+          !validSenderTab ||
+          !validScheme ||
           !settings.enabled ||
           settings.preClickIntercept === false ||
-          !url ||
           isLocalhostUrl(url) ||
           isBlacklisted(url, msg.referer, settings.blacklistDomains) ||
           isExcludedExtension(url, msg.filename, settings.excludeExtensions)
