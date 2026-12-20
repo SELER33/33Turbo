@@ -885,7 +885,7 @@ fn spawn_windows_shutdown_listener(_manager: DownloadManager) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_host::DEFAULT_EXTENSION_ID;
+    use crate::native_host::{DEFAULT_EXTENSION_ID, EDGE_STORE_EXTENSION_ID};
     use crate::security::is_dangerous_executable_path;
     use std::fs;
 
@@ -1001,22 +1001,24 @@ mod tests {
             .unwrap();
         assert_eq!(r_rebind.status(), StatusCode::FORBIDDEN);
 
-        // 5. Exact TurboDL extension Origin + valid token -> 200 OK with exact ACAO header
-        let exact_origin = format!("chrome-extension://{}", DEFAULT_EXTENSION_ID);
-        let r_ok = client
-            .get(format!("http://{}/api/health", addr))
-            .header(header::ORIGIN, &exact_origin)
-            .header(header::AUTHORIZATION, format!("Bearer {}", token))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_ok.status(), StatusCode::OK);
-        assert_eq!(
-            r_ok.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some(exact_origin.as_str())
-        );
+        // 5. Exact TurboDL extension Origins (local dev + official Edge Add-ons Store) + valid token -> 200 OK
+        for trusted_id in [DEFAULT_EXTENSION_ID, EDGE_STORE_EXTENSION_ID] {
+            let exact_origin = format!("chrome-extension://{}", trusted_id);
+            let r_ok = client
+                .get(format!("http://{}/api/health", addr))
+                .header(header::ORIGIN, &exact_origin)
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_ok.status(), StatusCode::OK);
+            assert_eq!(
+                r_ok.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(exact_origin.as_str())
+            );
+        }
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp);

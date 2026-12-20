@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use url::{Host, Url};
 
-use crate::native_host::DEFAULT_EXTENSION_ID;
+use crate::native_host::TRUSTED_EXTENSION_IDS;
 
 /// Acquire a Mutex without panicking if a worker previously poisoned it.
 pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,8 +85,9 @@ pub fn is_valid_loopback_host(host: &str, port: u16) -> bool {
 /// Strictly validate browser `Origin` header via exact equality (no `starts_with` prefix bypass).
 pub fn is_allowed_extension_origin(origin: &str) -> bool {
     let o = origin.trim();
-    o == format!("chrome-extension://{}", DEFAULT_EXTENSION_ID)
-        || o == format!("extension://{}", DEFAULT_EXTENSION_ID)
+    TRUSTED_EXTENSION_IDS.iter().any(|id| {
+        o == format!("chrome-extension://{}", id) || o == format!("extension://{}", id)
+    })
 }
 
 /// Normalize a path lexically without requiring it to exist yet; rejects `..` traversal components.

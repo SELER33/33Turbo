@@ -15,7 +15,7 @@ use downloader::{
     run_download, ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot,
 };
 use manager::DownloadManager;
-use native_host::DEFAULT_EXTENSION_ID;
+use native_host::TRUSTED_EXTENSION_IDS;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -109,9 +109,11 @@ fn main() {
     // Detect Chrome / Edge Native Messaging launch BEFORE clap argument parsing:
     // Chrome/Edge passes `chrome-extension://<id>/` (and on Windows `--parent-window=<hwnd>`) as args.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let is_native_host = raw_args
-        .iter()
-        .any(|a| a.starts_with("chrome-extension://") || a == "--native-host");
+    let is_native_host = raw_args.iter().any(|a| {
+        a.starts_with("chrome-extension://")
+            || a.starts_with("extension://")
+            || a == "--native-host"
+    });
     if is_native_host {
         native_host::run_native_host();
         return;
@@ -178,8 +180,10 @@ fn main() {
             }
         },
         Some(Commands::RegisterHost { mut extension_id }) => {
-            if !extension_id.iter().any(|id| id == DEFAULT_EXTENSION_ID) {
-                extension_id.insert(0, DEFAULT_EXTENSION_ID.to_string());
+            for &trusted in TRUSTED_EXTENSION_IDS.iter().rev() {
+                if !extension_id.iter().any(|id| id == trusted) {
+                    extension_id.insert(0, trusted.to_string());
+                }
             }
             match native_host::register_native_host(&extension_id) {
                 Ok(manifest_path) => {

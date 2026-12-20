@@ -9,7 +9,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const NATIVE_HOST_NAME: &str = "com.turbodl.host";
+/// Fixed extension ID for local unpacked/dev builds (`extension/manifest.json` key).
 pub const DEFAULT_EXTENSION_ID: &str = "cghnhbiljhkniglhaiclbjklnoaanbbe";
+/// Official Microsoft Edge Add-ons Store CRX ID.
+pub const EDGE_STORE_EXTENSION_ID: &str = "ndcbccmmfbdhhapbgaknnmkjhhckgion";
+/// All trusted TurboDL browser extension IDs allowed for Native Messaging & local API Origin.
+pub const TRUSTED_EXTENSION_IDS: &[&str] = &[DEFAULT_EXTENSION_ID, EDGE_STORE_EXTENSION_ID];
 
 #[derive(Debug, Deserialize)]
 struct NativeRequest {

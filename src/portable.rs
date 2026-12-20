@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::native_host::{
-    register_native_host, send_local_shutdown, spawn_detached_engine, DEFAULT_EXTENSION_ID,
-    NATIVE_HOST_NAME,
+    register_native_host, send_local_shutdown, spawn_detached_engine, NATIVE_HOST_NAME,
+    TRUSTED_EXTENSION_IDS,
 };
 use crate::security;
 use std::fs;
@@ -120,7 +120,11 @@ pub fn perform_portable_install(port_override: Option<u16>) -> Result<InstallOut
     let already_installed_here = ext_dir.join("manifest.json").exists();
 
     extract_extension_to(&ext_dir)?;
-    let manifest_path = register_native_host(&[DEFAULT_EXTENSION_ID.to_string()])?;
+    let trusted_ids: Vec<String> = TRUSTED_EXTENSION_IDS
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    let manifest_path = register_native_host(&trusted_ids)?;
 
     let mut running = is_port_listening(port);
     if !running {
