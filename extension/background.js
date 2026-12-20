@@ -881,7 +881,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     chrome.contextMenus.removeAll(() => {
       chrome.contextMenus.create({
         id: "turbo-dl-link",
-        title: "使用 33Turbo 多线程高速下载",
+        title: (chrome.i18n && chrome.i18n.getMessage("ctxDownload")) || "使用 33Turbo 多线程高速下载",
         contexts: ["link"]
       });
     });

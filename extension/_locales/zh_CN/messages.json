@@ -1,0 +1,18 @@
+{
+  "extName": {
+    "message": "33Turbo · Rust 多线程高速下载器",
+    "description": "Extension display name in Simplified Chinese"
+  },
+  "extDesc": {
+    "message": "配合本地 Rust 多线程引擎（33Turbo.exe）实现真多连接高速下载、跨重启断点续传与 HLS/DASH 视频无损合流。",
+    "description": "Extension short description in Simplified Chinese"
+  },
+  "extTitle": {
+    "message": "33Turbo 高速下载器",
+    "description": "Toolbar button tooltip in Simplified Chinese"
+  },
+  "ctxDownload": {
+    "message": "使用 33Turbo 多线程高速下载",
+    "description": "Context menu item title in Simplified Chinese"
+  }
+}

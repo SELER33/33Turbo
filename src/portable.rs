@@ -51,6 +51,14 @@ const EMBEDDED_EXTENSION_FILES: &[EmbeddedAsset] = &[
         rel_path: "icons/icon-128.png",
         bytes: include_bytes!("../extension/icons/icon-128.png"),
     },
+    EmbeddedAsset {
+        rel_path: "_locales/en/messages.json",
+        bytes: include_bytes!("../extension/_locales/en/messages.json"),
+    },
+    EmbeddedAsset {
+        rel_path: "_locales/zh_CN/messages.json",
+        bytes: include_bytes!("../extension/_locales/zh_CN/messages.json"),
+    },
 ];
 
 pub struct InstallOutcome {

@@ -1,0 +1,18 @@
+{
+  "extName": {
+    "message": "33Turbo · Rust Multi-Thread Downloader",
+    "description": "Extension display name in English"
+  },
+  "extDesc": {
+    "message": "High-speed multi-connection Rust download manager companion (33Turbo.exe) with persistent resume and native HLS/DASH MP4 muxing.",
+    "description": "Extension short description in English"
+  },
+  "extTitle": {
+    "message": "33Turbo Downloader",
+    "description": "Toolbar button tooltip in English"
+  },
+  "ctxDownload": {
+    "message": "Download with 33Turbo (Multi-Thread)",
+    "description": "Context menu item title in English"
+  }
+}
