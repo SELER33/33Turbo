@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::downloader::{inspect_hls_playlist, DownloadRequest, DEFAULT_HANDOVER_MAX_BYTES};
+use crate::downloader::{
+    inspect_dash_mpd, inspect_hls_playlist, DownloadRequest, DEFAULT_HANDOVER_MAX_BYTES,
+};
 use crate::manager::DownloadManager;
 use crate::security::{
     constant_time_eq, is_allowed_extension_origin, is_valid_loopback_host, remove_session_token,
@@ -46,6 +48,7 @@ pub struct CreateTaskPayload {
     pub url: String,
     pub original_url: Option<String>,
     pub audio_url: Option<String>,
+    pub variant_id: Option<String>,
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub threads: Option<usize>,
@@ -121,6 +124,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/speedtest/start", post(speedtest_start_handler))
         .route("/api/speedtest/stop", post(speedtest_stop_handler))
         .route("/api/hls/inspect", post(hls_inspect_handler))
+        .route("/api/dash/inspect", post(dash_inspect_handler))
         .route("/api/tasks", get(list_tasks_handler).post(create_task_handler))
         .route("/api/tasks/batch", post(create_tasks_batch_handler))
         .route("/api/tasks/clear", post(clear_inactive_handler))
@@ -367,6 +371,7 @@ async fn create_task_handler(
         url,
         original_url: payload.original_url.filter(|s| !s.trim().is_empty()),
         audio_url: payload.audio_url.filter(|s| !s.trim().is_empty()),
+        variant_id: payload.variant_id.filter(|s| !s.trim().is_empty()),
         filename: payload.filename.filter(|s| !s.trim().is_empty()),
         save_dir,
         max_threads: payload.threads.unwrap_or(cfg.default_threads).clamp(1, 64),
@@ -415,6 +420,7 @@ async fn create_tasks_batch_handler(
                 url: u,
                 original_url: None,
                 audio_url: None,
+                variant_id: None,
                 filename: None,
                 save_dir: save_dir.clone(),
                 max_threads: threads,
@@ -666,6 +672,37 @@ async fn hls_inspect_handler(
     let cfg = st.manager.get_config();
     let extra = payload.extra_headers.unwrap_or_default();
     match inspect_hls_playlist(
+        &cfg,
+        url,
+        payload.user_agent.as_deref(),
+        payload.referer.as_deref(),
+        payload.cookie.as_deref(),
+        &extra,
+    )
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn dash_inspect_handler(
+    State(st): State<ServerState>,
+    Json(payload): Json<HlsInspectPayload>,
+) -> Response {
+    let url = payload.url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "仅支持 http:// 或 https:// MPD 链接".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    let cfg = st.manager.get_config();
+    let extra = payload.extra_headers.unwrap_or_default();
+    match inspect_dash_mpd(
         &cfg,
         url,
         payload.user_agent.as_deref(),

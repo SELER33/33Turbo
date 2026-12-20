@@ -1,4 +1,5 @@
 mod client;
+mod dash;
 mod dual;
 mod hls;
 mod mp4mux;
@@ -12,6 +13,7 @@ pub use client::{
     build_http2_client, build_http_client, is_presigned_url_expired, probe_replacement_url,
     should_use_browser_handover,
 };
+pub use dash::{inspect_dash_mpd, is_dash_url, run_dash_download};
 pub use hls::{inspect_hls_playlist, is_hls_url, run_hls_download};
 pub use storage::{
     apply_crash_rollback, check_disk_space, checkpoint_file_path,
@@ -81,6 +83,9 @@ pub async fn run_download(
             ctrl_rx,
         )
         .await;
+    }
+    if is_dash_url(&req.url) {
+        return run_dash_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
     }
     if is_hls_url(&req.url) {
         return run_hls_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;

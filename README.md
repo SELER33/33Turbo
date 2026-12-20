@@ -37,9 +37,10 @@
   - **点击直链前置拦截**：对页面上明确的大文件直链（`.zip`/`.7z`/`.iso`/`.exe` 等）在浏览器发出首包前直接接管，避免一次性直链被二次消耗；
   - **先校验、后取消、失败无缝交还**：接管动态下载时先暂停浏览器下载，确认引擎首包 `200`/`206` 正常后再取消；一旦遇到强反爬 403 或一次性令牌失效，自动恢复浏览器原生下载；
   - **主面板一键拉黑当前站点**：无需记任何快捷键，打开弹窗点击 **「🚫 此网站不接管」** 即可将当前站点加入黑名单，并支持自定义排除后缀（默认排除 `.torrent`/`.html`/`.m3u8`）。
-- **网页音视频嗅探 + 纯 Rust 原生 HLS (`.m3u8`) 与 Bilibili 双轨有声 MP4 引擎（零 FFmpeg 依赖）**：
-  - 播放网页视频/音频时自动捕获 `.m3u8` 流、Bilibili DASH 音视频双轨（含 `4K`/`1080P`/`720P` 多清晰度）与直链音视频，状态持久化至 `chrome.storage.session` 不受 MV3 休眠影响，在弹窗 **「🎬 本页媒体」** 一键下载；
-  - 纯 Rust 原生解析 HLS Master/Media 清单、`AES-128-CBC` 解密并无损输出 `.ts`/`.mp4`；对 Bilibili 音视频分离 `.m4s` 流支持多线程双轨并发拉取，并内置**纯 Rust ISO-BMFF fMP4 双轨混流器**（检测到本机 `ffmpeg` 时优先无损封装，未装 FFmpeg 时零依赖原生合成可播放的有声 `.mp4`）。
+- **网页音视频嗅探 + 纯 Rust 原生 HLS (`.m3u8`) / MPEG-DASH (`.mpd`) / Bilibili 有声 MP4 引擎（零 FFmpeg 依赖）**：
+  - 播放网页视频/音频时自动捕获 `.m3u8`、通用 `.mpd` (MPEG-DASH)、Bilibili DASH 音视频双轨与直链音视频，状态持久化至 `chrome.storage.session` 不受 MV3 休眠影响，在弹窗 **「🎬 本页媒体」** 一键下载或点 **「选画质」**；
+  - 纯 Rust 原生解析 **HLS Master/Media**（含 `#EXT-X-MEDIA:TYPE=AUDIO` 分离音轨自动合流、`AES-128-CBC` 解密）与 **MPEG-DASH `.mpd`**（覆盖 `SegmentBase` / `SegmentTemplate` `$Number$`/`$Time$`/`SegmentTimeline` / `SegmentList` 与 DRM 识别）；
+  - 内置**纯 Rust ISO-BMFF fMP4 双轨无损混流器**（检测到本机 `ffmpeg` 时优先 `-c copy -movflags +faststart`，未装 FFmpeg 时零依赖原生合成标准可播放的有声 `.mp4`）。
 
 ---
 
@@ -118,7 +119,8 @@ turbo-dl/
 │   ├── security.rs                # Bearer Token、常量时间校验、Host/Origin 防护、路径护栏与锁恢复
 │   ├── downloader/
 │   │   ├── mod.rs                 # 核心调度主循环（40% 窃取、断点定时落盘、H2 自动切换、HLS 路由）
-│   │   ├── hls.rs                 # 纯 Rust 原生 HLS (M3U8) 引擎（多画质解析、AES-128 解密、无损合成）
+│   │   ├── hls.rs                 # 纯 Rust 原生 HLS (M3U8) 引擎（含分离音轨合流、AES-128 解密）
+│   │   ├── dash.rs                # 纯 Rust 原生 MPEG-DASH (MPD) 解析与双轨并发合流引擎
 │   │   ├── dual.rs                # 音视频双轨并发高速下载与进度聚合调度
 │   │   ├── mp4mux.rs              # 纯 Rust ISO-BMFF fMP4 双轨无损混流器（零依赖合成有声 MP4）
 │   │   ├── types.rs               # 请求、进度快照、断点、分片与限速器定义

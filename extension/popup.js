@@ -236,39 +236,50 @@ function renderMediaList() {
       const sizeTxt =
         m.size > 0
           ? (m.kind === "av-mp4" ? `约 ${fmtBytes(m.size)} · 音视频自动合成` : fmtBytes(m.size))
-          : m.kind === "hls"
-            ? "流媒体 (M3U8)"
-            : m.kind === "av-mp4"
-              ? "音视频双轨合成 MP4"
-              : "未知大小";
+          : m.kind === "dash"
+            ? "MPEG-DASH (.mpd) · 自动合流 MP4"
+            : m.kind === "hls"
+              ? "流媒体 (M3U8)"
+              : m.kind === "av-mp4"
+                ? "音视频双轨合成 MP4"
+                : "未知大小";
       const displayName =
         m.kind === "av-mp4"
           ? (m.filename || activeTabTitle || "video.mp4")
-          : m.kind === "hls" && activeTabTitle
+          : (m.kind === "hls" || m.kind === "dash") && activeTabTitle
             ? `${activeTabTitle}`
             : m.filename;
       const insp = hlsInspectCache.get(m.url);
       let inspectHtml = "";
       if (insp) {
         if (insp.loading) {
-          inspectHtml = `<div class="hls-variants"><span class="muted-small">正在解析 M3U8 清晰度列表...</span></div>`;
+          inspectHtml = `<div class="hls-variants"><span class="muted-small">正在解析 ${m.kind === "dash" ? "MPD" : "M3U8"} 清晰度列表...</span></div>`;
         } else if (insp.error) {
           inspectHtml = `<div class="task-err">${esc(insp.error)}</div>`;
         } else if (insp.info) {
           const info = insp.info;
-          if (info.is_master && info.variants && info.variants.length) {
+          if (info.drm_protected) {
+            inspectHtml = `<div class="task-err">检测到 DRM 版权加密（Widevine/PlayReady），不支持绕过下载</div>`;
+          } else if (m.kind === "dash" && info.variants && info.variants.length) {
+            const dur = fmtDuration(info.total_duration_secs);
+            const audioTxt = info.has_audio ? " · 含音轨自动合流 MP4" : "";
+            inspectHtml = `<div class="hls-variants"><div class="muted-small" style="width:100%">${dur ? "时长 " + dur : "MPEG-DASH"}${audioTxt}</div>${info.variants
+              .map(
+                (v, vi) =>
+                  `<button class="variant-chip" data-mact="dl-dash-variant" data-idx="${idx}" data-vidx="${vi}">⬇ ${esc(v.label)}</button>`
+              )
+              .join("")}</div>`;
+          } else if (info.is_master && info.variants && info.variants.length) {
             inspectHtml = `<div class="hls-variants">${info.variants
               .map(
                 (v, vi) =>
                   `<button class="variant-chip" data-mact="dl-variant" data-idx="${idx}" data-vidx="${vi}">⬇ ${esc(v.label)}</button>`
               )
               .join("")}</div>`;
-          } else if (info.drm_protected) {
-            inspectHtml = `<div class="task-err">检测到 DRM 版权加密，暂不支持下载</div>`;
           } else {
             const dur = fmtDuration(info.total_duration_secs);
             const enc = info.encrypted ? " · AES-128 自动解密" : "";
-            inspectHtml = `<div class="hls-variants"><span class="muted-small">共 ${info.segment_count} 片${dur ? " · " + dur : ""} · 输出 .${esc(info.suggested_ext)}${enc}</span></div>`;
+            inspectHtml = `<div class="hls-variants"><span class="muted-small">共 ${info.segment_count} 片${dur ? " · " + dur : ""} · 输出 .${esc(info.suggested_ext || "mp4")}${enc}</span></div>`;
           }
         }
       }
@@ -281,8 +292,8 @@ function renderMediaList() {
               <span class="task-name" title="${esc(m.url)}">${esc(displayName)}</span>
             </div>
             <div class="actions">
-              ${m.kind === "hls" ? `<button class="btn-mini" data-mact="inspect" data-idx="${idx}">选画质</button>` : ""}
-              <button class="btn-mini primary" data-mact="download" data-idx="${idx}">${m.kind === "av-mp4" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
+              ${m.kind === "hls" || m.kind === "dash" ? `<button class="btn-mini" data-mact="inspect" data-idx="${idx}">选画质</button>` : ""}
+              <button class="btn-mini primary" data-mact="download" data-idx="${idx}">${m.kind === "av-mp4" || m.kind === "dash" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
             </div>
           </div>
           <div class="task-meta" style="margin-top:5px">
@@ -526,11 +537,13 @@ async function refresh() {
         const protoBadge =
           t.protocol === "HTTP/2"
             ? `<span class="proto-tag" title="已自动回退至 HTTP/2">H2</span>`
-            : t.protocol && t.protocol.startsWith("HLS")
-              ? `<span class="m-tag m-hls" title="${esc(t.protocol)}">HLS</span>`
-              : t.protocol && (t.protocol.startsWith("MP4") || t.protocol.includes("合流") || t.protocol.includes("合成"))
-                ? `<span class="m-tag m-av-mp4" title="${esc(t.protocol)}">${esc(t.protocol)}</span>`
-                : "";
+            : t.protocol && t.protocol.startsWith("DASH")
+              ? `<span class="m-tag m-dash" title="${esc(t.protocol)}">${esc(t.protocol)}</span>`
+              : t.protocol && t.protocol.startsWith("HLS")
+                ? `<span class="m-tag m-hls" title="${esc(t.protocol)}">HLS</span>`
+                : t.protocol && (t.protocol.startsWith("MP4") || t.protocol.includes("合流") || t.protocol.includes("合成"))
+                  ? `<span class="m-tag m-av-mp4" title="${esc(t.protocol)}">${esc(t.protocol)}</span>`
+                  : "";
         const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">已移走</span>` : "";
         const avgTxt = t.status === "finished" && t.avg_speed_bps ? `均速 ${fmtBytes(t.avg_speed_bps)}/s · ` : "";
         return `
@@ -715,7 +728,7 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
     renderMediaList();
     try {
       const resp = await sendBg({
-        type: "INSPECT_HLS",
+        type: item.kind === "dash" ? "INSPECT_DASH" : "INSPECT_HLS",
         url: item.url,
         referer: item.referer,
         extraHeaders: item.extraHeaders,
@@ -730,15 +743,28 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
   }
 
   let targetUrl = item.url;
-  let suggestedName = item.kind === "hls" && activeTabTitle ? activeTabTitle : item.filename;
+  let audioUrl = item.audioUrl || null;
+  let variantId = null;
+  let suggestedName =
+    (item.kind === "hls" || item.kind === "dash") && activeTabTitle ? activeTabTitle : item.filename;
   if (act === "dl-variant") {
     const vidx = parseInt(btn.dataset.vidx, 10);
     const insp = hlsInspectCache.get(item.url);
     const variant = insp?.info?.variants?.[vidx];
     if (!variant) return;
     targetUrl = variant.url;
+    audioUrl = variant.audio_url || null;
     if (variant.resolution && activeTabTitle) {
       suggestedName = `${activeTabTitle}_${variant.resolution}`;
+    }
+  } else if (act === "dl-dash-variant") {
+    const vidx = parseInt(btn.dataset.vidx, 10);
+    const insp = hlsInspectCache.get(item.url);
+    const variant = insp?.info?.variants?.[vidx];
+    if (!variant) return;
+    variantId = variant.id;
+    if (variant.height && activeTabTitle) {
+      suggestedName = `${activeTabTitle}_${variant.height}P.mp4`;
     }
   }
 
@@ -746,14 +772,15 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
     await sendBg({
       type: "DOWNLOAD_MEDIA",
       url: targetUrl,
-      audioUrl: item.audioUrl || null,
+      audioUrl,
+      variantId,
       filename: suggestedName,
       referer: item.referer,
       extraHeaders: item.extraHeaders,
       port: currentPort
     });
     showToast(
-      item.audioUrl
+      audioUrl || item.kind === "dash"
         ? "已开始高速下载视频+音频轨，完成后将自动无损合成为有声 MP4"
         : "已开始高速下载媒体流，可在「下载任务」查看进度"
     );

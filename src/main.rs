@@ -249,6 +249,7 @@ fn main() {
                 url,
                 original_url: None,
                 audio_url: None,
+                variant_id: None,
                 filename,
                 save_dir,
                 max_threads: threads.unwrap_or(cfg.default_threads).clamp(1, 64),

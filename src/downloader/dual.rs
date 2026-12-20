@@ -1,4 +1,5 @@
 use super::client::should_use_browser_handover;
+use super::hls::{is_hls_url, run_hls_single_track};
 use super::mp4mux::mux_av_to_mp4;
 use super::run_http_download;
 use super::storage::{
@@ -63,11 +64,15 @@ pub async fn run_dual_av_download(
     let audio_threads = (total_threads / 4).clamp(1, 8);
     let video_threads = total_threads.saturating_sub(audio_threads).max(1);
 
+    let video_is_hls = is_hls_url(&req.url);
+    let audio_is_hls = is_hls_url(&audio_url);
+
     let video_req = DownloadRequest {
         url: req.url.clone(),
         original_url: req.original_url.clone(),
         audio_url: None,
-        filename: Some("video.m4s".to_string()),
+        variant_id: None,
+        filename: Some(if video_is_hls { "video_track".to_string() } else { "video.m4s".to_string() }),
         save_dir: work_dir.clone(),
         max_threads: video_threads,
         user_agent: req.user_agent.clone(),
@@ -83,7 +88,8 @@ pub async fn run_dual_av_download(
         url: audio_url,
         original_url: None,
         audio_url: None,
-        filename: Some("audio.m4s".to_string()),
+        variant_id: None,
+        filename: Some(if audio_is_hls { "audio_track".to_string() } else { "audio.m4s".to_string() }),
         save_dir: work_dir.clone(),
         max_threads: audio_threads,
         user_agent: req.user_agent.clone(),
@@ -106,22 +112,27 @@ pub async fn run_dual_av_download(
 
     let (sub_ctrl_tx, sub_ctrl_rx) = watch::channel(ControlSignal::Run);
 
-    let v_handle = tokio::spawn(run_http_download(
-        format!("{}-v", task_id),
-        video_req,
-        cfg.clone(),
-        v_snap.clone(),
-        sub_ctrl_rx.clone(),
-        None,
-    ));
-    let a_handle = tokio::spawn(run_http_download(
-        format!("{}-a", task_id),
-        audio_req,
-        cfg,
-        a_snap.clone(),
-        sub_ctrl_rx,
-        None,
-    ));
+    let v_tid = format!("{}-v", task_id);
+    let v_cfg = cfg.clone();
+    let v_snap_c = v_snap.clone();
+    let v_ctrl = sub_ctrl_rx.clone();
+    let v_handle = tokio::spawn(async move {
+        if video_is_hls {
+            run_hls_single_track(v_tid, video_req, v_cfg, v_snap_c, v_ctrl).await
+        } else {
+            run_http_download(v_tid, video_req, v_cfg, v_snap_c, v_ctrl, None).await
+        }
+    });
+
+    let a_tid = format!("{}-a", task_id);
+    let a_snap_c = a_snap.clone();
+    let a_handle = tokio::spawn(async move {
+        if audio_is_hls {
+            run_hls_single_track(a_tid, audio_req, cfg, a_snap_c, sub_ctrl_rx).await
+        } else {
+            run_http_download(a_tid, audio_req, cfg, a_snap_c, sub_ctrl_rx, None).await
+        }
+    });
 
     // Aggregate live progress & forward Cancel/Pause signals until both tracks complete
     let agg_v = v_snap.clone();

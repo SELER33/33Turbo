@@ -111,6 +111,7 @@ function inferMediaName(urlStr, fallbackKind) {
     if (last && last.length <= 120) return last;
   } catch {}
   if (fallbackKind === "hls") return "stream.m3u8";
+  if (fallbackKind === "dash") return "manifest.mpd";
   if (fallbackKind === "audio" || fallbackKind === "dash-audio") return "audio.m4s";
   return "video.mp4";
 }
@@ -162,6 +163,11 @@ function detectMediaKind(urlStr, contentType, contentLength, totalRangeSize = 0)
     ct === "audio/mpegurl"
   ) {
     return { kind: "hls", label: "HLS", size: effectiveSize };
+  }
+
+  // MPEG-DASH manifest (.mpd / application/dash+xml)
+  if (lowPath.endsWith(".mpd") || ct === "application/dash+xml") {
+    return { kind: "dash", label: "DASH", size: effectiveSize };
   }
 
   // Bilibili / DASH full-track .m4s (separated video & audio streams fetched via Range requests)
@@ -262,13 +268,13 @@ function buildDisplayMediaList(rawItems) {
   }
 
   for (const item of rawItems) {
-    if (item.kind === "hls" || item.kind === "video" || item.kind === "audio") {
+    if (item.kind === "dash" || item.kind === "hls" || item.kind === "video" || item.kind === "audio") {
       paired.push(item);
     }
   }
 
   paired.sort((a, b) => {
-    const rank = (k) => (k === "av-mp4" ? 0 : k === "hls" ? 1 : k === "video" ? 2 : 3);
+    const rank = (k) => (k === "av-mp4" ? 0 : k === "dash" ? 1 : k === "hls" ? 2 : k === "video" ? 3 : 4);
     const dr = rank(a.kind) - rank(b.kind);
     if (dr !== 0) return dr;
     return (b.size || 0) - (a.size || 0) || (b.ts || 0) - (a.ts || 0);
@@ -590,6 +596,7 @@ async function dispatchToEngine({
   url,
   originalUrl,
   audioUrl,
+  variantId,
   filename,
   referer,
   extraHeaders,
@@ -606,6 +613,7 @@ async function dispatchToEngine({
       url,
       original_url: originalUrl && originalUrl !== url ? originalUrl : null,
       audio_url: audioUrl || null,
+      variant_id: variantId || null,
       filename: filename || null,
       threads: threads || 32,
       referer: referer || null,
@@ -786,6 +794,10 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         if (details.tabId >= 0 && details.url && /\.m3u8(\?|#|$)/i.test(details.url)) {
           hydrateTabMediaStore().then(() =>
             recordDetectedMedia(details.tabId, details.url, "application/vnd.apple.mpegurl", 0, 0)
+          );
+        } else if (details.tabId >= 0 && details.url && /\.mpd(\?|#|$)/i.test(details.url)) {
+          hydrateTabMediaStore().then(() =>
+            recordDetectedMedia(details.tabId, details.url, "application/dash+xml", 0, 0)
           );
         }
       },
@@ -1001,11 +1013,12 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           schedulePersistTabMedia();
         }
         sendResponse({ ok: true });
-      } else if (msg.type === "INSPECT_HLS") {
+      } else if (msg.type === "INSPECT_HLS" || msg.type === "INSPECT_DASH") {
         const online = await ensureEngineRunning(port);
         if (!online) throw new Error("本地下载引擎未就绪");
         const cookie = await buildCookieHeader(msg.url);
-        const res = await authFetch(port, "/api/hls/inspect", {
+        const apiPath = msg.type === "INSPECT_DASH" ? "/api/dash/inspect" : "/api/hls/inspect";
+        const res = await authFetch(port, apiPath, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1028,6 +1041,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           url: msg.url,
           originalUrl: msg.url,
           audioUrl: msg.audioUrl || null,
+          variantId: msg.variantId || null,
           filename: msg.filename || null,
           referer: msg.referer || null,
           extraHeaders: msg.extraHeaders || {},
@@ -1037,7 +1051,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           handoverMaxBytes: maxBytes
         });
         notify(
-          msg.audioUrl ? "TurboDL 已开始下载并合成有声 MP4" : "TurboDL 已开始下载媒体流",
+          msg.audioUrl || /\.mpd(\?|#|$)/i.test(msg.url)
+            ? "TurboDL 已开始下载并合成有声 MP4"
+            : "TurboDL 已开始下载媒体流",
           `${task.filename}`
         );
         sendResponse({ ok: true, task });

@@ -31,6 +31,8 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 #[derive(Debug, Clone, Serialize)]
 pub struct HlsVariant {
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
     pub bandwidth: Option<u64>,
     pub resolution: Option<String>,
     pub codecs: Option<String>,
@@ -252,6 +254,52 @@ fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, String> {
 
     // 1. Check if Master Playlist (#EXT-X-STREAM-INF)
     if lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF:")) {
+        // First collect separate audio groups from `#EXT-X-MEDIA:TYPE=AUDIO,...`
+        // Priority per group: DEFAULT=YES (2) > AUTOSELECT=YES (1) > first listed (0)
+        let mut audio_groups: HashMap<String, (u8, String)> = HashMap::new();
+        for line in &lines {
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
+                let attrs = parse_attribute_list(rest);
+                let media_type = attrs
+                    .get("TYPE")
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default();
+                if media_type != "AUDIO" {
+                    continue;
+                }
+                let Some(group_id) = attrs.get("GROUP-ID").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(uri_raw) = attrs.get("URI").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Ok(resolved_audio) = resolve_hls_url(base_url, uri_raw) {
+                    let is_default = attrs
+                        .get("DEFAULT")
+                        .map(|s| s.eq_ignore_ascii_case("YES"))
+                        .unwrap_or(false);
+                    let is_auto = attrs
+                        .get("AUTOSELECT")
+                        .map(|s| s.eq_ignore_ascii_case("YES"))
+                        .unwrap_or(false);
+                    let score = if is_default {
+                        2
+                    } else if is_auto {
+                        1
+                    } else {
+                        0
+                    };
+                    let replace = audio_groups
+                        .get(group_id)
+                        .map(|(old_score, _)| score > *old_score)
+                        .unwrap_or(true);
+                    if replace {
+                        audio_groups.insert(group_id.clone(), (score, resolved_audio));
+                    }
+                }
+            }
+        }
+
         let mut variants = Vec::new();
         let mut i = 0;
         while i < lines.len() {
@@ -265,6 +313,10 @@ fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, String> {
                 let resolution = attrs.get("RESOLUTION").cloned();
                 let codecs = attrs.get("CODECS").cloned();
                 let name = attrs.get("NAME").cloned();
+                let audio_url = attrs
+                    .get("AUDIO")
+                    .and_then(|gid| audio_groups.get(gid))
+                    .map(|(_, u)| u.clone());
                 // Next non-empty non-comment line is the variant URI
                 let mut j = i + 1;
                 while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
@@ -275,7 +327,7 @@ fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, String> {
                         let bw_txt = bandwidth
                             .map(|b| format!("{:.1} Mbps", b as f64 / 1_000_000.0))
                             .unwrap_or_default();
-                        let label = match (&resolution, &name, bw_txt.is_empty()) {
+                        let mut label = match (&resolution, &name, bw_txt.is_empty()) {
                             (Some(res), _, false) => format!("{} · {}", res, bw_txt),
                             (Some(res), _, true) => res.clone(),
                             (None, Some(n), false) => format!("{} · {}", n, bw_txt),
@@ -283,8 +335,12 @@ fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, String> {
                             (None, None, false) => bw_txt,
                             (None, None, true) => format!("流 #{}", variants.len() + 1),
                         };
+                        if audio_url.is_some() {
+                            label.push_str(" · 合流 MP4");
+                        }
                         variants.push(HlsVariant {
                             url: resolved,
+                            audio_url,
                             bandwidth,
                             resolution,
                             codecs,
@@ -543,6 +599,52 @@ fn summarize_hls_segment_views(states: &[SegmentState]) -> Vec<SegmentView> {
 /// - Natively decrypts `METHOD=AES-128` (explicit or sequence IV)
 /// - Losslessly assembles MPEG-TS (`.ts`) or fMP4 (`.mp4`) without external FFmpeg!
 pub async fn run_hls_download(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+) -> Result<DownloadOutcome, String> {
+    // Pre-check if Master Playlist specifies a separate `#EXT-X-MEDIA:TYPE=AUDIO` track;
+    // if so, route directly to `dual::run_dual_av_download` (no recursion cycle!).
+    if let Ok(info) = inspect_hls_playlist(
+        &cfg,
+        &req.url,
+        req.user_agent.as_deref(),
+        req.referer.as_deref(),
+        req.cookie.as_deref(),
+        &req.extra_headers,
+    )
+    .await
+    {
+        if info.is_master {
+            if let Some(best) = info.variants.first() {
+                if let Some(ref sep_audio) = best.audio_url {
+                    append_log(&format!(
+                        "[{}] HLS Master Playlist has separate audio track ({} + {}); routing to dual-track MP4 mux",
+                        task_id, best.url, sep_audio
+                    ));
+                    let mut video_req = req.clone();
+                    video_req.url = best.url.clone();
+                    video_req.audio_url = None;
+                    return super::dual::run_dual_av_download(
+                        task_id,
+                        video_req,
+                        sep_audio.clone(),
+                        cfg,
+                        snapshot_lock,
+                        ctrl_rx,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    run_hls_single_track(task_id, req, cfg, snapshot_lock, ctrl_rx).await
+}
+
+/// Non-recursive single-track HLS download used both directly and by `dual.rs` when muxing separated HLS video + audio tracks.
+pub(super) async fn run_hls_single_track(
     task_id: String,
     req: DownloadRequest,
     cfg: AppConfig,
@@ -1249,6 +1351,7 @@ mod tests {
             url: format!("http://{}/master.m3u8", addr),
             original_url: None,
             audio_url: None,
+            variant_id: None,
             filename: Some("demo_video".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 4,
@@ -1275,5 +1378,31 @@ mod tests {
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_parse_hls_master_with_separate_audio_group() {
+        let master = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",AUTOSELECT=YES,URI=\"audio/en.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Chinese\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/zh.m3u8\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1920x1080,AUDIO=\"aac\"\n",
+            "video/1080p.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,AUDIO=\"aac\"\n",
+            "video/720p.m3u8\n",
+        );
+        let p = parse_m3u8("https://media.example.com/hls/master.m3u8", master).unwrap();
+        match p {
+            ParsedPlaylist::Master { variants } => {
+                assert_eq!(variants.len(), 2);
+                assert_eq!(variants[0].url, "https://media.example.com/hls/video/1080p.m3u8");
+                assert_eq!(
+                    variants[0].audio_url.as_deref(),
+                    Some("https://media.example.com/hls/audio/zh.m3u8")
+                );
+                assert!(variants[0].label.contains("合流 MP4"));
+            }
+            _ => panic!("expected master playlist"),
+        }
     }
 }
