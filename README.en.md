@@ -1,10 +1,10 @@
-# ⚡ TurboDL
+# ⚡ 33Turbo
 
 **English** | [简体中文](README.md)
 
-A **single-file portable Windows download manager** that fuses a **Rust high-speed multi-connection HTTP/1.1 + HTTP/2 engine** with an embedded **Chrome / Edge MV3 browser extension** (~**3.6 MB** standalone `Turbo-DL.exe`, zero runtime dependencies, zero console window).
+A **single-file portable Windows download manager** that fuses a **Rust high-speed multi-connection HTTP/1.1 + HTTP/2 engine** with an embedded **Chrome / Edge MV3 browser extension** (~**3.6 MB** standalone `33Turbo.exe`, zero runtime dependencies, zero console window).
 
-Designed to solve slow single-stream browser downloads on GitHub Releases, large AI model weights, and high-latency/lossy networks, TurboDL implements an enhanced PCL2 `ModNet`-style dynamic work-stealing scheduler with all visual controls tucked neatly inside the browser extension popup.
+Designed to solve slow single-stream browser downloads on GitHub Releases, large AI model weights, and high-latency/lossy networks, 33Turbo implements an enhanced PCL2 `ModNet`-style dynamic work-stealing scheduler with all visual controls tucked neatly inside the browser extension popup.
 
 ---
 
@@ -12,11 +12,11 @@ Designed to solve slow single-stream browser downloads on GitHub Releases, large
 
 1. **HTTP/1.1 True Multi-Connection + Automatic ALPN HTTP/2 Fallback**
    - Browsers default to HTTP/2 for `*.githubusercontent.com` and most CDNs, multiplexing requests over a **single TCP connection** whose congestion window collapses under high RTT, packet loss, or per-flow QoS throttling.
-   - TurboDL defaults to `.http1_only()` + `pool_max_idle_per_host(256)`, opening up to **64 genuine independent TCP/TLS connections** to aggregate bandwidth. When a server explicitly requires HTTP/2 (`426`/`505`/ALPN rejection), it automatically falls back to HTTP/2 via Windows SChannel.
+   - 33Turbo defaults to `.http1_only()` + `pool_max_idle_per_host(256)`, opening up to **64 genuine independent TCP/TLS connections** to aggregate bandwidth. When a server explicitly requires HTTP/2 (`426`/`505`/ALPN rejection), it automatically falls back to HTTP/2 via Windows SChannel.
 2. **302 Final CDN URL Caching**
    - The first worker probes without `Range` to discover total size and caches the resolved 302 CDN endpoint (e.g., `release-assets.githubusercontent.com`) for all subsequent segment workers, avoiding repeated handshakes against rate-limited front doors.
 3. **Dynamic 40% Tail Work-Stealing & Adaptive Concurrency**
-   - Maintains an offset-ordered segment list: whenever throughput dips below 85% of the rolling average and handshakes aren't congested, TurboDL splits **40%** off the largest remaining segment (minimum `256 KiB`) and dispatches a fresh connection — eliminating "stuck at 99%" tails.
+   - Maintains an offset-ordered segment list: whenever throughput dips below 85% of the rolling average and handshakes aren't congested, 33Turbo splits **40%** off the largest remaining segment (minimum `256 KiB`) and dispatches a fresh connection — eliminating "stuck at 99%" tails.
 4. **Aggressive Slow-Connection Circuit Breaker**
    - Adaptive `6s–25s` first-byte timeout plus mid-transfer stall detection (`< 1 KB/s`) immediately aborts sluggish sockets and reconnects within 50ms at the exact downloaded byte offset.
 5. **Direct Offset Single-File Writes + Native Windows TLS (SChannel)**
@@ -27,7 +27,7 @@ Designed to solve slow single-stream browser downloads on GitHub Releases, large
 
 ## Key Features
 
-- **Single-File Portable (`Turbo-DL.exe`)**: All MV3 extension assets are compiled directly into `Turbo-DL.exe` (~**3.6 MB**) via `include_bytes!`. Copy it to any PC or USB drive and double-click to auto-extract the extension and refresh Native Messaging registration.
+- **Single-File Portable (`33Turbo.exe`)**: All MV3 extension assets are compiled directly into `33Turbo.exe` (~**3.6 MB**) via `include_bytes!`. Copy it to any PC or USB drive and double-click to auto-extract the extension and refresh Native Messaging registration.
 - **Silent No-Console Engine & One-Click Toggle**: Built with `windows_subsystem = "windows"` and Chrome/Edge Native Messaging (`com.turbodl.host`). Start/stop the background engine directly from the extension popup, with optional auto-wake on download detection.
 - **Cross-Reboot Persistent Resume & Expired URL Refresh**:
   - Atomically saves checkpoints to `~/.turbo-dl/checkpoints/*.json` every 2 seconds as well as on pause, error, and Windows shutdown (`WM_ENDSESSION`), restoring across reboots with a 64 KiB safety rollback and `Content-Range` size verification.
@@ -52,7 +52,7 @@ Designed to solve slow single-stream browser downloads on GitHub Releases, large
 ## Security & Privacy Architecture
 
 - **3-Layer Local API Hardening**:
-  1. **Per-Session 256-bit Bearer Token**: Generated on every engine start into `~/.turbo-dl/session.token`, delivered only to whitelisted TurboDL extension IDs (official Microsoft Edge Add-ons Store ID `ndcbccmmfbdhhapbgaknnmkjhhckgion` and local unpacked ID `cghnhbiljhkniglhaiclbjklnoaanbbe`) via Native Messaging, stored in memory-only `chrome.storage.session`, and verified in constant time on all `/api/*` routes.
+  1. **Per-Session 256-bit Bearer Token**: Generated on every engine start into `~/.turbo-dl/session.token`, delivered only to whitelisted 33Turbo extension IDs (official Microsoft Edge Add-ons Store ID `ndcbccmmfbdhhapbgaknnmkjhhckgion` and local unpacked ID `cghnhbiljhkniglhaiclbjklnoaanbbe`) via Native Messaging, stored in memory-only `chrome.storage.session`, and verified in constant time on all `/api/*` routes.
   2. **Strict `Host` & Exact `Origin` Checks**: Enforces exact loopback `Host` (`127.0.0.1:<port>` / `localhost:<port>`) against DNS Rebinding and exact extension `Origin` matching against prefix bypasses and webpage CSRF.
   3. **Path Guardrails & Executable Protection**: Constrains per-task `save_dir` inside the configured download folder, rejects `..` traversal and Windows system/Program Files/Startup directories, sanitizes Windows reserved device names (`CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`) and overly long filenames, downgrades opening high-risk executables (`.exe`/`.msi`/`.bat`/`.ps1`/`.lnk`, etc.) to Explorer reveal, and protects browser handover streams with single-use short-lived tokens.
 - **Media SSRF, Credential Isolation & DoS Protection**:
@@ -65,28 +65,28 @@ Designed to solve slow single-stream browser downloads on GitHub Releases, large
 
 ## Quick Start (Pre-Built Binary)
 
-### 1. Download `Turbo-DL.exe` and Verify Checksum
-Download `Turbo-DL.exe` (~**3.6 MB**) and `SHA256SUMS.txt` from [GitHub Releases](../../releases/latest) into any folder (or USB drive). Verify integrity with PowerShell:
+### 1. Download `33Turbo.exe` and Verify Checksum
+Download `33Turbo.exe` (~**3.6 MB**) and `SHA256SUMS.txt` from [GitHub Releases](../../releases/latest) into any folder (or USB drive). Verify integrity with PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Turbo-DL.exe
+Get-FileHash -Algorithm SHA256 .\33Turbo.exe
 Get-Content .\SHA256SUMS.txt
 ```
 
-### 2. Double-Click `Turbo-DL.exe` (One-Step Setup)
+### 2. Double-Click `33Turbo.exe` (One-Step Setup)
 Double-clicking runs with **no console window** and automatically:
-1. Extracts the embedded `TurboDL-Extension/` folder next to `Turbo-DL.exe`;
-2. Registers the Native Messaging Host (`com.turbodl.host`) for **Chrome / Edge / Brave / Chromium** pointing to the current `Turbo-DL.exe` path;
+1. Extracts the embedded `33Turbo-Extension/` folder next to `33Turbo.exe`;
+2. Registers the Native Messaging Host (`com.turbodl.host`) for **Chrome / Edge / Brave / Chromium** pointing to the current `33Turbo.exe` path;
 3. Silently starts the local engine on `127.0.0.1:17890`;
 4. Copies the extension folder path to your clipboard and shows a quick setup guide.
 
 ### 3. Install the Browser Extension
-- **Option A (Edge Add-ons Store)**: Install directly from Microsoft Edge Add-ons (once listed) — `Turbo-DL.exe` natively trusts the official Edge Store extension ID.
+- **Option A (Edge Add-ons Store)**: Install directly from Microsoft Edge Add-ons (once listed) — `33Turbo.exe` natively trusts the official Edge Store extension ID.
 - **Option B (Offline / Developer Mode, ~5 seconds)**:
   1. Open `edge://extensions` or `chrome://extensions`;
   2. Enable **Developer mode**;
   3. Click **Load unpacked** → press `Ctrl+V` to paste the copied extension path and confirm;
-  4. Click the **⚡ TurboDL** toolbar icon to see **Running**.
+  4. Click the **⚡ 33Turbo** toolbar icon to see **Running**.
 
 ---
 
@@ -96,7 +96,7 @@ Double-clicking runs with **no console window** and automatically:
 # Run all unit & security integration tests
 cargo test
 
-# Build optimized single-file Turbo-DL.exe
+# Build optimized single-file 33Turbo.exe
 cargo build --release
 ```
 
@@ -104,13 +104,13 @@ Optional CLI subcommands:
 
 ```powershell
 # Silent install (extract extension + register Native Host + start engine without dialog)
-.\Turbo-DL.exe install --silent
+.\33Turbo.exe install --silent
 
 # Clean uninstall (stop engine + remove browser Native Messaging registry keys)
-.\Turbo-DL.exe uninstall
+.\33Turbo.exe uninstall
 
 # Direct multi-connection CLI download
-.\Turbo-DL.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
+.\33Turbo.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
 ```
 
 ---

@@ -724,7 +724,7 @@ async function triggerBrowserHandover(task, port) {
       throw new Error("未获得有效的浏览器下载 ID");
     }
   } catch (err) {
-    console.warn("[TurboDL] 回传至浏览器下载列表失败，直接落盘兜底:", err);
+    console.warn("[33Turbo] 回传至浏览器下载列表失败，直接落盘兜底:", err);
     startedHandoverTaskIds.delete(task.id);
     await authFetch(port, `/api/tasks/${encodeURIComponent(task.id)}/handover-fallback`, {
       method: "POST"
@@ -881,7 +881,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     chrome.contextMenus.removeAll(() => {
       chrome.contextMenus.create({
         id: "turbo-dl-link",
-        title: "使用 TurboDL 多线程高速下载",
+        title: "使用 33Turbo 多线程高速下载",
         contexts: ["link"]
       });
     });
@@ -972,7 +972,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           chrome.tabs.create({ url: msg.referer });
         }
         notify(
-          "TurboDL 等待捕获新链接",
+          "33Turbo 等待捕获新链接",
           `请在原网页重新点击下载「${pending.filename}」，将自动从原进度继续下载！`
         );
         sendResponse({ ok: true, pending });
@@ -1052,8 +1052,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         });
         notify(
           msg.audioUrl || /\.mpd(\?|#|$)/i.test(msg.url)
-            ? "TurboDL 已开始下载并合成有声 MP4"
-            : "TurboDL 已开始下载媒体流",
+            ? "33Turbo 已开始下载并合成有声 MP4"
+            : "33Turbo 已开始下载媒体流",
           `${task.filename}`
         );
         sendResponse({ ok: true, task });
@@ -1102,7 +1102,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
             sendResponse({ ok: true, handled: false });
             return;
           }
-          notify("TurboDL 已直连接管高速下载", `${task.filename}（零二次消耗）`);
+          notify("33Turbo 已直连接管高速下载", `${task.filename}（零二次消耗）`);
           sendResponse({ ok: true, handled: true, taskId: task.id });
         } catch {
           sendResponse({ ok: true, handled: false });
@@ -1131,9 +1131,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         browserHandover: settings.syncToBrowserDownloads !== false,
         handoverMaxBytes: settings.directWriteOver1GB !== false ? ONE_GIB : 0
       });
-      notify("TurboDL 已开始高速下载", `${task.filename}（最多 ${task.max_threads} 线程）`);
+      notify("33Turbo 已开始高速下载", `${task.filename}（最多 ${task.max_threads} 线程）`);
     } catch (err) {
-      notify("TurboDL 启动或派发失败", String(err.message || err));
+      notify("33Turbo 启动或派发失败", String(err.message || err));
     }
   });
 
@@ -1169,12 +1169,12 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         await chrome.downloads.cancel(item.id).catch(() => {});
         await chrome.downloads.erase({ id: item.id }).catch(() => {});
         notify(
-          "TurboDL 换链续传已启动",
+          "33Turbo 换链续传已启动",
           `已捕获新链接，正在接着原断点继续下载「${resumed.filename}」！`
         );
         return;
       } catch (err) {
-        notify("TurboDL 换链续传失败", String(err.message || err));
+        notify("33Turbo 换链续传失败", String(err.message || err));
         return;
       }
     }
@@ -1199,7 +1199,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       try {
         online = await ensureEngineRunning(settings.port);
       } catch (err) {
-        console.warn("[TurboDL] 自动拉起引擎失败，回退浏览器下载:", err);
+        console.warn("[33Turbo] 自动拉起引擎失败，回退浏览器下载:", err);
         return;
       }
     }
@@ -1258,9 +1258,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         : maxBytes > 0
           ? "≤1GB 同步浏览器列表，>1GB 直接落盘"
           : "完成后同步到浏览器下载列表";
-      notify("TurboDL 已接管高速下载", `${task.filename}（${hint}）`);
+      notify("33Turbo 已接管高速下载", `${task.filename}（${hint}）`);
     } catch (err) {
-      console.warn("[TurboDL] 接管失败，自动恢复浏览器下载:", err);
+      console.warn("[33Turbo] 接管失败，自动恢复浏览器下载:", err);
       await chrome.downloads.resume(item.id).catch(() => {});
     }
   });

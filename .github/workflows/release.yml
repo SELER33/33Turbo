@@ -1,4 +1,4 @@
-name: Build & Release TurboDL
+name: Build & Release 33Turbo
 
 on:
   push:
@@ -27,26 +27,29 @@ jobs:
       - name: Run unit & security integration tests
         run: cargo test -- --nocapture
 
-      - name: Build single-file release binary
-        run: cargo build --release
+      - name: Build single-file release binary (33Turbo.exe)
+        shell: pwsh
+        run: |
+          cargo build --release
+          Copy-Item target/release/Turbo-DL.exe target/release/33Turbo.exe -Force
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 target/release/Turbo-DL.exe).Hash.ToLowerInvariant()
-          "$hash  Turbo-DL.exe" | Out-File -FilePath target/release/SHA256SUMS.txt -Encoding ascii -NoNewline
+          $hash = (Get-FileHash -Algorithm SHA256 target/release/33Turbo.exe).Hash.ToLowerInvariant()
+          "$hash  33Turbo.exe" | Out-File -FilePath target/release/SHA256SUMS.txt -Encoding ascii -NoNewline
 
       - name: Generate SLSA build provenance attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: target/release/Turbo-DL.exe
+          subject-path: target/release/33Turbo.exe
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: turbo-dl-windows-x64
+          name: 33Turbo-windows-x64
           path: |
-            target/release/Turbo-DL.exe
+            target/release/33Turbo.exe
             target/release/SHA256SUMS.txt
 
       - name: Attach binary & checksum to GitHub Release (on tag push)
@@ -54,6 +57,6 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            target/release/Turbo-DL.exe
+            target/release/33Turbo.exe
             target/release/SHA256SUMS.txt
           generate_release_notes: true

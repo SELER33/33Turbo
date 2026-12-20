@@ -24,9 +24,9 @@ use tokio::sync::watch;
 
 #[derive(Parser)]
 #[command(
-    name = "turbo-dl",
+    name = "33Turbo",
     version,
-    about = "TurboDL portable single-file downloader (Rust HTTP/1.1 engine + embedded Chrome/Edge MV3 extension)"
+    about = "33Turbo single-file high-speed downloader (Rust HTTP/1.1 engine + embedded Chrome/Edge MV3 extension)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -141,13 +141,13 @@ fn main() {
                 portable::show_portable_setup_guide(&outcome);
             }
             Err(e) => {
-                portable::show_error_dialog("TurboDL 安装失败", &e);
+                portable::show_error_dialog("33Turbo 安装失败", &e);
                 std::process::exit(1);
             }
         },
         Some(Commands::Install { port, silent }) => match portable::perform_portable_install(port) {
             Ok(outcome) => {
-                println!("TurboDL 可移植安装完成！");
+                println!("33Turbo 安装完成！");
                 println!("  扩展目录   : {}", outcome.extension_dir.display());
                 println!("  宿主机清单 : {}", outcome.manifest_path.display());
                 println!(
@@ -165,14 +165,14 @@ fn main() {
             Err(e) => {
                 eprintln!("安装失败: {}", e);
                 if !silent {
-                    portable::show_error_dialog("TurboDL 安装失败", &e);
+                    portable::show_error_dialog("33Turbo 安装失败", &e);
                 }
                 std::process::exit(1);
             }
         },
         Some(Commands::Uninstall) => match portable::perform_uninstall() {
             Ok(()) => {
-                println!("TurboDL 已卸载：已停止后台引擎并清理 Chrome / Edge Native Messaging 注册表项。");
+                println!("33Turbo 已卸载：已停止后台引擎并清理 Chrome / Edge Native Messaging 注册表项。");
             }
             Err(e) => {
                 eprintln!("卸载失败: {}", e);

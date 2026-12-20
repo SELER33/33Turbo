@@ -694,7 +694,7 @@ async function startEngine() {
     showToast("下载引擎已在后台静默启动（无黑窗）");
   } catch (err) {
     const msg = String(err.message || err);
-    errBox.textContent = `启动失败：${msg}。如移动过目录，请运行一次 Turbo-DL.exe register-host --extension-id ${chrome.runtime.id}`;
+    errBox.textContent = `启动失败：${msg}。如首次使用请先下载并双击 33Turbo.exe；如移动过目录请运行 33Turbo.exe register-host --extension-id ${chrome.runtime.id}`;
     errBox.classList.remove("hidden");
     showToast("启动引擎失败", true);
   } finally {

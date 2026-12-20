@@ -65,7 +65,7 @@ pub struct InstallOutcome {
 pub fn resolve_portable_extension_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let candidate = dir.join("TurboDL-Extension");
+            let candidate = dir.join("33Turbo-Extension");
             if fs::create_dir_all(&candidate).is_ok() {
                 let probe = candidate.join(".write_probe");
                 if fs::write(&probe, b"ok").is_ok() {
@@ -204,7 +204,7 @@ pub fn show_portable_setup_guide(outcome: &InstallOutcome) {
     const MB_ICONINFORMATION: u32 = 0x0000_0040;
     const IDYES: i32 = 6;
 
-    if show_message_box("TurboDL 可移植安装向导", &msg, MB_YESNO | MB_ICONINFORMATION) == IDYES {
+    if show_message_box("33Turbo 安装向导", &msg, MB_YESNO | MB_ICONINFORMATION) == IDYES {
         let _ = std::process::Command::new("explorer.exe")
             .arg(&ext_str)
             .spawn();

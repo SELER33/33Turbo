@@ -329,7 +329,7 @@ pub fn register_native_host(extension_ids: &[String]) -> Result<PathBuf, String>
 
     let manifest = serde_json::json!({
         "name": NATIVE_HOST_NAME,
-        "description": "TurboDL Silent Rust Downloader Native Host",
+        "description": "33Turbo Silent Rust Downloader Native Host",
         "path": exe_str,
         "type": "stdio",
         "allowed_origins": origins

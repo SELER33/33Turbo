@@ -1,10 +1,10 @@
-# ⚡ TurboDL
+# ⚡ 33Turbo
 
 **简体中文** | [English](README.en.md)
 
-一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件便携下载器**（单文件 `Turbo-DL.exe` 仅约 **3.6 MB**，零运行库依赖，无 cmd 黑窗）。
+一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件便携下载器**（单文件 `33Turbo.exe` 仅约 **3.6 MB**，零运行库依赖，无 cmd 黑窗）。
 
-针对大陆网络环境下直连/加速下载 **GitHub Release** 等跨境大文件比浏览器慢一个数量级的痛点，TurboDL 复刻并增强了 PCL2 `ModNet` 的核心多线程调度算法，并将全部可视化操作集中在浏览器扩展小窗口内。
+针对大陆网络环境下直连/加速下载 **GitHub Release** 等跨境大文件比浏览器慢一个数量级的痛点，33Turbo 复刻并增强了 PCL2 `ModNet` 的核心多线程调度算法，并将全部可视化操作集中在浏览器扩展小窗口内。
 
 ---
 
@@ -12,7 +12,7 @@
 
 1. **优先 HTTP/1.1 真多连接 + HTTP/2 自动回退**
    - 浏览器下载 `*.githubusercontent.com` 时默认走 HTTP/2，会把同域名请求折叠复用到 **1 条 TCP 连接**上；在大陆跨境高 RTT + 丢包/单流 QoS 限速环境下，单条 TCP 拥塞窗口极易暴跌。
-   - TurboDL 默认启用 `.http1_only()` + `pool_max_idle_per_host(256)`，实打实并行建立最高 **64 条独立 TCP/TLS 连接**聚合带宽；遇到明确要求 HTTP/2 的少数站点（如 `426`/`505`/协议拒绝）时，自动通过 Windows SChannel ALPN 回退至 HTTP/2。
+   - 33Turbo 默认启用 `.http1_only()` + `pool_max_idle_per_host(256)`，实打实并行建立最高 **64 条独立 TCP/TLS 连接**聚合带宽；遇到明确要求 HTTP/2 的少数站点（如 `426`/`505`/协议拒绝）时，自动通过 Windows SChannel ALPN 回退至 HTTP/2。
 2. **302 最终 CDN 地址缓存**
    - 首线程不带 `Range` 直接 `GET` 探测文件大小，自动将 302 跳转后的真实 CDN 链接（如 `release-assets.githubusercontent.com`）缓存给所有后续分片线程直连，避免反复握手易阻断的 `github.com` 入口。
 3. **动态 40% 尾部窃取 + 自适应扩容**
@@ -27,7 +27,7 @@
 
 ## 核心特性
 
-- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `Turbo-DL.exe`（约 **3.5 MB**），复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
+- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `33Turbo.exe`（约 **3.5 MB**），复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
 - **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，支持探测到下载时自动唤醒。
 - **跨重启持久化断点续传 + 过期链接换链续传**：
   - 每 2 秒及暂停/失败/系统关机（`WM_ENDSESSION`）时原子落盘断点至 `~/.turbo-dl/checkpoints/*.json`，引擎重启后自动恢复并执行 64 KiB 安全回退与 `Content-Range` 大小校验；
@@ -49,7 +49,7 @@
 ## 安全设计与权限说明
 
 - **本地 API 三层防护（v0.4.1+）**：
-  1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许受信任的 TurboDL 扩展 ID（Microsoft Edge 官方商店版 `ndcbccmmfbdhhapbgaknnmkjhhckgion` 与本地开发版 `cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
+  1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许受信任的 33Turbo 扩展 ID（Microsoft Edge 官方商店版 `ndcbccmmfbdhhapbgaknnmkjhhckgion` 与本地开发版 `cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
   2. **严格 `Host` 与 `Origin` 校验**：精确校验 `Host` 必须为 `127.0.0.1:<port>` / `localhost:<port>`（阻断 DNS Rebinding）；精确比对 `Origin` 必须等于本扩展 ID（阻断 `localhost.evil.com` 等前缀绕过）。
   3. **路径护栏 & 可执行文件保护**：任务 `save_dir` 限制在已配置的默认下载目录内并禁止 `..` 路径穿越；全局配置禁止设置为 Windows 系统/程序/自启动目录；文件名自动净化 Windows 保留设备名（`CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）并限制最大长度；点击打开 `.exe/.msi/.bat/.ps1/.lnk` 等高危可执行文件时自动降级为资源管理器定位，绝不静默执行；浏览器回环流使用单次有效、短时过期的随机 `handover_token`。
 - **流媒体安全与 DoS 防护（v0.6.1+）**：
@@ -63,20 +63,20 @@
 
 ## 快速开始（单文件免编译）
 
-### 1. 获取 `Turbo-DL.exe` 并核验校验和
-从本仓库 [Releases](../../releases) 下载 `Turbo-DL.exe`（约 **3.5 MB**）与 `SHA256SUMS.txt`，放到任意常用目录（或 U 盘）中。可用 PowerShell 校验完整性：
+### 1. 获取 `33Turbo.exe` 并核验校验和
+从本仓库 [Releases](../../releases) 下载 `33Turbo.exe`（约 **3.5 MB**）与 `SHA256SUMS.txt`，放到任意常用目录（或 U 盘）中。可用 PowerShell 校验完整性：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Turbo-DL.exe
+Get-FileHash -Algorithm SHA256 .\33Turbo.exe
 Get-Content .\SHA256SUMS.txt
 ```
 
-### 2. 双击 `Turbo-DL.exe`（一次性安装）
+### 2. 双击 `33Turbo.exe`（一次性安装）
 双击后**不会弹出黑窗**，程序会自动完成：
-1. 在同目录释放内嵌的 `TurboDL-Extension/` 浏览器扩展；
-2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `Turbo-DL.exe` 路径）；
+1. 在同目录释放内嵌的 `33Turbo-Extension/` 浏览器扩展；
+2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `33Turbo.exe` 路径）；
 3. 自动在后台静默启动下载引擎（仅监听 `127.0.0.1:17890`）；
-4. 自动将 `TurboDL-Extension` 路径复制到剪贴板并弹出安装引导对话框。
+4. 自动将 `33Turbo-Extension` 路径复制到剪贴板并弹出安装引导对话框。
 
 ### 3. 在浏览器加载扩展（首次一次性，约 5 秒）
 > 说明：受 Windows 正式版 Chrome / Edge 官方安全策略限制，未上架官方商店的离线扩展需由用户手动加载一次。
@@ -84,7 +84,7 @@ Get-Content .\SHA256SUMS.txt
 1. 打开 `edge://extensions` 或 `chrome://extensions`；
 2. 开启右上角 **开发者模式**；
 3. 点击 **加载已解压的扩展程序** → `Ctrl+V` 粘贴剪贴板中的扩展路径并确认；
-4. 点击工具栏 **⚡ TurboDL** 图标即可看到引擎 **运行中**。
+4. 点击工具栏 **⚡ 33Turbo** 图标即可看到引擎 **运行中**。
 
 ---
 
@@ -102,13 +102,13 @@ cargo build --release
 
 ```powershell
 # 静默安装（释放扩展 + 注册宿主机 + 后台启引擎，不弹窗）
-.\Turbo-DL.exe install --silent
+.\33Turbo.exe install --silent
 
 # 干净卸载（停止后台引擎 + 清理浏览器 Native Messaging 注册表项）
-.\Turbo-DL.exe uninstall
+.\33Turbo.exe uninstall
 
 # 命令行直接多线程高速下载单个 URL
-.\Turbo-DL.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
+.\33Turbo.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
 ```
 
 ---
