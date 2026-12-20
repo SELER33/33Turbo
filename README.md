@@ -1,6 +1,8 @@
 # ⚡ TurboDL
 
-一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件可移植下载器**（单文件仅约 **3.0 MB**，零运行库依赖，无 cmd 黑窗）。
+**简体中文** | [English](README.en.md)
+
+一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件便携下载器**（单文件 `Turbo-DL.exe` 仅约 **3.6 MB**，零运行库依赖，无 cmd 黑窗）。
 
 针对大陆网络环境下直连/加速下载 **GitHub Release** 等跨境大文件比浏览器慢一个数量级的痛点，TurboDL 复刻并增强了 PCL2 `ModNet` 的核心多线程调度算法，并将全部可视化操作集中在浏览器扩展小窗口内。
 
@@ -47,7 +49,7 @@
 ## 安全设计与权限说明
 
 - **本地 API 三层防护（v0.4.1+）**：
-  1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许固定扩展 ID（`cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
+  1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许受信任的 TurboDL 扩展 ID（Microsoft Edge 官方商店版 `ndcbccmmfbdhhapbgaknnmkjhhckgion` 与本地开发版 `cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
   2. **严格 `Host` 与 `Origin` 校验**：精确校验 `Host` 必须为 `127.0.0.1:<port>` / `localhost:<port>`（阻断 DNS Rebinding）；精确比对 `Origin` 必须等于本扩展 ID（阻断 `localhost.evil.com` 等前缀绕过）。
   3. **路径护栏 & 可执行文件保护**：任务 `save_dir` 限制在已配置的默认下载目录内并禁止 `..` 路径穿越；全局配置禁止设置为 Windows 系统/程序/自启动目录；文件名自动净化 Windows 保留设备名（`CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）并限制最大长度；点击打开 `.exe/.msi/.bat/.ps1/.lnk` 等高危可执行文件时自动降级为资源管理器定位，绝不静默执行；浏览器回环流使用单次有效、短时过期的随机 `handover_token`。
 - **流媒体安全与 DoS 防护（v0.6.1+）**：

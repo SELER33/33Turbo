@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TurboDL · Rust 多线程高速下载器",
-  "version": "0.6.1",
+  "version": "1.0.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA37KP2LaA1czEIvOg38JyTXmBYQ+3cOwlMSFhKwzryQMWpmo5j3YfkLyXME7lFJZM8UKdUmrN8klvo0tzGySELPd8d4uz0Oid/AWP51JBVA+ngBT4O9hbxVny5do2MRF2aXERM73v0DhfSjS7AWxAs5IjSX/JTgcMJUdv4sRLkdHyHW0y+ztrqnZ0IK+iwebe3sVknlJCAJUoJtNujLbLkc0lav5PsAco3FayuOULVvONR8kNfPfTpaP214EzFliqzY1exXtJCaYl+AJ2dmr5jF1CKIba+NjXsbv/SjE03fEy9hqkRy7lmtWEgbe3hJnTGpEZSwDGnoIkHXc/spvLhwIDAQAB",
   "description": "将 PCL2 风格 HTTP/1.1 真多连接 + 动态 40% 分片高速下载引擎整合进浏览器，一键无黑窗启停，全界面集中在扩展小窗口。",
   "permissions": [
