@@ -138,140 +138,76 @@ pub(crate) fn mcp_tools_schema() -> Value {
     json!([
         {
             "name": "download_file",
-            "description": "Download a file or web stream (direct URL, GitHub Release, HLS .m3u8, MPEG-DASH .mpd) at high speed using 33Turbo's Rust multi-connection HTTP/1.1 + HTTP/2 engine. Syncs live progress to the browser extension popup and writes directly to disk.",
+            "description": "Fast multi-connection download (files, GitHub Releases, .m3u8/.mpd).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "HTTP or HTTPS download URL (direct file, .m3u8, or .mpd)."
-                    },
-                    "filename": {
-                        "type": "string",
-                        "description": "Optional custom output filename."
-                    },
-                    "save_dir": {
-                        "type": "string",
-                        "description": "Optional target directory (must be inside 33Turbo's configured download_dir; omit to use default download_dir)."
-                    },
-                    "threads": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 64,
-                        "description": "Max concurrent HTTP/1.1 connections (default 32)."
-                    },
-                    "referer": {
-                        "type": "string",
-                        "description": "Optional Referer header for anti-hotlink protected sites."
-                    },
-                    "wait": {
-                        "type": "boolean",
-                        "description": "If true (default), wait until download finishes and return final save_path and speed. Set false to enqueue asynchronously."
-                    },
-                    "timeout_secs": {
-                        "type": "integer",
-                        "minimum": 5,
-                        "maximum": 3600,
-                        "description": "Max seconds to wait when wait=true (default 600)."
-                    }
+                    "url": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "save_dir": { "type": "string", "description": "Subdir inside download_dir" },
+                    "threads": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "referer": { "type": "string" },
+                    "wait": { "type": "boolean", "description": "Wait until done (default true)" },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600 }
                 },
                 "required": ["url"]
             }
         },
         {
             "name": "download_batch",
-            "description": "Enqueue multiple HTTP/HTTPS URLs (up to 200 per request) into 33Turbo's concurrent download queue.",
+            "description": "Enqueue up to 200 URLs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "urls": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": 200,
-                        "description": "List of HTTP/HTTPS URLs to download."
-                    },
-                    "save_dir": {
-                        "type": "string",
-                        "description": "Optional target directory inside configured download_dir."
-                    },
-                    "threads": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 64,
-                        "description": "Max concurrent threads per task (default 32)."
-                    }
+                    "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 200 },
+                    "save_dir": { "type": "string" },
+                    "threads": { "type": "integer", "minimum": 1, "maximum": 64 }
                 },
                 "required": ["urls"]
             }
         },
         {
             "name": "list_tasks",
-            "description": "List active, queued, paused, failed, and completed download tasks from the local 33Turbo engine.",
+            "description": "List 33Turbo tasks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "status": {
-                        "type": "string",
-                        "enum": ["all", "running", "queued", "paused", "finished", "failed", "cancelled"],
-                        "description": "Optional status filter (default 'all')."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Max tasks to return (default 20)."
-                    }
+                    "status": { "type": "string", "enum": ["all", "running", "queued", "paused", "finished", "failed", "cancelled"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }
         },
         {
             "name": "control_task",
-            "description": "Control an existing 33Turbo download task (pause, resume, cancel, retry, start_now, or delete).",
+            "description": "Control a task (pause/resume/cancel/retry/start_now/delete).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": {
-                        "type": "string",
-                        "description": "The task ID returned by download_file, download_batch, or list_tasks."
-                    },
-                    "action": {
-                        "type": "string",
-                        "enum": ["pause", "resume", "cancel", "retry", "start_now", "delete"],
-                        "description": "Control action to execute on the task."
-                    }
+                    "task_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["pause", "resume", "cancel", "retry", "start_now", "delete"] }
                 },
                 "required": ["task_id", "action"]
             }
         },
         {
             "name": "inspect_media",
-            "description": "Inspect an HLS (.m3u8) or MPEG-DASH (.mpd) manifest to list available video resolutions, codecs, duration, and DRM status before downloading.",
+            "description": "Inspect .m3u8/.mpd variants and DRM.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "HTTP/HTTPS URL of the .m3u8 or .mpd manifest."
-                    },
-                    "referer": {
-                        "type": "string",
-                        "description": "Optional Referer header."
-                    }
+                    "url": { "type": "string" },
+                    "referer": { "type": "string" }
                 },
                 "required": ["url"]
             }
         },
         {
             "name": "speedtest",
-            "description": "Run 33Turbo's built-in 6-second multi-connection no-disk-write download speed test to measure effective bandwidth.",
+            "description": "6s multi-connection bandwidth test.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "wait": {
-                        "type": "boolean",
-                        "description": "If true (default), wait up to 15 seconds for final average and peak speed."
-                    }
+                    "wait": { "type": "boolean" }
                 }
             }
         }
@@ -317,8 +253,7 @@ pub(crate) async fn handle_jsonrpc_message(
                     "serverInfo": {
                         "name": "33turbo",
                         "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": "Use 33Turbo tools (`download_file`, `download_batch`, `inspect_media`, `speedtest`) instead of slow single-stream curl/Invoke-WebRequest when downloading GitHub releases, model weights, archives, or HLS/DASH media."
+                    }
                 }),
             ))
         }
