@@ -3,6 +3,7 @@
 mod config;
 mod downloader;
 mod manager;
+mod mcp;
 mod native_host;
 mod portable;
 mod security;
@@ -63,6 +64,12 @@ enum Commands {
         /// 允许连接的浏览器扩展 ID（可多次传入，默认已包含固定 ID）
         #[arg(short, long)]
         extension_id: Vec<String>,
+    },
+    /// 启动本地 MCP (Model Context Protocol) stdio 服务（供 Antigravity / DeepSeek Harness / Codex 等 AI 工作台调用）
+    Mcp {
+        /// 指定连接的本地 33Turbo 引擎端口（默认读取配置 17890）
+        #[arg(short, long)]
+        port: Option<u16>,
     },
     /// 命令行直接高速下载单个 URL
     Get {
@@ -196,6 +203,9 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        Some(Commands::Mcp { port }) => {
+            mcp::run_mcp_stdio(port);
         }
         Some(Commands::Serve { port, dir, threads }) => {
             if let Some(p) = port {

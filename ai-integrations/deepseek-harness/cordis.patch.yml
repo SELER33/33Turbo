@@ -1,0 +1,10 @@
+# DeepSeek Harness (dsh) — Merge into your cordis.yml or cordis.patch.yml
+# Automatically registers mcp__33turbo__download_file, mcp__33turbo__download_batch,
+# mcp__33turbo__list_tasks, mcp__33turbo__control_task, mcp__33turbo__inspect_media, mcp__33turbo__speedtest.
+plugins:
+  "@deepseek-ai/dsh-mcp-client:33turbo":
+    name: 33turbo
+    transport: stdio
+    command: "C:\\Path\\To\\33Turbo.exe"
+    args:
+      - mcp

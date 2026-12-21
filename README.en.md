@@ -46,6 +46,9 @@ Designed to solve slow single-stream browser downloads on GitHub Releases, large
   - Automatically sniffs `.m3u8` (HLS), `.mpd` (MPEG-DASH), dual-track Bilibili DASH streams, and direct audio/video links in the active tab (persisted in `chrome.storage.session` across MV3 worker sleep);
   - Native pure-Rust **HLS Master/Media** engine (separate `#EXT-X-MEDIA:TYPE=AUDIO` track muxing + `AES-128-CBC` decryption) and **MPEG-DASH `.mpd`** engine (`SegmentBase`, `SegmentTemplate` `$Number$`/`$Time$`/`SegmentTimeline`, `SegmentList`, and DRM detection);
   - Built-in **pure-Rust ISO-BMFF fMP4 dual-track lossless muxer** (automatically uses local `ffmpeg` `-c copy -movflags +faststart` if installed, or muxes playable audio+video `.mp4` natively with zero external tools).
+- **Native AI Local Workbench Support (v1.1.0+, MCP Server + Agent Skill)**:
+  - Built-in pure-Rust zero-dependency **Model Context Protocol (`stdio` MCP)** server via `33Turbo.exe mcp` — works out-of-the-box with **Antigravity**, **DeepSeek Harness (`dsh`)**, **OpenAI Codex CLI**, Claude Code, and Cursor;
+  - Exposes 6 structured tools (`download_file`, `download_batch`, `list_tasks`, `control_task`, `inspect_media`, `speedtest`), auto-wakes the shared local daemon, and syncs live progress to your browser popup. See [ai-integrations/README.md](ai-integrations/README.md).
 
 ---
 
@@ -111,6 +114,9 @@ Optional CLI subcommands:
 
 # Direct multi-connection CLI download
 .\33Turbo.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
+
+# Run as a local stdio MCP server (for Antigravity, DeepSeek Harness, Codex CLI, etc.)
+.\33Turbo.exe mcp
 ```
 
 ---

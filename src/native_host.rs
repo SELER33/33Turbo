@@ -189,12 +189,12 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
     }
 }
 
-fn is_port_listening(port: u16) -> bool {
+pub fn is_port_listening(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
-fn wait_for_port(port: u16, timeout: Duration) -> bool {
+pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if is_port_listening(port) {
@@ -216,7 +216,7 @@ fn wait_for_port_closed(port: u16, timeout: Duration) -> bool {
     false
 }
 
-fn wait_for_session_token(timeout: Duration) -> Option<String> {
+pub fn wait_for_session_token(timeout: Duration) -> Option<String> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if let Some(tok) = security::read_session_token() {

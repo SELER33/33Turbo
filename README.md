@@ -43,6 +43,9 @@
   - 播放网页视频/音频时自动捕获 `.m3u8`、通用 `.mpd` (MPEG-DASH)、Bilibili DASH 音视频双轨与直链音视频，状态持久化至 `chrome.storage.session` 不受 MV3 休眠影响，在弹窗 **「🎬 本页媒体」** 一键下载或点 **「选画质」**；
   - 纯 Rust 原生解析 **HLS Master/Media**（含 `#EXT-X-MEDIA:TYPE=AUDIO` 分离音轨自动合流、`AES-128-CBC` 解密）与 **MPEG-DASH `.mpd`**（覆盖 `SegmentBase` / `SegmentTemplate` `$Number$`/`$Time$`/`SegmentTimeline` / `SegmentList` 与 DRM 识别）；
   - 内置**纯 Rust ISO-BMFF fMP4 双轨无损混流器**（检测到本机 `ffmpeg` 时优先 `-c copy -movflags +faststart`，未装 FFmpeg 时零依赖原生合成标准可播放的有声 `.mp4`）。
+- **AI 本地工作台原生兼容（v1.1.0+，MCP Server + Agent Skill）**：
+  - `33Turbo.exe mcp` 内置纯 Rust 零依赖 **Model Context Protocol (`stdio` MCP)** 服务，原生支持 **Antigravity**、**DeepSeek Harness (`dsh`)**、**OpenAI Codex CLI**（以及 Claude Code / Cursor）；
+  - 暴露 `download_file`、`download_batch`、`list_tasks`、`control_task`、`inspect_media`、`speedtest` 6 个标准工具，自动静默拉起共享守护引擎并与 Edge/Chrome 弹窗实时同步进度；详见 [ai-integrations/README.md](ai-integrations/README.md)。
 
 ---
 
@@ -109,6 +112,9 @@ cargo build --release
 
 # 命令行直接多线程高速下载单个 URL
 .\33Turbo.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
+
+# 作为本地 stdio MCP Server 启动（供 Antigravity / DeepSeek Harness / Codex 调用）
+.\33Turbo.exe mcp
 ```
 
 ---

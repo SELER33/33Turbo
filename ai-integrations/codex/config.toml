@@ -1,0 +1,4 @@
+# OpenAI Codex CLI — Append to ~/.codex/config.toml (Windows: %USERPROFILE%\.codex\config.toml)
+[mcp_servers.33turbo]
+command = "C:\\Path\\To\\33Turbo.exe"
+args = ["mcp"]

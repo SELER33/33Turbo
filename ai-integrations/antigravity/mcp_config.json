@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "33turbo": {
+      "command": "C:\\Path\\To\\33Turbo.exe",
+      "args": ["mcp"]
+    }
+  }
+}
