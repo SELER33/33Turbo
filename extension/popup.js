@@ -839,6 +839,23 @@ document.getElementById("toggleEngineBtn").addEventListener("click", () => {
   else startEngine();
 });
 document.getElementById("bigStartBtn").addEventListener("click", startEngine);
+document.getElementById("downloadEngineBtn").addEventListener("click", () => {
+  const directUrl = "https://github.com/SELER33/turbo-dl/releases/latest/download/33Turbo.exe";
+  if (chrome.downloads && chrome.downloads.download) {
+    chrome.downloads.download(
+      { url: directUrl, filename: "33Turbo.exe", conflictAction: "uniquify", saveAs: false },
+      () => {
+        if (chrome.runtime.lastError) {
+          window.open("https://github.com/SELER33/turbo-dl/releases/latest", "_blank", "noopener");
+        } else {
+          showToast("正在下载 33Turbo.exe，完成后点击右上角运行一次即可安装");
+        }
+      }
+    );
+  } else {
+    window.open(directUrl, "_blank", "noopener");
+  }
+});
 document.getElementById("cfgProxyMode").addEventListener("change", toggleCustomProxyVisibility);
 document.getElementById("syncToBrowserDownloads").addEventListener("change", updateHandoverSubToggle);
 document.getElementById("cancelRefreshBtn").addEventListener("click", async () => {

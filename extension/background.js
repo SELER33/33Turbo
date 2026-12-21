@@ -1146,6 +1146,13 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       return;
     }
     if (isLocalhostUrl(targetUrl)) return;
+    // Never intercept our own companion installer download (33Turbo.exe)
+    if (
+      /^https:\/\/github\.com\/SELER33\/(turbo-dl|33Turbo)\/releases\/.*\/(33Turbo|Turbo-DL|turbo-dl)\.exe(\?|#|$)/i.test(targetUrl) ||
+      (item.byExtensionId && item.byExtensionId === chrome.runtime.id)
+    ) {
+      return;
+    }
 
     const settings = await getSettings();
     const reqCtx = getCapturedRequestContext(targetUrl, item.url);
