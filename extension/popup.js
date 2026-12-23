@@ -500,7 +500,7 @@ async function refresh() {
     if (wasOffline) {
       apiFetch("/api/update-status").then(r => r.ok ? r.text() : "").then(text => {
         const [version, state] = text.split(" ");
-        const states = { installed: "更新完成", checking: "正在验签", waiting: "等待空闲",
+        const states = { installed: "更新完成", checking: "正在使用当前引擎下载更新", fallback: "正在使用系统下载更新", waiting: "等待空闲",
           deferred: "暂未更新，请稍后重试", rollback: "已回滚", repair: "请重新安装引擎" };
         if (states[state]) document.getElementById("updateResult").textContent = version + " · " + states[state];
       }).catch(() => {});

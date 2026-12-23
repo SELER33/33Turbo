@@ -1,4 +1,4 @@
-# 33Turbo v1.3.0 回归验证
+# 33Turbo v1.3.1 回归验证
 
 Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录运行 `.\test-local.ps1`，依赖已缓存时可附加 `-Offline`。构建使用 Cargo.lock，无需额外 npm 包。
 
@@ -13,4 +13,4 @@ Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录�
 
 运行 `./tests/update.test.ps1` 验证签名、版本绑定、篡改和错误密钥。运行 `./package-stores.ps1` 构建商店包。Chrome 商店正式分配的 ID 必须与受信列表匹配，提交前核验。
 
-标签构建结束后，在持有 Windows 发布密钥的受信电脑上核对 GitHub 构建来源及 SHA-256，然后运行 `./sign-update.ps1 -Binary ./33Turbo.exe -Version 1.3.0` 并把 33Turbo.exe.sig 附加到对应发行版。密钥仅在发布账户的 Windows CNG 中。更换密钥前需要先通过当前密钥发布信任新公钥的过渡版。
+标签构建结束后，在持有 Windows 发布密钥的受信电脑上核对 GitHub 构建来源及 SHA-256，然后运行 `./sign-update.ps1 -Binary ./33Turbo.exe -Version 1.3.1` 并把 33Turbo.exe.sig 附加到对应发行版。密钥仅在发布账户的 Windows CNG 中。更换密钥前需要先通过当前密钥发布信任新公钥的过渡版。

@@ -37,6 +37,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(hide = true)]
+    FetchUpdate { target: String },
     /// 安装、检查或卸载 AI 工作台集成
     SetupAi {
         #[arg(long,default_value="auto",value_parser=["auto","codex","cursor","claude","antigravity","deepseek"])]
@@ -163,6 +165,11 @@ fn main() {
     let mut cfg = AppConfig::load();
 
     match cli.command {
+        Some(Commands::FetchUpdate { target }) => {
+            if update::fetch(&target, cfg).is_err() {
+                std::process::exit(1);
+            }
+        }
         // Double-clicking the portable single-file executable (no arguments):
         // auto-extract embedded extension, register Native Host, silently start engine, and show native guide dialog.
         None => match portable::perform_portable_install(None) {

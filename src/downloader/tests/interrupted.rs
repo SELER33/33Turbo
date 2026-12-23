@@ -96,6 +96,39 @@ async fn interrupted_transfer_resumes_with_range_and_exact_bytes() {
         run_download(id.clone(), req, cfg, snap, rx, None),
     )
     .await;
+    // Simulate an updater restart with a partially written file and expired redirect.
+    let update_id = format!("update-{id}");
+    let partial = dir.join("33Turbo.exe.turbodl");
+    let prefix = 262144;
+    fs::write(&partial, &payload[..prefix]).unwrap();
+    let url = format!("http://{addr}/data");
+    let checkpoint: ResumeCheckpoint = serde_json::from_value(serde_json::json!({
+        "task_id":update_id, "url":url, "effective_url":"http://127.0.0.1:1/expired",
+        "save_dir":dir, "total_size":payload.len(), "supports_range":true,
+        "downloaded":prefix,"max_threads":1,"filename":"33Turbo.exe",
+        "temp_path":partial,"final_path":dir.join("33Turbo.exe"),
+        "segments":[{"id":0,"start":0,"end":payload.len(),"done":prefix,"state":"downloading"}]
+    }))
+    .unwrap();
+    save_checkpoint_disk(&checkpoint);
+    let previous = offsets.lock().unwrap().len();
+    let config = AppConfig {
+        default_threads: 1,
+        proxy_mode: "none".into(),
+        ..Default::default()
+    };
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(15),
+        crate::update::transfer(update_id.clone(), url, dir.clone(), "33Turbo.exe", config),
+    )
+    .await;
+    delete_checkpoint_disk(&update_id);
+    assert!(matches!(resumed, Ok(Ok(()))), "{resumed:?}");
+    assert_eq!(offsets.lock().unwrap()[previous], prefix - 65536);
+    assert_eq!(
+        fs::read(dir.join("33Turbo.exe")).unwrap().as_slice(),
+        payload.as_slice()
+    );
     server.abort();
     let bytes = fs::read(dir.join("data.bin"));
     fs::remove_dir_all(dir).unwrap();

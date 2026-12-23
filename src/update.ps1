@@ -30,6 +30,32 @@ function Verify-Package($file, $signature, $keyXml) {
         }
     } finally { $rsa.Dispose() }
 }
+function Get-UpdatePackage {
+    $dir = Join-Path (Join-Path $root 'updates') $version
+    $package = Join-Path $dir '33Turbo.exe'
+    try {
+        $worker = Start-Process -FilePath $target -ArgumentList @('fetch-update',$version) -WindowStyle Hidden -PassThru
+        if (!$worker.WaitForExit(120000)) {
+            $worker.Kill()
+            $worker.WaitForExit()
+            throw 'Engine timeout'
+        }
+        if ($worker.ExitCode -ne 0) { throw 'Engine transfer failed' }
+        $signature = [IO.File]::ReadAllBytes("$package.sig")
+        [IO.File]::Copy($package,$stage)
+        Verify-Package $stage $signature $env:TURBO_UPDATE_KEY
+    } catch {
+        Write-Status 'fallback'
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+        $client = New-Object Net.WebClient
+        try {
+            $client.Headers['User-Agent'] = '33Turbo-Updater'
+            $signature = $client.DownloadData("$release/33Turbo.exe.sig")
+            $client.DownloadFile("$release/33Turbo.exe", $stage)
+        } finally { $client.Dispose() }
+    }
+    return ,$signature
+}
 function Apply-Package($sig) {
     $stopped = $false
     try {
@@ -60,16 +86,17 @@ function Apply-Package($sig) {
         return
     }
     Write-Status 'installed'
+    foreach ($name in '33Turbo.exe','33Turbo.exe.sig') {
+        $cached = Join-Path $root "updates/$version/$name"
+        Remove-Item -LiteralPath $cached,"$cached.turbodl",(Join-Path $root "checkpoints/update-$version-$name.json") -ErrorAction SilentlyContinue
+    }
     Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue
 }
 try {
     Write-Status 'checking'
     $release = "https://github.com/SELER33/33Turbo/releases/download/v$version"
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $client = New-Object Net.WebClient
-    $client.Headers['User-Agent'] = '33Turbo-Updater'
-    $sig = $client.DownloadData("$release/33Turbo.exe.sig")
-    $client.DownloadFile("$release/33Turbo.exe", $stage)
+    $sig = Get-UpdatePackage
     Apply-Package $sig
 } catch {
     if (![IO.File]::Exists($backup)) { Write-Status 'deferred' }

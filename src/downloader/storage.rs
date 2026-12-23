@@ -132,7 +132,7 @@ pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
     }
     let dest = checkpoint_file_path(&cp.task_id);
     let mut safe = cp.clone();
-    if safe.task_id.ends_with("-a") || safe.task_id.ends_with("-v") {
+    if safe.task_id.starts_with("update-") || safe.task_id.ends_with("-a") || safe.task_id.ends_with("-v") {
         safe.url = super::media::clean_url(&safe.url);
         safe.original_url = None;
         safe.effective_url = safe.url.clone();
