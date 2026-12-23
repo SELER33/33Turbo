@@ -504,3 +504,6 @@ mod tests {
         assert!(long_targz.ends_with(".tar.gz"));
     }
 }
+
+#[cfg(test)]
+use crate::test_dirs as dirs;

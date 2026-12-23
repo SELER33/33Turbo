@@ -5,3 +5,8 @@
 TurboDL-Extension/
 .DS_Store
 Thumbs.db
+
+/.turbo-dl/
+*Handover*.md
+.env
+.env.*

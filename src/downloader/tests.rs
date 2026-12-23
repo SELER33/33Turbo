@@ -529,3 +529,5 @@ use tokio::sync::watch;
         srv.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+mod interrupted;

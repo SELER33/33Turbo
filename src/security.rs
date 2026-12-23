@@ -602,3 +602,6 @@ mod tests {
         assert_eq!(ck5, None);
     }
 }
+
+#[cfg(test)]
+use crate::test_dirs as dirs;

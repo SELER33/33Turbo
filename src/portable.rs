@@ -332,3 +332,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[cfg(test)]
+use crate::test_dirs as dirs;

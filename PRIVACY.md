@@ -42,5 +42,5 @@ Last Updated / 更新日期: 2026-12-20
 
 33Turbo is open-source software. You can audit the complete source code or report privacy/security questions via GitHub Issues:
 
-- Repository: https://github.com/SELER33/turbo-dl
-- Issues / Contact: https://github.com/SELER33/turbo-dl/issues
+- Repository: https://github.com/SELER33/33Turbo
+- Issues / Contact: https://github.com/SELER33/33Turbo/issues

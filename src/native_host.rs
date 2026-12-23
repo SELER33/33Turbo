@@ -392,3 +392,6 @@ mod tests {
         assert!(read_framed_message(&mut cursor).unwrap().is_none());
     }
 }
+
+#[cfg(test)]
+use crate::test_dirs as dirs;

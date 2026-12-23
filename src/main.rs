@@ -360,3 +360,30 @@ fn fmt_bytes(b: u64) -> String {
         format!("{:.2} {}", val, UNITS[idx])
     }
 }
+
+#[cfg(test)]
+mod test_dirs {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    // Never use the installed downloader's history, logs or checkpoints in unit tests.
+    pub fn home_dir() -> Option<PathBuf> {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        Some(ROOT.get_or_init(|| {
+            let exe = std::env::current_exe().expect("locate test executable");
+            exe.parent().expect("test build directory").join(format!("test-home-{}", uuid::Uuid::new_v4()))
+        }).clone())
+    }
+
+    pub fn download_dir() -> Option<PathBuf> {
+        home_dir().map(|home| home.join("Downloads"))
+    }
+}
+
+#[test]
+fn test_state_is_separate_from_installed_downloader() {
+    let root = test_dirs::home_dir().expect("test state root");
+    assert_ne!(Some(root.clone()), dirs::home_dir());
+    assert!(AppConfig::config_path().starts_with(&root));
+    assert!(downloader::checkpoints_dir().starts_with(&root));
+}

@@ -25,12 +25,19 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run unit & security integration tests
-        run: cargo test -- --nocapture
+        run: cargo test --locked -- --nocapture
+
+      - name: Test browser extension behavior
+        run: node --test tests/extension.test.cjs
 
       - name: Build single-file release binary (33Turbo.exe)
         shell: pwsh
         run: |
-          cargo build --release
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          $env:TEST_PROFILE = 'release'
+          node --test tests/mcp.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'MCP tests failed' }
           Copy-Item target/release/Turbo-DL.exe target/release/33Turbo.exe -Force
 
       - name: Generate SHA256SUMS.txt

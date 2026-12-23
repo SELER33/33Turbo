@@ -165,3 +165,6 @@ fn parse_windows_proxy_server(server: &str) -> Option<String> {
     }
     https_val.or(http_val)
 }
+
+#[cfg(test)]
+use crate::test_dirs as dirs;
