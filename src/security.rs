@@ -19,6 +19,27 @@ pub fn generate_random_hex_token() -> String {
     format!("{:x}{:x}", uuid::Uuid::new_v4().as_simple(), uuid::Uuid::new_v4().as_simple())
 }
 
+// Windows releases this exclusive file lock even after abnormal termination.
+pub fn claim_engine() -> io::Result<Option<fs::File>> {
+    let path = session_token_path().with_file_name("engine.lock");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+pub fn active_port() -> Option<u16> {
+    let path = session_token_path().with_file_name("engine.port");
+    let port = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    if !crate::native_host::is_port_listening(port) || claim_engine().ok()?.is_some() {
+        return None;
+    }
+    Some(port)
+}
+
 pub fn session_token_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))

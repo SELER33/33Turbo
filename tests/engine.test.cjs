@@ -65,7 +65,7 @@ async function fixture(t){
  }
  t.after(async()=>{await stop();source.closeAllConnections();source.close();fs.rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:100});});
  await start();
- return {api,stop,start,out,root,hits,url,cli,env,port};
+ return {api,stop,start,out,root,hits,url,cli,env,port,startProc};
 }
 for(const [manifest,kind] of [['h.m3u8','hls'],['d.mpd','dash']]){
  test(kind+' restart validates cached fragments and repairs only corrupt data',{timeout:45000},async t=>{
@@ -181,4 +181,44 @@ test('canceling paused media removes only its owned cache',{timeout:20000},async
  await until(()=>!fs.existsSync(cache));
  assert.equal(fs.readFileSync(other,'utf8'),'untouched');
  assert.equal(fs.existsSync(path.join(f.root,'checkpoints','media-v1',id+'.json')),false);
+});
+
+test('one owner across ports, shared native and MCP clients, busy shutdown protection',async t=>{
+ const f=await fixture(t);
+ const token=()=>fs.readFileSync(path.join(f.root,'session.token'),'utf8');
+ const original=token();
+ const other=String(f.port===17891?17892:17891);
+ await Promise.all([other, String(f.port), other].map(port=>f.cli(['serve','--port',port],'')));
+ assert.equal(token(),original);
+ const msg=Buffer.from(JSON.stringify({action:'status',port:Number(other)}));
+ const len=Buffer.alloc(4);len.writeUInt32LE(msg.length);
+ const answer=await f.cli(['--native-host'],Buffer.concat([len,msg]));
+ const reply=JSON.parse(answer.slice(4));
+ assert.equal(reply.port,f.port);
+ assert.equal(reply.token,original);
+ const task=await f.api('tasks',{url:f.url+'/v.m4s'});
+ await assert.rejects(f.api('shutdown',{}),/409/);
+ const rpc={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_tasks',arguments:{}}};
+ const response=await f.cli(['mcp','--port',other],JSON.stringify(rpc)+'\n');
+ assert.ok(response.includes(task.id));
+ assert.equal(token(),original);
+ await f.stop();
+ await f.start();
+ assert.notEqual(token(),original);
+});
+
+test('simultaneous cold starts elect one engine and allow idle shutdown',async t=>{
+ const f=await fixture(t);
+ await f.stop();
+ const candidates=[f.port,f.port,f.port===17892?17893:17892];
+ const children=candidates.map(p=>f.startProc(['serve','--port',String(p)]));
+ t.after(()=>children.forEach(p=>{if(p.exitCode===null)p.kill();}));
+ await until(()=>children.filter(p=>p.exitCode===0).length===2);
+ const port=fs.readFileSync(path.join(f.root,'engine.port'),'utf8');
+ const token=fs.readFileSync(path.join(f.root,'session.token'),'utf8');
+ const owner=children.find(p=>p.exitCode===null);
+ assert.equal(String(candidates[children.indexOf(owner)]),port);
+ const result=await fetch('http://127.0.0.1:'+port+'/api/shutdown',{method:'POST',headers:{Authorization:'Bearer '+token}});
+ assert.equal(result.status,200);
+ await until(()=>owner.exitCode===0);
 });

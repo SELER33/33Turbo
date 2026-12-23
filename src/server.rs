@@ -124,7 +124,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/health", get(health_handler))
         .route("/api/update/:version", post(update_handler))
         .route("/api/update-status", get(update_status))
-        .route("/api/shutdown", post(shutdown_handler))
+        .route("/api/shutdown", post(idle_shutdown))
         .route("/api/speedtest", get(speedtest_status_handler))
         .route("/api/speedtest/start", post(speedtest_start_handler))
         .route("/api/speedtest/stop", post(speedtest_stop_handler))
@@ -167,6 +167,11 @@ pub async fn run_server(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let _ = SESSION_SHUTDOWN_TX.set(shutdown_tx.clone());
     spawn_windows_shutdown_listener(manager.clone());
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await.map_err(|e| format!("Cannot bind 127.0.0.1:{port}: {e}"))?;
+    crate::security::write_session_token(&session_token).map_err(|e| e.to_string())?;
+    std::fs::write(crate::security::session_token_path().with_file_name("engine.port"), port.to_string())
+        .map_err(|e| e.to_string())?;
     let state = ServerState {
         manager,
         speedtest: SpeedTestManager::new(),
@@ -176,11 +181,6 @@ pub async fn run_server(
     };
 
     let app = build_router(state);
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("无法绑定本地端口 127.0.0.1:{} ({})", port, e))?;
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -271,7 +271,7 @@ async fn security_middleware(
         }
     }
 
-    let mut resp = if req.method() == Method::GET || path == "/api/update/idle" {
+    let mut resp = if req.method() == Method::GET || matches!(path, "/api/update/idle" | "/api/shutdown") {
         next.run(req).await
     } else {
         let gate = UPDATE_GATE.read().await;
@@ -331,12 +331,7 @@ fn busy(st: &ServerState) -> bool {
 
 async fn update_handler(State(st): State<ServerState>, Path(target): Path<String>) -> Response {
     if target == "idle" {
-        let mut gate = UPDATE_GATE.write().await;
-        if *gate || busy(&st) {
-            return StatusCode::CONFLICT.into_response();
-        }
-        *gate = true;
-        return shutdown_handler(State(st)).await.into_response();
+        return idle_shutdown(State(st)).await;
     }
     if busy(&st) {
         return StatusCode::CONFLICT.into_response();
@@ -345,6 +340,15 @@ async fn update_handler(State(st): State<ServerState>, Path(target): Path<String
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error })).into_response(),
     }
+}
+
+async fn idle_shutdown(State(st): State<ServerState>) -> Response {
+    let mut gate = UPDATE_GATE.write().await;
+    if *gate || busy(&st) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    *gate = true;
+    shutdown_handler(State(st)).await.into_response()
 }
 
 async fn shutdown_handler(State(st): State<ServerState>) -> impl IntoResponse {

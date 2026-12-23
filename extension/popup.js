@@ -44,19 +44,9 @@ const endpoint = () => `http://127.0.0.1:${currentPort}`;
 
 async function getAuthToken(force = false) {
   if (!force && cachedAuthToken) return cachedAuthToken;
-  if (!force) {
-    try {
-      if (chrome.storage && chrome.storage.session) {
-        const s = await chrome.storage.session.get("engineSessionToken");
-        if (s && s.engineSessionToken) {
-          cachedAuthToken = s.engineSessionToken;
-          return cachedAuthToken;
-        }
-      }
-    } catch {}
-  }
   try {
     const resp = await sendBg({ type: "GET_TOKEN", port: currentPort, force });
+    currentPort = resp.port || currentPort;
     cachedAuthToken = resp.token || "";
     return cachedAuthToken;
   } catch {
@@ -71,7 +61,10 @@ async function apiFetch(path, options = {}) {
     if (tok) headers.Authorization = `Bearer ${tok}`;
     return fetch(`${endpoint()}${path}`, { ...options, headers });
   };
-  let res = await doReq(token);
+  let res = await doReq(token).catch(async err => {
+    if (token) await getAuthToken(true);
+    throw err;
+  });
   if (res.status === 401) {
     token = await getAuthToken(true);
     if (token) {
@@ -702,6 +695,7 @@ async function startEngine() {
   try {
     const res = await sendBg({ type: "START_ENGINE", port: currentPort });
     if (res && res.resp && res.resp.token) {
+      currentPort = res.resp.port || currentPort;
       cachedAuthToken = res.resp.token;
     }
     showToast("下载引擎已在后台静默启动（无黑窗）");
@@ -865,6 +859,7 @@ document.getElementById("reinstall").addEventListener("click", () => document.ge
 document.getElementById("repairHost").addEventListener("click", async () => {
   try {
     const result = await sendBg({ type: "REPAIR_HOST", port: currentPort });
+    currentPort = result.resp.port || currentPort;
     cachedAuthToken = result.resp.token || "";
     await refresh();
     showToast(engineOnline ? "连接已恢复" : "请重新运行 33Turbo.exe");

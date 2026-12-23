@@ -7,7 +7,7 @@ use crate::security;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct EmbeddedAsset {
     rel_path: &'static str,
@@ -120,7 +120,7 @@ pub fn extract_extension_to(target_dir: &Path) -> Result<(), String> {
 /// 3. Silently start background engine daemon (no cmd window) if not already running
 pub fn perform_portable_install(port_override: Option<u16>) -> Result<InstallOutcome, String> {
     let cfg = AppConfig::load();
-    let port = port_override.unwrap_or(cfg.port);
+    let port = security::active_port().or(port_override).unwrap_or(cfg.port);
     let ext_dir = resolve_portable_extension_dir();
     let already_installed_here = ext_dir.join("manifest.json").exists();
 
@@ -134,14 +134,14 @@ pub fn perform_portable_install(port_override: Option<u16>) -> Result<InstallOut
     let mut running = is_port_listening(port);
     if !running {
         spawn_detached_engine(port)?;
-        running = wait_for_port(port, Duration::from_millis(3500));
+        running = crate::native_host::wait_for_port(port, Duration::from_millis(3500));
     }
 
     Ok(InstallOutcome {
         extension_dir: ext_dir,
         manifest_path,
         engine_running: running,
-        port,
+        port: security::active_port().unwrap_or(port),
         already_installed_here,
     })
 }
@@ -149,10 +149,10 @@ pub fn perform_portable_install(port_override: Option<u16>) -> Result<InstallOut
 /// Cleanly uninstall: stop engine, remove Native Messaging registry entries & manifest file.
 pub fn perform_uninstall() -> Result<(), String> {
     let cfg = AppConfig::load();
-    if is_port_listening(cfg.port) {
-        let _ = send_local_shutdown(cfg.port);
+    let port = security::active_port().unwrap_or(cfg.port);
+    if is_port_listening(port) {
+        send_local_shutdown(port).map_err(|e| e.to_string())?;
     }
-    security::remove_session_token();
 
     let manifest_path = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -313,16 +313,6 @@ fn is_port_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
-fn wait_for_port(port: u16, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if is_port_listening(port) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    false
-}
 
 #[cfg(test)]
 mod tests {

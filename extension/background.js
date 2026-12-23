@@ -37,6 +37,7 @@ const activeBrowserHandovers = new Map();
 let startingEnginePromise = null;
 let handoverPollTimer = null;
 let cachedSessionToken = "";
+let enginePort = 0;
 
 const SETTINGS_VERSION = 5;
 
@@ -450,7 +451,7 @@ async function getSettings() {
 }
 
 function endpointOf(port) {
-  return `http://127.0.0.1:${port || 17890}`;
+  return `http://127.0.0.1:${enginePort || port || 17890}`;
 }
 
 function isLocalhostUrl(urlStr) {
@@ -499,14 +500,15 @@ function isFreshActiveDownload(item, nowMs = Date.now(), bootTimeMs = SW_BOOT_TI
   return true;
 }
 
-async function saveSessionToken(token) {
+async function saveSessionToken(token, port) {
+  enginePort = token ? Number(port) || 0 : 0;
   cachedSessionToken = token || "";
   try {
     if (chrome.storage && chrome.storage.session) {
       if (cachedSessionToken) {
-        await chrome.storage.session.set({ engineSessionToken: cachedSessionToken });
+        await chrome.storage.session.set({ engineSessionToken: cachedSessionToken, enginePort });
       } else {
-        await chrome.storage.session.remove("engineSessionToken");
+        await chrome.storage.session.remove(["engineSessionToken","enginePort"]);
       }
     }
   } catch {}
@@ -517,8 +519,9 @@ async function getSessionToken(port, forceRefresh = false) {
     if (cachedSessionToken) return cachedSessionToken;
     try {
       if (chrome.storage && chrome.storage.session) {
-        const s = await chrome.storage.session.get("engineSessionToken");
+        const s = await chrome.storage.session.get(["engineSessionToken","enginePort"]);
         if (s && s.engineSessionToken) {
+          enginePort = s.enginePort || 0;
           cachedSessionToken = s.engineSessionToken;
           return cachedSessionToken;
         }
@@ -528,7 +531,7 @@ async function getSessionToken(port, forceRefresh = false) {
   try {
     const resp = await callNativeHost({ action: "token", port });
     if (resp && resp.token) {
-      await saveSessionToken(resp.token);
+      await saveSessionToken(resp.token, resp.port);
       return resp.token;
     }
     if (resp && !resp.running) {
@@ -545,7 +548,10 @@ async function authFetch(port, path, options = {}) {
     if (tok) headers.Authorization = `Bearer ${tok}`;
     return fetch(`${endpointOf(port)}${path}`, { ...options, headers });
   };
-  let res = await doReq(token);
+  let res = await doReq(token).catch(async err => {
+    await getSessionToken(port, true);
+    throw err;
+  });
   if (res.status === 401) {
     token = await getSessionToken(port, true);
     if (token) {
@@ -626,7 +632,7 @@ async function ensureEngineRunning(port) {
     try {
       const resp = await callNativeHost({ action: "start", port });
       if (resp && resp.token) {
-        await saveSessionToken(resp.token);
+        await saveSessionToken(resp.token, resp.port);
       }
       return !!resp.running;
     } finally {
@@ -1009,7 +1015,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       if (msg.type === "REPAIR_HOST") {
         if (_sender.url !== chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板修复");
         const resp = await callNativeHost({ action: "repair", port });
-        await saveSessionToken(resp.token || "");
+        await saveSessionToken(resp.token || "", resp.port);
         sendResponse({ ok: true, resp });
       } else if (msg.type === "CHECK_UPDATE") {
         if (_sender.url !== chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板更新");
@@ -1017,17 +1023,21 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       } else if (msg.type === "START_ENGINE") {
         const resp = await callNativeHost({ action: "start", port });
         if (resp && resp.token) {
-          await saveSessionToken(resp.token);
+          await saveSessionToken(resp.token, resp.port);
         }
         sendResponse({ ok: true, resp });
       } else if (msg.type === "GET_TOKEN") {
         const token = await getSessionToken(port, !!msg.force);
-        sendResponse({ ok: true, token });
+        sendResponse({ ok: true, token, port: enginePort });
       } else if (msg.type === "STOP_ENGINE") {
-        stopHandoverWatcher();
         try {
           const r = await authFetch(port, "/api/shutdown", { method: "POST" });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          if (r.status === 409) {
+            sendResponse({ ok:false, error:"共享引擎正忙，请先完成或暂停下载并停止测速" });
+            return;
+          }
+          if (!r.ok) throw Error("停止失败");
+          stopHandoverWatcher();
           await saveSessionToken("");
           sendResponse({ ok: true });
         } catch {

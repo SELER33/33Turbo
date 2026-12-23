@@ -253,17 +253,21 @@ fn main() {
             cfg.sanitize();
             let port = cfg.port;
             let session_token = security::generate_random_hex_token();
-            if let Err(e) = security::write_session_token(&session_token) {
-                eprintln!("[Error] 写入本地会话令牌失败: {}", e);
-                std::process::exit(1);
-            }
+            let _owner = match security::claim_engine() {
+                Ok(Some(file)) => file,
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("Cannot acquire engine lock: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let _ = std::fs::remove_file(security::session_token_path().with_file_name("engine.port"));
             let mgr = DownloadManager::new(cfg);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("failed to build tokio runtime");
             if let Err(e) = rt.block_on(server::run_server(mgr, port, session_token)) {
-                security::remove_session_token();
                 eprintln!("[Error] {}", e);
                 std::process::exit(1);
             }

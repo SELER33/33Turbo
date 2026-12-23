@@ -293,7 +293,9 @@ async fn api_request(
     path: &str,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value), String> {
+    let port = security::active_port().unwrap_or(port);
     let mut token = ensure_engine_and_token(port)?;
+    let port = security::active_port().unwrap_or(port);
     let url = format!("http://127.0.0.1:{}{}", port, path);
 
     for attempt in 0..2u8 {

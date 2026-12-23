@@ -91,7 +91,7 @@ pub fn run_native_host() {
 
 fn handle_request(req: NativeRequest) -> NativeResponse {
     let cfg = AppConfig::load();
-    let port = req.port.unwrap_or(cfg.port);
+    let port = security::active_port().or(req.port).unwrap_or(cfg.port);
 
     match req.action.as_str() {
         "status" | "token" => {
@@ -131,6 +131,7 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
             match spawn_detached_engine(port) {
                 Ok(()) => {
                     let ready = wait_for_port(port, Duration::from_millis(3500));
+                    let port = security::active_port().unwrap_or(port);
                     let token = if ready {
                         wait_for_session_token(Duration::from_millis(800))
                     } else {
@@ -201,10 +202,10 @@ pub fn is_port_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
-pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
+pub fn wait_for_port(_port: u16, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if is_port_listening(port) {
+        if security::active_port().is_some() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(60));
@@ -248,7 +249,10 @@ pub fn send_local_shutdown(port: u16) -> io::Result<()> {
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
     let mut buf = [0u8; 256];
-    let _ = stream.read(&mut buf);
+    let count = stream.read(&mut buf)?;
+    if !buf[..count].starts_with(b"HTTP/1.1 200") {
+        return Err(io::Error::other("引擎有活动任务或拒绝停止"));
+    }
     Ok(())
 }
 

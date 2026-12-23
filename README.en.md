@@ -6,7 +6,9 @@ A **single-file portable Windows download manager** that fuses a **Rust high-spe
 
 Designed to solve slow single-stream browser downloads on GitHub Releases, large AI model weights, and high-latency/lossy networks, 33Turbo implements an enhanced PCL2 `ModNet`-style dynamic work-stealing scheduler with all visual controls tucked neatly inside the browser extension popup.
 
-## What's new in v1.3.1
+## What's new in v1.3.2
+
+Browser and MCP clients share a single per-user engine across ports. Active downloads, queued work, file delivery and speed tests block shutdown. Close legacy engines before upgrading.
 
 Starting with updates from 1.3.1, the installed engine downloads the signature and package first, with parallel ranges and resume where supported. A failed or timed-out transfer or invalid package triggers a system download. Signature verification remains mandatory.
 
