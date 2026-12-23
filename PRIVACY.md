@@ -1,19 +1,21 @@
 # Privacy Policy / 隐私政策 — 33Turbo
 
-Last Updated / 更新日期: 2026-12-20
+Last Updated / 更新日期: 2026-12-23
 
 ## Overview / 概述
 
-**33Turbo** is a local multi-connection download manager companion extension for Microsoft Edge and Chrome. It communicates exclusively with the user's own local native engine (`33Turbo.exe`) listening on loopback `127.0.0.1`.
+**33Turbo** is a local multi-connection download manager companion extension for Microsoft Edge and Chrome. It controls downloads through the user's own local native engine (`33Turbo.exe`) listening on loopback `127.0.0.1`.
 
-**33Turbo** 是一款配合本机多线程下载引擎（`33Turbo.exe`）使用的浏览器下载助手扩展，仅与用户本机回环地址 `127.0.0.1` 通信。
+**33Turbo** 是一款配合本机多线程下载引擎（`33Turbo.exe`）使用的浏览器下载助手扩展，通过用户本机回环地址 `127.0.0.1` 通信。
 
 ---
+
+**Updates / 更新** — When enabled, the extension checks GitHub Releases every six hours while the engine is online. GitHub receives ordinary network metadata such as IP and user agent. The engine retrieves the signature and package from GitHub. No download URLs, cookies or task history are included in update checks. Disable automatic updates in Settings. / 引擎在线时默认每六小时查询 GitHub 发行版，GitHub 可见 IP 和客户端标识等网络信息。更新仅请求版本、签名及安装包，不附带下载链接、Cookie 或历史记录。可在设置中关闭自动更新。
 
 ## 1. Data Collection & Transmission / 数据收集与传输
 
 - **Zero Telemetry / 零遥测**：33Turbo does **not** collect, track, sell, or transmit any browsing history, analytics, crash reports, or personal information to the developer or any third-party server.
-- **Local-Only Processing / 仅本机处理**：All communication happens strictly between the browser extension and the local `33Turbo.exe` process running on `127.0.0.1` (authenticated via a per-session 256-bit random Bearer Token delivered over Chrome/Edge Native Messaging).
+- **Local-Only Processing / 仅本机处理**：Download control messages pass between the browser extension and the local `33Turbo.exe` process running on `127.0.0.1` (authenticated via a per-session 256-bit random Bearer Token delivered over Chrome/Edge Native Messaging).
 
 ---
 

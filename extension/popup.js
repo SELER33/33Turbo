@@ -491,7 +491,20 @@ async function refresh() {
     clearTimeout(timer);
     if (!healthRes.ok) throw new Error("offline");
 
+    const health = await healthRes.json();
+    const ext = chrome.runtime.getManifest().version;
+    const mismatch = ext.split(".")[0] !== health.version.split(".")[0];
+    document.getElementById("versions").textContent = "扩展 " + ext + " · 引擎 " + health.version +
+      (mismatch ? " · 主版本不一致，请升级" : ext !== health.version ? " · 有版本差异" : "");
     const wasOffline = !engineOnline;
+    if (wasOffline) {
+      apiFetch("/api/update-status").then(r => r.ok ? r.text() : "").then(text => {
+        const [version, state] = text.split(" ");
+        const states = { installed: "更新完成", checking: "正在验签", waiting: "等待空闲",
+          deferred: "暂未更新，请稍后重试", rollback: "已回滚", repair: "请重新安装引擎" };
+        if (states[state]) document.getElementById("updateResult").textContent = version + " · " + states[state];
+      }).catch(() => {});
+    }
     const [tasks, stSnap] = await Promise.all([
       apiFetch("/api/tasks").then((r) => r.json()),
       apiFetch("/api/speedtest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
@@ -694,7 +707,7 @@ async function startEngine() {
     showToast("下载引擎已在后台静默启动（无黑窗）");
   } catch (err) {
     const msg = String(err.message || err);
-    errBox.textContent = `启动失败：${msg}。如首次使用请先下载并双击 33Turbo.exe；如移动过目录请运行 33Turbo.exe register-host --extension-id ${chrome.runtime.id}`;
+    errBox.textContent = `启动失败：${msg}。如首次使用请先下载并双击 33Turbo.exe；如移动过目录，重新双击 33Turbo.exe 即可修复。`;
     errBox.classList.remove("hidden");
     showToast("启动引擎失败", true);
   } finally {
@@ -837,6 +850,25 @@ document.getElementById("toggleSiteBtn").addEventListener("click", async () => {
 document.getElementById("toggleEngineBtn").addEventListener("click", () => {
   if (engineOnline) stopEngine();
   else startEngine();
+});
+const updateChoice = document.getElementById("autoUpdate");
+chrome.storage.local.get("autoUpdate").then(({ autoUpdate = true }) => { updateChoice.checked = autoUpdate; });
+updateChoice.addEventListener("change", () => chrome.storage.local.set({ autoUpdate: updateChoice.checked }));
+document.getElementById("checkUpdate").addEventListener("click", async () => {
+  const output = document.getElementById("updateResult");
+  output.textContent = "正在检查…";
+  try {
+    output.textContent = (await sendBg({ type: "CHECK_UPDATE" })).message;
+  } catch (err) { output.textContent = err.message; }
+});
+document.getElementById("reinstall").addEventListener("click", () => document.getElementById("downloadEngineBtn").click());
+document.getElementById("repairHost").addEventListener("click", async () => {
+  try {
+    const result = await sendBg({ type: "REPAIR_HOST", port: currentPort });
+    cachedAuthToken = result.resp.token || "";
+    await refresh();
+    showToast(engineOnline ? "连接已恢复" : "请重新运行 33Turbo.exe");
+  } catch { showToast("请下载并运行最新版 33Turbo.exe 修复注册", true); }
 });
 document.getElementById("bigStartBtn").addEventListener("click", startEngine);
 document.getElementById("downloadEngineBtn").addEventListener("click", () => {

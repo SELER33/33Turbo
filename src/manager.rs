@@ -372,23 +372,23 @@ impl DownloadManager {
         Ok(new_cfg)
     }
 
-    pub fn add_task(&self, req: DownloadRequest) -> ProgressSnapshot {
-        let snap = self.enqueue_task_inner(req);
+    pub fn add_task(&self, req: DownloadRequest) -> (ProgressSnapshot, bool) {
+        let (snap, created) = self.enqueue_task_inner(req);
         self.schedule_next();
-        self.get_task(&snap.id).unwrap_or(snap)
+        (self.get_task(&snap.id).unwrap_or(snap), created)
     }
 
     pub fn add_tasks_batch(&self, reqs: Vec<DownloadRequest>) -> Vec<ProgressSnapshot> {
         let mut ids = Vec::with_capacity(reqs.len());
         for req in reqs {
-            let snap = self.enqueue_task_inner(req);
+            let (snap, _) = self.enqueue_task_inner(req);
             ids.push(snap.id);
         }
         self.schedule_next();
         ids.into_iter().filter_map(|id| self.get_task(&id)).collect()
     }
 
-    fn enqueue_task_inner(&self, mut req: DownloadRequest) -> ProgressSnapshot {
+    fn enqueue_task_inner(&self, mut req: DownloadRequest) -> (ProgressSnapshot, bool) {
         let cfg = self.get_config();
         if req.save_dir.as_os_str().is_empty() {
             req.save_dir = PathBuf::from(&cfg.download_dir);
@@ -421,7 +421,7 @@ impl DownloadManager {
                         TaskStatus::Running | TaskStatus::Queued
                     )
             }) {
-                return lock_or_recover(&existing.snapshot).clone();
+                return (lock_or_recover(&existing.snapshot).clone(), false);
             }
             map.insert(
                 id,
@@ -437,7 +437,7 @@ impl DownloadManager {
                 },
             );
         }
-        initial
+        (initial, true)
     }
 
     /// Promote waiting `Queued` tasks into `Running` up to `config.max_concurrent_tasks`.
@@ -1105,7 +1105,7 @@ impl DownloadManager {
         }
 
         self.remove_task(id);
-        Ok(self.add_task(req))
+        Ok(self.add_task(req).0)
     }
 
     pub fn remove_task(&self, id: &str) -> bool {
@@ -1341,7 +1341,11 @@ mod tests {
             })
             .collect();
 
+        let duplicate = reqs[3].clone();
         let snaps = mgr.add_tasks_batch(reqs);
+        let (existing, created) = mgr.add_task(duplicate);
+        assert!(!created);
+        assert_eq!(existing.id, snaps[3].id);
         assert_eq!(snaps.len(), 4);
         let queued_now = snaps.iter().filter(|s| s.status == TaskStatus::Queued).count();
         let running_now = snaps.iter().filter(|s| s.status == TaskStatus::Running).count();

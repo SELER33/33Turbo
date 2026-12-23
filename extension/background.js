@@ -1,4 +1,31 @@
 const NATIVE_HOST = "com.turbodl.host";
+const nativeFallback = new Map();
+async function resumeOriginal(id) {
+  try {
+    await chrome.downloads.resume(id);
+    if (chrome.downloads.search) {
+      const [item] = await chrome.downloads.search({ id });
+      if (!item || item.paused || item.state === "interrupted") throw Error("paused");
+    }
+    notify("已交还浏览器", "请在浏览器下载列表查看进度。");
+  } catch {
+    notify("浏览器未能自动继续", "请从下载列表手动继续，或返回来源页重新获取链接。");
+  }
+}
+
+async function removeProbe(port, id) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await authFetch(port, "/api/tasks/" + encodeURIComponent(id), {
+        method: "DELETE", signal: globalThis.AbortSignal?.timeout(2500)
+      });
+      if (res.ok || res.status === 404) return true;
+    } catch {}
+  }
+  notify("引擎清理未确认", "请检查扩展中的下载任务，避免重复下载。");
+  return false;
+}
+
 const HANDOVER_ALARM = "turbodl-handover-check";
 const ONE_GIB = 1024 * 1024 * 1024;
 // Record when this Service Worker booted to filter out historical downloads replayed on startup/reinstall.
@@ -556,6 +583,40 @@ function callNativeHost(payload) {
   });
 }
 
+function newerVersion(candidate, current) {
+  const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+  if (!stable.test(candidate) || !stable.test(current)) return false;
+  const parts = current.split(".").map(Number);
+  const diff = candidate.split(".").map((n, i) => Number(n) - parts[i]);
+  return diff.find(n => n !== 0) > 0;
+}
+
+async function checkUpdate(manual) {
+  const { autoUpdate = true } = await chrome.storage.local.get("autoUpdate");
+  if (!manual && !autoUpdate) return;
+  const { port } = await getSettings();
+  if (!await isEngineOnline(port)) return "请先启动引擎";
+  const health = await (await authFetch(port, "/api/health")).json();
+  const response = await fetch("https://api.github.com/repos/SELER33/33Turbo/releases/latest", {
+    credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw Error("无法检查 GitHub 发行版");
+  const release = await response.json();
+  const target = release.tag_name?.replace(/^v/, "");
+  if (!newerVersion(target, health.version)) return "已是最新稳定版";
+  if (newerVersion(target.split(".")[0] + ".0.0", chrome.runtime.getManifest().version))
+    return "请先升级浏览器扩展";
+  if (!["33Turbo.exe", "33Turbo.exe.sig"].every(name => release.assets?.some(a => a.name === name)))
+    return "新版正在发布，等待签名";
+  const result = await authFetch(port, "/api/update/" + target, { method: "POST" });
+  if (result.status === 409) {
+    chrome.alarms.create("turbo-retry", { delayInMinutes: 10 });
+    return "任务进行中，已启用自动更新时将在 10 分钟后重试";
+  }
+  if (!result.ok) return "请下载最新版引擎并运行一次";
+  return "正在验证新版，成功后将自动重启引擎";
+}
+
 async function ensureEngineRunning(port) {
   if (await isEngineOnline(port)) return true;
   if (startingEnginePromise) {
@@ -629,6 +690,7 @@ async function dispatchToEngine({
     throw new Error(body.error || `HTTP ${res.status}`);
   }
   const task = await res.json();
+  task.reused = res.status === 200;
   if (browserHandover) {
     startHandoverWatcher(port);
   }
@@ -637,20 +699,20 @@ async function dispatchToEngine({
 
 // Wait briefly (<= 1.8s) to verify the engine's first packet succeeds before cancelling Chrome's download.
 // If the site rejects the engine (e.g. WAF 403 / one-time token 410), returns "failed" so we can seamlessly resume Chrome!
-async function verifyEngineTakeover(port, taskId, timeoutMs = 1800) {
+async function verifyEngineTakeover(port, taskId, timeoutMs = 1800, initialBytes = 0) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 120));
     try {
-      const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}`);
+      const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}`, { signal: globalThis.AbortSignal?.timeout(Math.max(1, deadline - Date.now())) });
       if (!res.ok) return "failed";
       const t = await res.json();
+      if (t.status === "queued") return "waiting";
       if (t.status === "failed" || t.status === "cancelled" || t.status === "paused") return "failed";
       if (
-        t.downloaded > 0 ||
+        t.downloaded > initialBytes ||
         t.status === "finished" ||
-        t.status === "handover" ||
-        t.status === "queued"
+        t.status === "handover"
       ) {
         return "ok";
       }
@@ -703,6 +765,31 @@ async function getPendingUrlRefresh() {
   return pendingUrlRefresh;
 }
 
+async function reconcileHandover(taskId, port) {
+  const key = "delivery:" + taskId;
+  const saved = await chrome.storage.session.get(key);
+  const id = saved[key] ?? [...activeBrowserHandovers].find(([, info]) => info.taskId === taskId)?.[0];
+  if (!Number.isInteger(id)) return false;
+  const [item] = await chrome.downloads.search({ id });
+  if (item?.state === "in_progress") {
+    activeBrowserHandovers.set(id, { taskId, port });
+    startedHandoverTaskIds.add(taskId);
+    return true;
+  }
+  const complete = item?.state === "complete";
+  const route = complete ? "handover-complete" : "handover-fallback";
+  const res = await authFetch(port, "/api/tasks/" + encodeURIComponent(taskId) + "/" + route, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ browser_path: item?.filename || null })
+  });
+  if (res.ok || res.status === 404) {
+    await chrome.storage.session.remove(key);
+    activeBrowserHandovers.delete(id);
+    startedHandoverTaskIds.delete(taskId);
+  }
+  return true;
+}
+
 async function triggerBrowserHandover(task, port) {
   if (startedHandoverTaskIds.has(task.id)) return;
   startedHandoverTaskIds.add(task.id);
@@ -719,6 +806,8 @@ async function triggerBrowserHandover(task, port) {
     });
     if (typeof dlId === "number") {
       activeBrowserHandovers.set(dlId, { taskId: task.id, port });
+      await chrome.storage.session.set({ ["delivery:" + task.id]: dlId }).catch(() => {});
+      await reconcileHandover(task.id, port).catch(() => {});
     } else {
       throw new Error("未获得有效的浏览器下载 ID");
     }
@@ -738,13 +827,20 @@ async function checkPendingHandovers(portOverride) {
     const res = await authFetch(port, "/api/tasks");
     if (!res.ok) return false;
     const tasks = await res.json();
+    for (const [id, meta] of activeBrowserHandovers) {
+      if (!tasks.some(t => t.id === meta.taskId && t.status === "handover")) {
+        activeBrowserHandovers.delete(id);
+        startedHandoverTaskIds.delete(meta.taskId);
+        await chrome.storage.session.remove("delivery:" + meta.taskId);
+      }
+    }
     let hasActiveOrHandover = false;
     for (const t of tasks) {
       if (t.status === "queued" || t.status === "running" || t.status === "handover") {
         hasActiveOrHandover = true;
       }
-      if (t.status === "handover" && t.handover_pending && !startedHandoverTaskIds.has(t.id)) {
-        triggerBrowserHandover(t, port);
+      if (t.status === "handover" && t.handover_pending) {
+        if (!await reconcileHandover(t.id, port) && t.handover_token) await triggerBrowserHandover(t, port);
       }
     }
     if (!hasActiveOrHandover && activeBrowserHandovers.size === 0) {
@@ -752,7 +848,8 @@ async function checkPendingHandovers(portOverride) {
     }
     return hasActiveOrHandover;
   } catch {
-    stopHandoverWatcher();
+    if (handoverPollTimer) clearInterval(handoverPollTimer);
+    handoverPollTimer = null;
     return false;
   }
 }
@@ -887,7 +984,11 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   });
 
   if (chrome.alarms) {
+    chrome.alarms.get("turbo-update").then(alarm => {
+      if (!alarm) chrome.alarms.create("turbo-update", { delayInMinutes: 2, periodInMinutes: 360 });
+    });
     chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name === "turbo-update" || alarm.name === "turbo-retry") checkUpdate(false).catch(() => {});
       if (alarm.name === HANDOVER_ALARM) {
         checkPendingHandovers();
       }
@@ -895,39 +996,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
   }
 
   chrome.downloads.onChanged.addListener(async (delta) => {
+    if (!delta.state || delta.state.current === "in_progress") return;
     const meta = activeBrowserHandovers.get(delta.id);
-    if (!meta || !delta.state || !delta.state.current) return;
-
-    if (delta.state.current === "complete") {
-      activeBrowserHandovers.delete(delta.id);
-      let browserPath = null;
-      try {
-        const found = await chrome.downloads.search({ id: delta.id });
-        if (found && found[0] && found[0].filename) {
-          browserPath = found[0].filename;
-        }
-      } catch {}
-      await authFetch(
-        meta.port,
-        `/api/tasks/${encodeURIComponent(meta.taskId)}/handover-complete`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ browser_path: browserPath })
-        }
-      ).catch(() => {});
-      startedHandoverTaskIds.delete(meta.taskId);
-      checkPendingHandovers(meta.port);
-    } else if (delta.state.current === "interrupted") {
-      activeBrowserHandovers.delete(delta.id);
-      await authFetch(
-        meta.port,
-        `/api/tasks/${encodeURIComponent(meta.taskId)}/handover-fallback`,
-        { method: "POST" }
-      ).catch(() => {});
-      startedHandoverTaskIds.delete(meta.taskId);
-      checkPendingHandovers(meta.port);
-    }
+    if (meta) await reconcileHandover(meta.taskId, meta.port).catch(() => {});
   });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -935,7 +1006,15 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     (async () => {
       const settings = await getSettings();
       const port = Number(msg.port) || settings.port;
-      if (msg.type === "START_ENGINE") {
+      if (msg.type === "REPAIR_HOST") {
+        if (_sender.url !== chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板修复");
+        const resp = await callNativeHost({ action: "repair", port });
+        await saveSessionToken(resp.token || "");
+        sendResponse({ ok: true, resp });
+      } else if (msg.type === "CHECK_UPDATE") {
+        if (_sender.url !== chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板更新");
+        sendResponse({ ok: true, message: await checkUpdate(true) });
+      } else if (msg.type === "START_ENGINE") {
         const resp = await callNativeHost({ action: "start", port });
         if (resp && resp.token) {
           await saveSessionToken(resp.token);
@@ -962,6 +1041,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       } else if (msg.type === "START_URL_REFRESH") {
         const pending = {
           taskId: msg.taskId,
+          origin: /^https?:\/\//.test(msg.referer) ? new URL(msg.referer).origin : null,
           filename: msg.filename || "文件",
           port,
           expiresAt: Date.now() + 180_000
@@ -1097,7 +1177,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           });
           const verdict = await verifyEngineTakeover(port, task.id, 1800);
           if (verdict !== "ok") {
-            await authFetch(port, `/api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" }).catch(() => {});
+            if (!task.reused) await removeProbe(port, task.id);
+            nativeFallback.set(url, Date.now() + 5000);
             sendResponse({ ok: true, handled: false });
             return;
           }
@@ -1145,6 +1226,13 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       return;
     }
     if (isLocalhostUrl(targetUrl)) return;
+    for (const [url, expiry] of nativeFallback) {
+      if (expiry < Date.now()) nativeFallback.delete(url);
+      else if (url === targetUrl || url === item.url) {
+        nativeFallback.delete(url);
+        return;
+      }
+    }
     // Never intercept our own companion installer download (33Turbo.exe)
     if (
       /^https:\/\/github\.com\/SELER33\/(turbo-dl|33Turbo)\/releases\/.*\/(33Turbo|Turbo-DL|turbo-dl)\.exe(\?|#|$)/i.test(targetUrl) ||
@@ -1158,7 +1246,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
     // Priority 0: Check if user clicked「🔄 换链续传」and we are waiting to capture a fresh signed URL!
     const pendingRefresh = await getPendingUrlRefresh();
-    if (pendingRefresh) {
+    const source = item.referrer || reqCtx.referer;
+    if (pendingRefresh && !reqCtx.isPost && (!pendingRefresh.origin ||
+        (source && URL.canParse(source) && pendingRefresh.origin === new URL(source).origin))) {
       handledDownloadIds.add(item.id);
       await chrome.storage.local.remove("pendingUrlRefresh");
       try {
@@ -1172,7 +1262,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           extraHeaders: reqCtx.extraHeaders,
           port: pendingRefresh.port || settings.port
         });
-        await chrome.downloads.cancel(item.id).catch(() => {});
+        const refreshPort = pendingRefresh.port || settings.port;
+        const verdict = await verifyEngineTakeover(refreshPort, resumed.id, 1800, resumed.downloaded || 0);
+        if (verdict !== "ok") {
+          await authFetch(refreshPort, "/api/tasks/" + encodeURIComponent(resumed.id) + "/pause", { method: "POST" });
+          notify("换链未确认", "浏览器继续下载，原任务保留。");
+          return;
+        }
+        await chrome.downloads.cancel(item.id);
         await chrome.downloads.erase({ id: item.id }).catch(() => {});
         notify(
           "33Turbo 换链续传已启动",
@@ -1194,7 +1291,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     if (isExcludedExtension(targetUrl, extractBaseName(item.filename), settings.excludeExtensions)) {
       return;
     }
-    if (reqCtx.isPost) {
+    if (reqCtx.isPost || (item.canResume === false && item.bytesReceived > 0)) {
       // POST form downloads cannot be replayed safely as GET; let Chrome finish natively without error.
       return;
     }
@@ -1246,18 +1343,18 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
       const verdict = await verifyEngineTakeover(settings.port, task.id, 1800);
       if (verdict !== "ok") {
-        await authFetch(settings.port, `/api/tasks/${encodeURIComponent(task.id)}`, {
-          method: "DELETE"
-        }).catch(() => {});
-        await chrome.downloads.resume(item.id).catch(() => {});
-        notify(
-          "已自动交还浏览器原生下载",
-          "引擎未确认接管，已请求浏览器继续下载。"
-        );
+        if (!task.reused) await removeProbe(settings.port, task.id);
+        await resumeOriginal(item.id);
         return;
       }
 
-      await chrome.downloads.cancel(item.id).catch(() => {});
+      try {
+        await chrome.downloads.cancel(item.id);
+      } catch {
+        if (!task.reused) await removeProbe(settings.port, task.id);
+        await resumeOriginal(item.id);
+        return;
+      }
       await chrome.downloads.erase({ id: item.id }).catch(() => {});
       const hint = !useHandover
         ? "完成后直接落盘到下载目录"
@@ -1267,7 +1364,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       notify("33Turbo 已接管高速下载", `${task.filename}（${hint}）`);
     } catch (err) {
       console.warn("[33Turbo] 接管失败，自动恢复浏览器下载:");
-      await chrome.downloads.resume(item.id).catch(() => {});
+      await resumeOriginal(item.id);
     }
   });
 }

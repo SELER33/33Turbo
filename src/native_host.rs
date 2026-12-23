@@ -110,6 +110,13 @@ fn handle_request(req: NativeRequest) -> NativeResponse {
                 error: None,
             }
         }
+        "repair" => {
+            let trusted = TRUSTED_EXTENSION_IDS.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            if let Err(error) = register_native_host(&trusted) {
+                return NativeResponse { ok: false, running: false, started: None, port, token: None, error: Some(error) };
+            }
+            handle_request(NativeRequest { action: "start".into(), port: Some(port) })
+        }
         "start" => {
             if is_port_listening(port) {
                 return NativeResponse {

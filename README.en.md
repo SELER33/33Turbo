@@ -6,7 +6,9 @@ A **single-file portable Windows download manager** that fuses a **Rust high-spe
 
 Designed to solve slow single-stream browser downloads on GitHub Releases, large AI model weights, and high-latency/lossy networks, 33Turbo implements an enhanced PCL2 `ModNet`-style dynamic work-stealing scheduler with all visual controls tucked neatly inside the browser extension popup.
 
-## What's new in v1.2.0
+## What's new in v1.3.0
+
+Queued probes preserve browser downloads. The popup shows component versions and offers connection repair. Run the new EXE once to upgrade older installations, restart the engine when idle and reload unpacked extensions. Store extensions update through their stores. By default, the extension checks GitHub every six hours while the Windows engine is online. Disable automatic updates in Settings. The Windows PowerShell updater verifies the signed version and SHA-256, waits for idle, checks health and attempts rollback on failure.
 
 - Resume managed HLS VOD, static DASH and dual-track downloads after restart. Verified fragments are reused. A new URL or authorization may be required.
 - Run `33Turbo.exe setup-ai` from a permanent location. Add `--check` to diagnose the integration or `--uninstall` to restore managed files. See [AI integrations](ai-integrations/README.md).

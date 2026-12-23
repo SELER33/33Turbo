@@ -132,6 +132,18 @@
   <!-- Tab 3: All Settings Consolidated -->
   <section id="tab-settings" class="tab-pane">
     <div class="card">
+      <div class="card-title" id="versions">版本与更新</div>
+      <div class="row between item">
+        <label><input id="autoUpdate" type="checkbox" checked /> 空闲时自动更新引擎</label>
+        <button id="checkUpdate" class="btn-mini">检查并更新</button>
+      </div>
+      <div class="row between item">
+        <button id="repairHost" class="btn-mini">修复连接</button>
+        <button id="reinstall" class="btn-mini">下载最新版引擎</button>
+      </div>
+      <div id="updateResult" role="status"></div>
+    </div>
+    <div class="card">
       <div class="card-title">浏览器接管设置</div>
       <div class="row between item">
         <span>自动接管浏览器下载</span>

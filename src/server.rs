@@ -22,6 +22,8 @@ use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+// Serialize the idle check against all task mutations, including concurrent MCP requests.
+static UPDATE_GATE: tokio::sync::RwLock<bool> = tokio::sync::RwLock::const_new(false);
 static SESSION_SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
 #[derive(Clone)]
@@ -120,6 +122,8 @@ pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/", get(health_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/update/:version", post(update_handler))
+        .route("/api/update-status", get(update_status))
         .route("/api/shutdown", post(shutdown_handler))
         .route("/api/speedtest", get(speedtest_status_handler))
         .route("/api/speedtest/start", post(speedtest_start_handler))
@@ -267,7 +271,16 @@ async fn security_middleware(
         }
     }
 
-    let mut resp = next.run(req).await;
+    let mut resp = if req.method() == Method::GET || path == "/api/update/idle" {
+        next.run(req).await
+    } else {
+        let gate = UPDATE_GATE.read().await;
+        if *gate {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else {
+            next.run(req).await
+        }
+    };
     apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
     resp
 }
@@ -302,6 +315,36 @@ async fn health_handler(State(st): State<ServerState>) -> Json<HealthResponse> {
         max_concurrent_tasks: cfg.max_concurrent_tasks,
         download_dir: cfg.download_dir,
     })
+}
+
+async fn update_status() -> String {
+    let path = crate::security::session_token_path().with_file_name("update-status.txt");
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn busy(st: &ServerState) -> bool {
+    use crate::downloader::TaskStatus::*;
+    st.speedtest.status().running || st.manager.list_tasks().iter().any(|t| {
+        matches!(t.status, Running | Queued | Handover)
+    })
+}
+
+async fn update_handler(State(st): State<ServerState>, Path(target): Path<String>) -> Response {
+    if target == "idle" {
+        let mut gate = UPDATE_GATE.write().await;
+        if *gate || busy(&st) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        *gate = true;
+        return shutdown_handler(State(st)).await.into_response();
+    }
+    if busy(&st) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    match crate::update::start(&target, st.listen_port) {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error })).into_response(),
+    }
 }
 
 async fn shutdown_handler(State(st): State<ServerState>) -> impl IntoResponse {
@@ -387,8 +430,9 @@ async fn create_task_handler(
             .unwrap_or(DEFAULT_HANDOVER_MAX_BYTES),
     };
 
-    let snapshot = st.manager.add_task(req);
-    (StatusCode::CREATED, Json(snapshot)).into_response()
+    let (snapshot, created) = st.manager.add_task(req);
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(snapshot)).into_response()
 }
 
 const MAX_BATCH_URLS: usize = 200;
@@ -1111,6 +1155,12 @@ mod tests {
         let ho_token = mgr.insert_mock_handover_for_test("ho-1", staged, "hello.bin");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
+        // An active browser delivery must block both staging and the final idle check.
+        for target in ["1.4.0", "idle"] {
+            let result = client.post(format!("http://{addr}/api/update/{target}"))
+                .bearer_auth(token).send().await.unwrap();
+            assert_eq!(result.status(), StatusCode::CONFLICT);
+        }
         // 1. Missing handover token -> 401
         let r_missing = client
             .get(format!("http://{}/api/tasks/ho-1/file", addr))

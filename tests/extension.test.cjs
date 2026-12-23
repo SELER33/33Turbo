@@ -122,3 +122,39 @@ test('An unconfirmed probe must never erase the native download',async()=>{
  assert.equal(w.log.at(-1),'resume');
  assert.ok(!w.log.includes('cancel')&&!w.log.includes('erase'));
 });
+
+test('Queued work never cancels Chrome or deletes a reused engine task', async () => {
+  const first = worker({status:'queued', downloaded:0});
+  await first.run();
+  assert.deepEqual(first.log, ['online','pause','dispatch','probe','DELETE','resume']);
+  const reused = worker({status:'queued'});
+  reused.ctx.dispatchToEngine = async () => ({id:'prior', reused:true});
+  await reused.run();
+  assert.deepEqual(reused.log, ['online','pause','probe','resume']);
+});
+
+test('Cancellation failure retains the browser record', async () => {
+  const w = worker({downloaded:1});
+  w.ctx.chrome.downloads.cancel = async () => { throw Error('refused'); };
+  await w.run();
+  assert.deepEqual(w.log.slice(-2), ['DELETE','resume']);
+  assert.ok(!w.log.includes('erase'));
+});
+
+test('A restarted worker acknowledges a completed browser delivery without re-downloading', async () => {
+  const w = worker({});
+  const removed = [];
+  w.ctx.chrome.storage.session = {get:async () => ({'delivery:t':45}), remove:async k => removed.push(k)};
+  w.ctx.chrome.downloads.search = async ({id}) => [{id,state:'complete',filename:'a.zip'}];
+  assert.equal(await w.ctx.reconcileHandover('t',17890), true);
+  assert.deepEqual(w.log,['POST']);
+  assert.deepEqual(removed,['delivery:t']);
+});
+
+test('Updates compare numeric stable versions and respect opt-out', async () => {
+  const {ctx} = worker({});
+  assert.ok(ctx.newerVersion('1.10.0','1.9.9'));
+  for (const v of ['1.3.0','1.2.9','2.0.0-beta','../2.0.0']) assert.ok(!ctx.newerVersion(v,'1.3.0'));
+  ctx.chrome.storage.local.get = async () => ({autoUpdate:false});
+  await ctx.checkUpdate(false);
+});

@@ -108,9 +108,6 @@ pub fn extract_extension_to(target_dir: &Path) -> Result<(), String> {
         let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
         fs::write(&tmp, asset.bytes)
             .map_err(|e| format!("写入临时扩展文件失败 ({}): {}", tmp.display(), e))?;
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
         fs::rename(&tmp, &dest)
             .map_err(|e| format!("原子更新扩展文件失败 ({}): {}", dest.display(), e))?;
     }
@@ -191,6 +188,22 @@ pub fn perform_uninstall() -> Result<(), String> {
 /// Show native Windows setup completion dialog (zero console window) and copy extension folder path to clipboard.
 #[cfg(windows)]
 pub fn show_portable_setup_guide(outcome: &InstallOutcome) {
+    if !outcome.already_installed_here {
+        let answer = show_message_box(
+            "33Turbo",
+            "本机组件已安装。是否打开 Microsoft Edge 扩展商店？\r\n已安装扩展可直接使用。Chrome 或离线安装请选择“否”查看手动加载步骤。",
+            0x0000_0003 | 0x0000_0040,
+        );
+        if answer == 6 {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion")
+                .spawn();
+            return;
+        }
+        if answer == 2 {
+            return;
+        }
+    }
     let ext_str = outcome.extension_dir.to_string_lossy().to_string();
     let copied = copy_text_to_clipboard(&ext_str);
     let status_line = if outcome.engine_running {

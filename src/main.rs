@@ -11,6 +11,7 @@ mod security;
 mod server;
 mod setup_ai;
 mod speedtest;
+mod update;
 
 use clap::{Parser, Subcommand};
 use config::AppConfig;
