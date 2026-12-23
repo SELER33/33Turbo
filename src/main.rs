@@ -4,17 +4,17 @@ mod config;
 mod downloader;
 mod manager;
 mod mcp;
+mod mirrors;
 mod native_host;
 mod portable;
 mod security;
 mod server;
+mod setup_ai;
 mod speedtest;
 
 use clap::{Parser, Subcommand};
 use config::AppConfig;
-use downloader::{
-    run_download, ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot,
-};
+use downloader::{ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot};
 use manager::DownloadManager;
 use native_host::TRUSTED_EXTENSION_IDS;
 use std::io::Write;
@@ -36,6 +36,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 安装、检查或卸载 AI 工作台集成
+    SetupAi {
+        #[arg(long,default_value="auto",value_parser=["auto","codex","cursor","claude","antigravity","deepseek"])]
+        client: String,
+        #[arg(long, conflicts_with = "uninstall")]
+        check: bool,
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// 一键可移植安装：释放内置浏览器扩展 + 注册 Chrome/Edge 宿主机 + 静默启动引擎
     Install {
         /// 本地监听端口（仅绑定 127.0.0.1）
@@ -93,6 +102,12 @@ enum Commands {
         /// 禁用系统代理直连
         #[arg(long)]
         no_proxy: bool,
+        /// 期望的 SHA-256
+        #[arg(long)]
+        sha256: Option<String>,
+        /// 备用镜像，可重复指定，须同时提供 --sha256
+        #[arg(long)]
+        mirror: Vec<String>,
     },
 }
 
@@ -117,9 +132,7 @@ fn main() {
     // Chrome/Edge passes `chrome-extension://<id>/` (and on Windows `--parent-window=<hwnd>`) as args.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let is_native_host = raw_args.iter().any(|a| {
-        a.starts_with("chrome-extension://")
-            || a.starts_with("extension://")
-            || a == "--native-host"
+        a.starts_with("chrome-extension://") || a.starts_with("extension://") || a == "--native-host"
     });
     if is_native_host {
         native_host::run_native_host();
@@ -130,7 +143,15 @@ fn main() {
     let wants_console = raw_args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "get" | "install" | "uninstall" | "register-host" | "-h" | "--help" | "-V" | "--version"
+            "get"
+                | "setup-ai"
+                | "install"
+                | "uninstall"
+                | "register-host"
+                | "-h"
+                | "--help"
+                | "-V"
+                | "--version"
         )
     });
     if wants_console {
@@ -159,7 +180,11 @@ fn main() {
                 println!("  宿主机清单 : {}", outcome.manifest_path.display());
                 println!(
                     "  引擎状态   : {} (127.0.0.1:{})",
-                    if outcome.engine_running { "运行中" } else { "未就绪" },
+                    if outcome.engine_running {
+                        "运行中"
+                    } else {
+                        "未就绪"
+                    },
                     outcome.port
                 );
                 if outcome.already_installed_here {
@@ -236,6 +261,25 @@ fn main() {
             }
             security::remove_session_token();
         }
+        Some(Commands::SetupAi {
+            client,
+            check,
+            uninstall,
+        }) => {
+            if let Err(e) = setup_ai::run(
+                &client,
+                if check {
+                    "check"
+                } else if uninstall {
+                    "uninstall"
+                } else {
+                    "install"
+                },
+            ) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Some(Commands::Get {
             url,
             output,
@@ -244,6 +288,8 @@ fn main() {
             referer,
             cookie,
             no_proxy,
+            mirror,
+            sha256,
         }) => {
             if no_proxy {
                 cfg.proxy_mode = "none".to_string();
@@ -280,12 +326,12 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("failed to build tokio runtime");
-            rt.block_on(run_cli_get(req, cfg));
+            rt.block_on(run_cli_get(req, cfg, mirror, sha256));
         }
     }
 }
 
-async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
+async fn run_cli_get(req: DownloadRequest, cfg: AppConfig, mirror: Vec<String>, sha256: Option<String>) {
     let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("cli".to_string(), &req)));
     let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
     let started = Instant::now();
@@ -320,7 +366,7 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig) {
         }
     });
 
-    match run_download("cli".to_string(), req, cfg, snapshot.clone(), ctrl_rx, None).await {
+    match mirrors::transfer(req, cfg, snapshot.clone(), ctrl_rx, mirror, sha256).await {
         Ok(DownloadOutcome::Completed { path, .. }) => {
             printer.abort();
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -369,10 +415,15 @@ mod test_dirs {
     // Never use the installed downloader's history, logs or checkpoints in unit tests.
     pub fn home_dir() -> Option<PathBuf> {
         static ROOT: OnceLock<PathBuf> = OnceLock::new();
-        Some(ROOT.get_or_init(|| {
-            let exe = std::env::current_exe().expect("locate test executable");
-            exe.parent().expect("test build directory").join(format!("test-home-{}", uuid::Uuid::new_v4()))
-        }).clone())
+        Some(
+            ROOT.get_or_init(|| {
+                let exe = std::env::current_exe().expect("locate test executable");
+                exe.parent()
+                    .expect("test build directory")
+                    .join(format!("test-home-{}", uuid::Uuid::new_v4()))
+            })
+            .clone(),
+        )
     }
 
     pub fn download_dir() -> Option<PathBuf> {
@@ -386,4 +437,18 @@ fn test_state_is_separate_from_installed_downloader() {
     assert_ne!(Some(root.clone()), dirs::home_dir());
     assert!(AppConfig::config_path().starts_with(&root));
     assert!(downloader::checkpoints_dir().starts_with(&root));
+}
+
+#[cfg(all(not(test), debug_assertions))]
+mod debug_dirs {
+    pub fn home_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("TURBO_TEST_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::home_dir)
+    }
+    pub fn download_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("TURBO_TEST_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .or_else(dirs::download_dir)
+    }
 }

@@ -87,6 +87,7 @@ pub struct HlsInspectPayload {
 #[derive(Debug, Deserialize)]
 pub struct ReplaceUrlPayload {
     pub url: String,
+    pub audio_url: Option<String>,
     pub original_url: Option<String>,
     pub referer: Option<String>,
     pub cookie: Option<String>,
@@ -506,6 +507,7 @@ async fn replace_url_handler(
         .replace_url_and_resume(
             &id,
             payload.url,
+            payload.audio_url,
             payload.original_url,
             payload.referer,
             payload.cookie,

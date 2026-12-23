@@ -395,3 +395,5 @@ mod tests {
 
 #[cfg(test)]
 use crate::test_dirs as dirs;
+#[cfg(all(not(test),debug_assertions))]
+use crate::debug_dirs as dirs;

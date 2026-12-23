@@ -56,9 +56,7 @@ pub fn available_disk_space(dir: &Path) -> Option<u64> {
     let mut avail: u64 = 0;
     let mut total: u64 = 0;
     let mut free: u64 = 0;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
-    };
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
     if ok != 0 {
         Some(avail)
     } else {
@@ -116,7 +114,6 @@ pub(super) fn check_disk_space_against(
     Ok(())
 }
 
-
 pub fn checkpoints_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -134,13 +131,18 @@ pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
         return;
     }
     let dest = checkpoint_file_path(&cp.task_id);
-    let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
-    if let Ok(json) = serde_json::to_string_pretty(cp) {
-        if fs::write(&tmp, json).is_ok() {
-            if dest.exists() {
-                let _ = fs::remove_file(&dest);
-            }
-            let _ = fs::rename(&tmp, &dest);
+    let mut safe = cp.clone();
+    if safe.task_id.ends_with("-a") || safe.task_id.ends_with("-v") {
+        safe.url = super::media::clean_url(&safe.url);
+        safe.original_url = None;
+        safe.effective_url = safe.url.clone();
+        safe.referer = None;
+        safe.user_agent = None;
+        safe.extra_headers.clear();
+    }
+    if let Ok(json) = serde_json::to_vec(&safe) {
+        if let Err(e) = super::media::atomic(&dest, &json) {
+            append_log(&format!("断点写入失败: {e}"));
         }
     }
 }
@@ -165,7 +167,6 @@ pub fn apply_crash_rollback(cp: &mut ResumeCheckpoint) {
     cp.downloaded = new_total_done;
 }
 
-
 pub(super) fn append_log(line: &str) {
     use std::io::Write;
     let dir = dirs::home_dir()
@@ -184,7 +185,7 @@ pub(super) fn append_log(line: &str) {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let _ = writeln!(f, "[{}] {}", ts, line);
+        let _ = writeln!(f, "[{}] {}", ts, super::media::redact(line));
     }
 }
 
@@ -201,7 +202,7 @@ pub(super) fn cleanup_temp_file(shared: &Arc<Mutex<SharedTask>>) {
 
 pub(super) fn finalize_file(tmp: &Path, fin: &Path) -> Result<PathBuf, String> {
     if fin.exists() {
-        let _ = fs::remove_file(fin);
+        return Err("目标文件已存在，已保留原文件".into());
     }
     let mut last_err = None;
     for attempt in 0..8 {
@@ -471,9 +472,7 @@ pub(crate) fn unique_target_path(dir: &Path, filename: &str) -> PathBuf {
             None => format!("{} ({})", stem, i),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists()
-            && !PathBuf::from(format!("{}.turbodl", candidate.display())).exists()
-        {
+        if !candidate.exists() && !PathBuf::from(format!("{}.turbodl", candidate.display())).exists() {
             return candidate;
         }
     }
@@ -505,5 +504,7 @@ mod tests {
     }
 }
 
+#[cfg(all(not(test), debug_assertions))]
+use crate::debug_dirs as dirs;
 #[cfg(test)]
 use crate::test_dirs as dirs;

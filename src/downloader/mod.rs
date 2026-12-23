@@ -2,12 +2,13 @@ mod client;
 mod dash;
 mod dual;
 mod hls;
+pub(crate) mod media;
 mod mp4mux;
 mod storage;
-mod types;
-mod worker;
 #[cfg(test)]
 mod tests;
+mod types;
+mod worker;
 
 pub use client::{
     build_http2_client, build_http_client, is_presigned_url_expired, probe_replacement_url,
@@ -15,15 +16,14 @@ pub use client::{
 };
 pub use dash::{inspect_dash_mpd, is_dash_url, run_dash_download};
 pub use hls::{inspect_hls_playlist, is_hls_url, run_hls_download};
-pub use storage::{
-    apply_crash_rollback, check_disk_space, checkpoint_file_path,
-    checkpoints_dir, delete_checkpoint_disk, infer_filename_from_url,
-    sanitize_filename, save_checkpoint_disk,
-};
 pub(crate) use storage::unique_target_path;
+pub use storage::{
+    apply_crash_rollback, check_disk_space, checkpoint_file_path, checkpoints_dir, delete_checkpoint_disk,
+    infer_filename_from_url, sanitize_filename, save_checkpoint_disk,
+};
 pub use types::{
-    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
-    SegmentState, TaskStatus,
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint, SegmentState,
+    TaskStatus,
 };
 
 use crate::config::AppConfig;
@@ -53,8 +53,8 @@ pub(super) const SLOW_CIRCUIT_MIN_MS: u64 = 1_500;
 /// Stop creating new splits 8 seconds before a known pre-signed URL expiry.
 const EXPIRY_SPLIT_MARGIN_SECS: u64 = 8;
 /// Per-segment max retry count & initial probe max retries (prevents infinite tight retry storms).
-const MAX_SEGMENT_RETRIES: u32 = 6;
-const MAX_INITIAL_PROBE_FAILS: usize = 5;
+const MAX_SEGMENT_RETRIES: u32 = 10;
+const MAX_INITIAL_PROBE_FAILS: usize = 8;
 
 /// Default handover size threshold: 1 GiB (files > 1 GiB write directly to target dir when enabled).
 pub const DEFAULT_HANDOVER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -74,15 +74,7 @@ pub async fn run_download(
         .clone()
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
     {
-        return dual::run_dual_av_download(
-            task_id,
-            req,
-            audio_url,
-            cfg,
-            snapshot_lock,
-            ctrl_rx,
-        )
-        .await;
+        return dual::run_dual_av_download(task_id, req, audio_url, cfg, snapshot_lock, ctrl_rx).await;
     }
     if is_dash_url(&req.url) {
         return run_dash_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
@@ -122,7 +114,9 @@ pub(super) async fn run_http_download(
         .unwrap_or_else(|| req.url.clone());
 
     let created_at = lock_or_recover(&snapshot_lock).created_at;
-    let (shared, spawn_initial_seg0) = if let Some(cp) = resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some()) {
+    let (shared, spawn_initial_seg0) = if let Some(cp) =
+        resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some())
+    {
         // Resume from existing paused/failed checkpoint without losing already-written bytes!
         let existing_len = fs::metadata(&cp.temp_path).map(|m| m.len()).unwrap_or(0);
         if let Some(total) = cp.total_size {
@@ -153,19 +147,15 @@ pub(super) async fn run_http_download(
             });
         }
         let exp = parse_presigned_url_expiry(&cp.effective_url);
-        let use_ho = should_use_browser_handover(
-            cp.browser_handover,
-            cp.handover_max_bytes,
-            cp.total_size,
-        ) && cp
-            .final_path
-            .to_string_lossy()
-            .contains(".turbodl-staging");
+        let use_ho = should_use_browser_handover(cp.browser_handover, cp.handover_max_bytes, cp.total_size)
+            && cp.final_path.to_string_lossy().contains(".turbodl-staging");
         let st = SharedTask {
             original_url,
             effective_url: cp.effective_url,
             url_expires_at: exp,
             split_locked: false,
+            dynamic_limit: max_threads,
+            throttled_until: None,
             split_cooldown_until: None,
             last_url_refresh_at: None,
             total_size: cp.total_size,
@@ -205,6 +195,8 @@ pub(super) async fn run_http_download(
             effective_url: req.url.clone(),
             url_expires_at: initial_expiry,
             split_locked: false,
+            dynamic_limit: max_threads,
+            throttled_until: None,
             split_cooldown_until: None,
             last_url_refresh_at: None,
             total_size: None,
@@ -267,11 +259,12 @@ pub(super) async fn run_http_download(
     // PCL2-style scheduler loop (50ms tick) + weighted moving average speed & periodic checkpoint persistence.
     let mut last_tick = Instant::now();
     let mut last_checkpoint_save = Instant::now();
+    let mut last_saved_bytes = 0;
     let mut last_downloaded: u64 = lock_or_recover(&shared).downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
     let mut speed_limit_low: u64 = INITIAL_SPEED_LOW;
     let mut last_split_spawn_at: Option<Instant> = None;
-    let max_failures = (max_threads * 2).max(12);
+    let max_failures = (max_threads * 2).max(16);
 
     let build_checkpoint = |st: &SharedTask| -> Option<ResumeCheckpoint> {
         let temp_path = st.temp_path.clone()?;
@@ -321,8 +314,7 @@ pub(super) async fn run_http_download(
         }
         if ctrl == ControlSignal::Pause {
             let wait_start = Instant::now();
-            while lock_or_recover(&shared).active_workers > 0
-                && wait_start.elapsed() < Duration::from_secs(3)
+            while lock_or_recover(&shared).active_workers > 0 && wait_start.elapsed() < Duration::from_secs(3)
             {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
@@ -382,7 +374,8 @@ pub(super) async fn run_http_download(
             last_checkpoint_save = Instant::now();
             let cp_snap = {
                 let st = lock_or_recover(&shared);
-                if st.downloaded > 0 {
+                if st.downloaded > last_saved_bytes {
+                    last_saved_bytes = st.downloaded;
                     build_checkpoint(&st)
                 } else {
                     None
@@ -466,11 +459,10 @@ pub(super) async fn run_http_download(
                 if st.active_workers == 0 {
                     let final_path = st.final_path.clone();
                     let temp_path = st.temp_path.clone();
-                    if let Some(f) = st.file.take() {
-                        let _ = f.sync_data();
-                        drop(f);
-                    }
-                    if let (Some(tmp), Some(fin)) = (temp_path, final_path) {
+                    let sync_result = st.file.take().map(|f| f.sync_data()).transpose();
+                    if let Err(e) = sync_result {
+                        Some(Err(format!("磁盘写入失败，保留断点: {e}")))
+                    } else if let (Some(tmp), Some(fin)) = (temp_path, final_path) {
                         Some(finalize_file(&tmp, &fin))
                     } else {
                         Some(Err("未能创建目标文件".to_string()))
@@ -483,23 +475,28 @@ pub(super) async fn run_http_download(
                 && st.consecutive_failures >= MAX_INITIAL_PROBE_FAILS
                 && st.active_workers == 0)
                 || (st.consecutive_failures >= max_failures && st.active_workers == 0)
-                || (st
-                    .segments
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| s.state == SegmentState::Error && st.segment_undone(i) > 0 && s.fail_count >= MAX_SEGMENT_RETRIES)
-                    && st.active_workers == 0)
+                || (st.segments.iter().enumerate().any(|(i, s)| {
+                    s.state == SegmentState::Error
+                        && st.segment_undone(i) > 0
+                        && s.fail_count >= MAX_SEGMENT_RETRIES
+                }) && st.active_workers == 0)
             {
-                let detail = st
-                    .last_error
-                    .as_deref()
-                    .unwrap_or("未知网络错误");
+                let detail = st.last_error.as_deref().unwrap_or("未知网络错误");
                 Some(Err(format!(
                     "重试 {} 次后仍失败，最后错误: {}",
                     st.total_failures.max(st.consecutive_failures).max(1),
                     detail
                 )))
             } else {
+                if st.throttled_until.is_some_and(|t| Instant::now() >= t) {
+                    st.dynamic_limit = (st.dynamic_limit + 1).min(max_threads);
+                    st.throttled_until = if st.dynamic_limit < max_threads {
+                        Some(Instant::now() + Duration::from_secs(5))
+                    } else {
+                        None
+                    };
+                }
+                let max_threads = st.dynamic_limit;
                 // Only schedule extra/recovery workers after initial metadata (file + total_size or retry of seg 0) is ready.
                 let has_metadata = st.file.is_some();
 
@@ -507,10 +504,7 @@ pub(super) async fn run_http_download(
                     // Initial probe failed — retry segment 0 after backoff if no worker is running
                     if st.active_workers == 0 {
                         if let Some(seg0) = st.segments.get_mut(0) {
-                            let ready = seg0
-                                .next_retry_at
-                                .map(|t| now >= t)
-                                .unwrap_or(true);
+                            let ready = seg0.next_retry_at.map(|t| now >= t).unwrap_or(true);
                             if seg0.state == SegmentState::Error
                                 && seg0.fail_count < MAX_SEGMENT_RETRIES
                                 && ready
@@ -525,12 +519,8 @@ pub(super) async fn run_http_download(
                 } else {
                     // 1) Priority 1: Resume any errored segment with undone > 0 (respecting exponential backoff & retry cap)
                     let mut idx = 0;
-                    while idx < st.segments.len() && st.active_workers + to_spawn.len() < max_threads
-                    {
-                        let retry_ready = st.segments[idx]
-                            .next_retry_at
-                            .map(|t| now >= t)
-                            .unwrap_or(true);
+                    while idx < st.segments.len() && st.active_workers + to_spawn.len() < max_threads {
+                        let retry_ready = st.segments[idx].next_retry_at.map(|t| now >= t).unwrap_or(true);
                         if st.segments[idx].state == SegmentState::Error
                             && st.segment_undone(idx) > 0
                             && st.segments[idx].fail_count < MAX_SEGMENT_RETRIES
@@ -541,11 +531,7 @@ pub(super) async fn run_http_download(
                                 st.segments[idx].generation += 1;
                                 st.segments[idx].state = SegmentState::Pending;
                                 st.segments[idx].next_retry_at = None;
-                                to_spawn.push((
-                                    st.segments[idx].id,
-                                    st.segments[idx].generation,
-                                    is_first,
-                                ));
+                                to_spawn.push((st.segments[idx].id, st.segments[idx].generation, is_first));
                             } else {
                                 // Freeze downloaded prefix as Finished and spawn a fresh segment at exact resume offset.
                                 let resume_start = st.segments[idx].start + st.segments[idx].done;
@@ -576,9 +562,7 @@ pub(super) async fn run_http_download(
                     // 2) Priority 2: PCL2 adaptive 40% tail work-stealing (frozen once pre-signed URL nears expiry or hits 403)
                     let near_expiry = st
                         .url_expires_at
-                        .map(|exp| {
-                            now + Duration::from_secs(EXPIRY_SPLIT_MARGIN_SECS) >= exp
-                        })
+                        .map(|exp| now + Duration::from_secs(EXPIRY_SPLIT_MARGIN_SECS) >= exp)
                         .unwrap_or(false);
                     if near_expiry && !st.split_locked {
                         st.split_locked = true;
@@ -588,10 +572,7 @@ pub(super) async fn run_http_download(
                         ));
                     }
 
-                    let cooled_from_split_err = st
-                        .split_cooldown_until
-                        .map(|t| now >= t)
-                        .unwrap_or(true);
+                    let cooled_from_split_err = st.split_cooldown_until.map(|t| now >= t).unwrap_or(true);
                     let pace_ok = last_split_spawn_at
                         .map(|t| now.duration_since(t) >= Duration::from_millis(100))
                         .unwrap_or(true);
@@ -607,9 +588,7 @@ pub(super) async fn run_http_download(
                         let connecting = st
                             .segments
                             .iter()
-                            .filter(|s| {
-                                matches!(s.state, SegmentState::Pending | SegmentState::Connecting)
-                            })
+                            .filter(|s| matches!(s.state, SegmentState::Pending | SegmentState::Connecting))
                             .count();
                         let downloading = st
                             .segments
@@ -648,13 +627,10 @@ pub(super) async fn run_http_download(
 
                             if let Some((best_idx, undone)) = best {
                                 let end = st.segment_end(best_idx);
-                                let steal = ((undone as f64) * 0.4)
-                                    .round()
-                                    .clamp(1.0, (undone - 1) as f64)
-                                    as u64;
+                                let steal =
+                                    ((undone as f64) * 0.4).round().clamp(1.0, (undone - 1) as f64) as u64;
                                 let split_start = end + 1 - steal;
-                                let seg_pos =
-                                    st.segments[best_idx].start + st.segments[best_idx].done;
+                                let seg_pos = st.segments[best_idx].start + st.segments[best_idx].done;
                                 if split_start > seg_pos && split_start <= end {
                                     let new_id = st.next_segment_id;
                                     st.next_segment_id += 1;

@@ -1,7 +1,6 @@
 use super::client::{
     build_media_http_client, fetch_media_bytes_safe, read_bounded_bytes, send_media_request_safe,
-    should_use_browser_handover, MAX_MEDIA_MANIFEST_BYTES, MAX_MEDIA_SEGMENTS,
-    MAX_MEDIA_SEGMENT_BYTES,
+    should_use_browser_handover, MAX_MEDIA_MANIFEST_BYTES, MAX_MEDIA_SEGMENTS, MAX_MEDIA_SEGMENT_BYTES,
 };
 use super::dual::run_dual_av_download;
 use super::mp4mux::mux_av_to_mp4;
@@ -402,11 +401,7 @@ fn resolve_dash_url(manifest_anchor_url: &str, base: &str, rel: &str) -> Result<
     Ok(candidate)
 }
 
-fn apply_base_url(
-    manifest_anchor_url: &str,
-    parent_base: &str,
-    node: &XmlNode,
-) -> Result<String, String> {
+fn apply_base_url(manifest_anchor_url: &str, parent_base: &str, node: &XmlNode) -> Result<String, String> {
     if let Some(b) = node.child("BaseURL") {
         let t = b.text.trim();
         if !t.is_empty() {
@@ -418,10 +413,7 @@ fn apply_base_url(
 
 fn has_drm_protection(node: &XmlNode) -> bool {
     for cp in node.children_named("ContentProtection") {
-        let scheme = cp
-            .attr("schemeIdUri")
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let scheme = cp.attr("schemeIdUri").unwrap_or("").to_ascii_lowercase();
         let val = cp.attr("value").unwrap_or("").to_ascii_lowercase();
         if scheme.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") // Widevine
             || scheme.contains("9a04f079-9840-4286-ab92-e65be0885f95") // PlayReady
@@ -435,13 +427,7 @@ fn has_drm_protection(node: &XmlNode) -> bool {
 }
 
 /// Expand MPEG-DASH template tokens: `$RepresentationID$`, `$Bandwidth$`, `$Number$`, `$Number%05d$`, `$Time$`, `$$`.
-fn expand_dash_template(
-    template: &str,
-    rep_id: &str,
-    bandwidth: u64,
-    number: u64,
-    time: u64,
-) -> String {
+fn expand_dash_template(template: &str, rep_id: &str, bandwidth: u64, number: u64, time: u64) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let chars: Vec<char> = template.chars().collect();
     let mut i = 0usize;
@@ -552,17 +538,11 @@ fn build_track_source_from_template(
             if let Some(t) = s_node.attr("t").and_then(|v| v.parse::<u64>().ok()) {
                 cur_time = t;
             }
-            let d = s_node
-                .attr("d")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
+            let d = s_node.attr("d").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             if d == 0 {
                 continue;
             }
-            let r_raw = s_node
-                .attr("r")
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
+            let r_raw = s_node.attr("r").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
             let repeat_count: u64 = if r_raw < 0 {
                 if total_ticks > cur_time {
                     ((total_ticks - cur_time) + d - 1) / d
@@ -657,11 +637,7 @@ fn build_track_source_from_list(
     Ok(DashTrackSource::Segmented { init_url, segments })
 }
 
-fn parse_mpd(
-    manifest_anchor_url: &str,
-    manifest_url: &str,
-    xml_text: &str,
-) -> Result<ParsedMpd, String> {
+fn parse_mpd(manifest_anchor_url: &str, manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
     let mpd = parse_xml_document(xml_text)?;
     if mpd.name != "MPD" {
         return Err(format!("根元素不是 <MPD>（实际为 <{}>）", mpd.name));
@@ -800,8 +776,18 @@ fn parse_mpd(
             .unwrap_or(0)
             .cmp(&a.height.unwrap_or(0))
             .then_with(|| {
-                let a_avc = a.codecs.as_deref().unwrap_or("").to_ascii_lowercase().contains("avc");
-                let b_avc = b.codecs.as_deref().unwrap_or("").to_ascii_lowercase().contains("avc");
+                let a_avc = a
+                    .codecs
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("avc");
+                let b_avc = b
+                    .codecs
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("avc");
                 b_avc.cmp(&a_avc)
             })
             .then_with(|| b.bandwidth.unwrap_or(0).cmp(&a.bandwidth.unwrap_or(0)))
@@ -809,8 +795,18 @@ fn parse_mpd(
 
     // Sort audio tracks: prefer AAC (mp4a) for universal MP4 compatibility, then highest bandwidth
     audio_tracks.sort_by(|a, b| {
-        let a_aac = a.codecs.as_deref().unwrap_or("").to_ascii_lowercase().contains("mp4a");
-        let b_aac = b.codecs.as_deref().unwrap_or("").to_ascii_lowercase().contains("mp4a");
+        let a_aac = a
+            .codecs
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("mp4a");
+        let b_aac = b
+            .codecs
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("mp4a");
         b_aac
             .cmp(&a_aac)
             .then_with(|| b.bandwidth.unwrap_or(0).cmp(&a.bandwidth.unwrap_or(0)))
@@ -973,6 +969,7 @@ async fn download_segmented_dash_track(
     client: Arc<Client>,
     using_proxy: bool,
     manifest_anchor_url: &str,
+    manifest_key: &str,
     init_url: Option<String>,
     segments: Vec<DashSegment>,
     work_dir: &Path,
@@ -1007,13 +1004,14 @@ async fn download_segmented_dash_track(
         }
         let bytes = read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 初始化段").await?;
         let ip = work_dir.join(format!("{}_init.seg", prefix));
-        fs::write(&ip, &bytes).map_err(|e| format!("写入初始化段失败: {}", e))?;
+        super::media::atomic(&ip, &bytes).map_err(|e| format!("写入初始化段失败: {}", e))?;
         downloaded_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Some(ip)
     } else {
         None
     };
 
+    let track_key = super::media::manifest_key(manifest_key.as_bytes(), init_path.as_deref(), true)?;
     let seg_count = segments.len();
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1029,6 +1027,14 @@ async fn download_segmented_dash_track(
             break;
         }
         let seg_path = work_dir.join(format!("{}_{:06}.seg", prefix, idx));
+        let cache_key = super::media::hash(
+            format!("{track_key} {prefix} {idx} {} {:?}", seg.url, seg.byte_range).as_bytes(),
+        );
+        if let Some(len) = super::media::valid(&seg_path, &cache_key) {
+            downloaded_bytes.fetch_add(len, Ordering::Relaxed);
+            completed_segs.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let c_ref = client.clone();
         let req_c = req.clone();
         let ua_c = ua.to_string();
@@ -1071,8 +1077,7 @@ async fn download_segmented_dash_track(
                 .await;
                 let data = match resp_res {
                     Ok((r, _)) if r.status().is_success() => {
-                        match read_bounded_bytes(r, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 分片").await
-                        {
+                        match read_bounded_bytes(r, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 分片").await {
                             Ok(b) => b,
                             Err(e) => {
                                 last_err = e;
@@ -1102,7 +1107,7 @@ async fn download_segmented_dash_track(
                     }
                 };
                 lim_c.acquire(data.len()).await;
-                if let Err(e) = fs::write(&seg_path, &data) {
+                if let Err(e) = super::media::store(&seg_path, &cache_key, &data) {
                     last_err = format!("写入 DASH 缓存分片失败: {}", e);
                     break;
                 }
@@ -1133,6 +1138,9 @@ async fn download_segmented_dash_track(
     }
 
     // Concatenate init + segments sequentially into `out_path`
+    if out_path.is_symlink() {
+        return Err("轨道缓存路径不安全".into());
+    }
     let out_file = File::create(out_path).map_err(|e| format!("创建轨道文件失败: {}", e))?;
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     let mut buf = vec![0u8; 256 * 1024];
@@ -1257,12 +1265,7 @@ pub async fn run_dash_download(
                 req.cookie.as_deref(),
                 &req.extra_headers,
             );
-            let (a_ck, a_extra) = scope_media_credentials(
-                &manifest_anchor_url,
-                a_url,
-                v_ck,
-                &v_extra,
-            );
+            let (a_ck, a_extra) = scope_media_credentials(&manifest_anchor_url, a_url, v_ck, &v_extra);
             append_log(&format!(
                 "[{}] DASH SingleFile dual-track ({} + {}) -> run_dual_av_download",
                 task_id, v_url, a_url
@@ -1294,7 +1297,8 @@ pub async fn run_dash_download(
             sub_req.cookie = ck.map(|s| s.to_string());
             sub_req.extra_headers = extra;
             sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, false));
-            return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, None).await;
+            let cp = super::media::http_checkpoint(&task_id, &sub_req);
+            return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, cp).await;
         }
         (
             None,
@@ -1315,7 +1319,8 @@ pub async fn run_dash_download(
             sub_req.cookie = ck.map(|s| s.to_string());
             sub_req.extra_headers = extra;
             sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, true));
-            return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, None).await;
+            let cp = super::media::http_checkpoint(&task_id, &sub_req);
+            return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, cp).await;
         }
         _ => {}
     }
@@ -1324,7 +1329,12 @@ pub async fn run_dash_download(
     let audio_only = chosen_video.is_none();
     let final_filename = resolve_dash_output_name(req.filename.as_deref(), &req.url, audio_only);
     let work_dir = req.save_dir.join(format!(".turbodl-dash-{}", task_id));
-    fs::create_dir_all(&work_dir).map_err(|e| format!("创建 DASH 缓存目录失败: {}", e))?;
+    super::media::prepare(&work_dir, &task_id)?;
+    let manifest_key = super::media::manifest_key(
+        xml.as_bytes(),
+        None,
+        !xml.to_ascii_lowercase().contains("dynamic"),
+    )?;
 
     let v_seg_total = match chosen_video.as_ref().map(|t| &t.source) {
         Some(DashTrackSource::Segmented { segments, .. }) => segments.len(),
@@ -1424,6 +1434,7 @@ pub async fn run_dash_download(
                     client_arc.clone(),
                     using_proxy,
                     &manifest_anchor_url,
+                    &manifest_key,
                     init_url,
                     segments,
                     &work_dir,
@@ -1449,8 +1460,12 @@ pub async fn run_dash_download(
                     client_arc.clone(),
                     using_proxy,
                     &manifest_anchor_url,
+                    &manifest_key,
                     None,
-                    vec![DashSegment { url, byte_range: None }],
+                    vec![DashSegment {
+                        url,
+                        byte_range: None,
+                    }],
                     &work_dir,
                     "v",
                     &video_out,
@@ -1480,6 +1495,7 @@ pub async fn run_dash_download(
                     client_arc.clone(),
                     using_proxy,
                     &manifest_anchor_url,
+                    &manifest_key,
                     init_url,
                     segments,
                     &work_dir,
@@ -1505,8 +1521,12 @@ pub async fn run_dash_download(
                     client_arc.clone(),
                     using_proxy,
                     &manifest_anchor_url,
+                    &manifest_key,
                     None,
-                    vec![DashSegment { url, byte_range: None }],
+                    vec![DashSegment {
+                        url,
+                        byte_range: None,
+                    }],
                     &work_dir,
                     "a",
                     &audio_out,
@@ -1531,7 +1551,6 @@ pub async fn run_dash_download(
     ticker.abort();
 
     if *ctrl_rx.borrow() == ControlSignal::Cancel {
-        let _ = fs::remove_dir_all(&work_dir);
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Cancelled;
         snap.active_threads = 0;
@@ -1542,7 +1561,6 @@ pub async fn run_dash_download(
     let v_path = match v_res {
         Ok(p) => p,
         Err(e) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.status = TaskStatus::Failed;
             snap.active_threads = 0;
@@ -1554,7 +1572,6 @@ pub async fn run_dash_download(
     let a_path = match a_res {
         Ok(p) => p,
         Err(e) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.status = TaskStatus::Failed;
             snap.active_threads = 0;
@@ -1575,13 +1592,9 @@ pub async fn run_dash_download(
             .map(|m| m.len())
             .unwrap_or(0);
 
-    let use_handover = should_use_browser_handover(
-        req.browser_handover,
-        req.handover_max_bytes,
-        Some(combined_bytes),
-    );
+    let use_handover =
+        should_use_browser_handover(req.browser_handover, req.handover_max_bytes, Some(combined_bytes));
     if let Err(space_err) = check_disk_space(&req.save_dir, combined_bytes, 0, use_handover) {
-        let _ = fs::remove_dir_all(&work_dir);
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Failed;
         snap.error = Some(space_err.clone());
@@ -1597,7 +1610,7 @@ pub async fn run_dash_download(
     };
     fs::create_dir_all(&target_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
     let final_path = unique_target_path(&target_dir, &final_filename);
-    let temp_out = PathBuf::from(format!("{}.turbodl", final_path.display()));
+    let temp_out = work_dir.join(format!("output.{}.tmp", uuid::Uuid::new_v4()));
 
     let proto_done = match (v_path, a_path) {
         (Some(vp), Some(ap)) => {
@@ -1613,7 +1626,6 @@ pub async fn run_dash_download(
                 .map_err(|e| format!("DASH 合流线程异常: {}", e))?
                 .map_err(|e| {
                     let _ = fs::remove_file(&temp_out);
-                    let _ = fs::remove_dir_all(&work_dir);
                     let mut snap = lock_or_recover(&snapshot_lock);
                     snap.status = TaskStatus::Failed;
                     snap.error = Some(format!("DASH 音视频合成 MP4 失败: {}", e));
@@ -1628,11 +1640,13 @@ pub async fn run_dash_download(
             "DASH · MP4".to_string()
         }
         (None, None) => {
-            let _ = fs::remove_dir_all(&work_dir);
             return Err("未获取到有效音视频流".to_string());
         }
     };
 
+    if *ctrl_rx.borrow() != ControlSignal::Run {
+        return Err("DASH 合并已中断".into());
+    }
     let final_done = finalize_file(&temp_out, &final_path)?;
     let _ = fs::remove_dir_all(&work_dir);
     delete_checkpoint_disk(&task_id);
@@ -1696,7 +1710,13 @@ mod tests {
         assert_eq!(parse_iso8601_duration("PT1H2M3.5S"), Some(3723.5));
         assert_eq!(parse_iso8601_duration("PT10S"), Some(10.0));
         assert_eq!(
-            expand_dash_template("seg_$RepresentationID$_$Number%04d$_$Time$.m4s", "v1080", 4000, 7, 12000),
+            expand_dash_template(
+                "seg_$RepresentationID$_$Number%04d$_$Time$.m4s",
+                "v1080",
+                4000,
+                7,
+                12000
+            ),
             "seg_v1080_0007_12000.m4s"
         );
 
@@ -1732,10 +1752,19 @@ mod tests {
 
         match &parsed.video_tracks[0].source {
             DashTrackSource::Segmented { init_url, segments } => {
-                assert_eq!(init_url.as_deref(), Some("https://cdn.example.com/dash/init_1080p.mp4"));
+                assert_eq!(
+                    init_url.as_deref(),
+                    Some("https://cdn.example.com/dash/init_1080p.mp4")
+                );
                 assert_eq!(segments.len(), 2);
-                assert_eq!(segments[0].url, "https://cdn.example.com/dash/chunk_1080p_001.m4s");
-                assert_eq!(segments[1].url, "https://cdn.example.com/dash/chunk_1080p_002.m4s");
+                assert_eq!(
+                    segments[0].url,
+                    "https://cdn.example.com/dash/chunk_1080p_001.m4s"
+                );
+                assert_eq!(
+                    segments[1].url,
+                    "https://cdn.example.com/dash/chunk_1080p_002.m4s"
+                );
             }
             _ => panic!("expected segmented video"),
         }
@@ -1804,7 +1833,10 @@ mod tests {
             tfhd_p[4..8].copy_from_slice(&1u32.to_be_bytes());
             let mut tfdt_p = vec![0u8; 8];
             tfdt_p[4..8].copy_from_slice(&dt.to_be_bytes());
-            let traf = wrap(b"traf", &[&make_box(b"tfhd", &tfhd_p), &make_box(b"tfdt", &tfdt_p)]);
+            let traf = wrap(
+                b"traf",
+                &[&make_box(b"tfhd", &tfhd_p), &make_box(b"tfdt", &tfdt_p)],
+            );
             let moof = wrap(b"moof", &[&make_box(b"mfhd", &mfhd_p), &traf]);
             let mdat = make_box(b"mdat", &[marker; 64]);
             [moof, mdat].concat()
@@ -1939,6 +1971,10 @@ mod tests {
             deep_xml.push_str("</a>");
         }
         let depth_err = parse_xml_document(&deep_xml).unwrap_err();
-        assert!(depth_err.contains("超过安全上限"), "unexpected err: {}", depth_err);
+        assert!(
+            depth_err.contains("超过安全上限"),
+            "unexpected err: {}",
+            depth_err
+        );
     }
 }

@@ -10,7 +10,7 @@ try {
     cargo build @flags
     if ($LASTEXITCODE -ne 0) { throw 'Debug build failed' }
     $env:TEST_PROFILE = 'debug'
-    node --test tests/extension.test.cjs tests/mcp.test.cjs
+    node --test tests/extension.test.cjs tests/mcp.test.cjs tests/engine.test.cjs
     if ($LASTEXITCODE -ne 0) { throw 'Extension or MCP tests failed' }
 } finally {
     $env:TEST_PROFILE = $previousProfile

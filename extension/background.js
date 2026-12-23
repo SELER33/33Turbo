@@ -645,10 +645,9 @@ async function verifyEngineTakeover(port, taskId, timeoutMs = 1800) {
       const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}`);
       if (!res.ok) return "failed";
       const t = await res.json();
-      if (t.status === "failed") return "failed";
+      if (t.status === "failed" || t.status === "cancelled" || t.status === "paused") return "failed";
       if (
         t.downloaded > 0 ||
-        (t.total_size && t.total_size > 0) ||
         t.status === "finished" ||
         t.status === "handover" ||
         t.status === "queued"
@@ -724,7 +723,7 @@ async function triggerBrowserHandover(task, port) {
       throw new Error("未获得有效的浏览器下载 ID");
     }
   } catch (err) {
-    console.warn("[33Turbo] 回传至浏览器下载列表失败，直接落盘兜底:", err);
+    console.warn("[33Turbo] 回传至浏览器下载列表失败，直接落盘兜底:");
     startedHandoverTaskIds.delete(task.id);
     await authFetch(port, `/api/tasks/${encodeURIComponent(task.id)}/handover-fallback`, {
       method: "POST"
@@ -1097,7 +1096,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
             handoverMaxBytes: maxBytes
           });
           const verdict = await verifyEngineTakeover(port, task.id, 1800);
-          if (verdict === "failed") {
+          if (verdict !== "ok") {
             await authFetch(port, `/api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" }).catch(() => {});
             sendResponse({ ok: true, handled: false });
             return;
@@ -1206,7 +1205,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       try {
         online = await ensureEngineRunning(settings.port);
       } catch (err) {
-        console.warn("[33Turbo] 自动拉起引擎失败，回退浏览器下载:", err);
+        console.warn("[33Turbo] 自动拉起引擎失败，回退浏览器下载:");
         return;
       }
     }
@@ -1228,7 +1227,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
     // Probe-before-cancel: pause Chrome's download first, let TurboDL verify first packet,
     // and seamlessly resume Chrome if the server rejects TurboDL (anti-bot 403 / one-time token 410).
-    await chrome.downloads.pause(item.id).catch(() => {});
+    try { await chrome.downloads.pause(item.id); } catch { return; }
 
     try {
       const useHandover = settings.syncToBrowserDownloads !== false;
@@ -1246,14 +1245,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       });
 
       const verdict = await verifyEngineTakeover(settings.port, task.id, 1800);
-      if (verdict === "failed") {
+      if (verdict !== "ok") {
         await authFetch(settings.port, `/api/tasks/${encodeURIComponent(task.id)}`, {
           method: "DELETE"
         }).catch(() => {});
         await chrome.downloads.resume(item.id).catch(() => {});
         notify(
           "已自动交还浏览器原生下载",
-          "该站点触发防盗链或一次性链接校验，已无缝恢复浏览器继续下载。"
+          "引擎未确认接管，已请求浏览器继续下载。"
         );
         return;
       }
@@ -1267,7 +1266,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           : "完成后同步到浏览器下载列表";
       notify("33Turbo 已接管高速下载", `${task.filename}（${hint}）`);
     } catch (err) {
-      console.warn("[33Turbo] 接管失败，自动恢复浏览器下载:", err);
+      console.warn("[33Turbo] 接管失败，自动恢复浏览器下载:");
       await chrome.downloads.resume(item.id).catch(() => {});
     }
   });

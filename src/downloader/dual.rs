@@ -3,17 +3,15 @@ use super::hls::{is_hls_url, run_hls_single_track};
 use super::mp4mux::mux_av_to_mp4;
 use super::run_http_download;
 use super::storage::{
-    check_disk_space, delete_checkpoint_disk, finalize_file, infer_filename_from_url,
-    sanitize_filename, unique_target_path,
+    check_disk_space, delete_checkpoint_disk, finalize_file, infer_filename_from_url, sanitize_filename,
+    unique_target_path,
 };
 use super::types::{
-    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, SegmentState, SegmentView,
-    TaskStatus,
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, SegmentState, SegmentView, TaskStatus,
 };
 use crate::config::AppConfig;
 use crate::security::lock_or_recover;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -27,7 +25,8 @@ fn resolve_mp4_output_name(req_filename: Option<&str>, url: &str) -> String {
     let low = safe.to_ascii_lowercase();
     if low.ends_with(".mp4") {
         safe
-    } else if low.ends_with(".m4s") || low.ends_with(".m4v") || low.ends_with(".flv") || low.ends_with(".ts") {
+    } else if low.ends_with(".m4s") || low.ends_with(".m4v") || low.ends_with(".flv") || low.ends_with(".ts")
+    {
         let stem = &safe[..safe.len() - 4];
         format!("{}.mp4", if stem.is_empty() { "video" } else { stem })
     } else {
@@ -49,7 +48,7 @@ pub async fn run_dual_av_download(
     let started_at = Instant::now();
     let final_filename = resolve_mp4_output_name(req.filename.as_deref(), &req.url);
     let work_dir = req.save_dir.join(format!(".turbodl-av-{}", task_id));
-    fs::create_dir_all(&work_dir).map_err(|e| format!("创建音视频合流临时目录失败: {}", e))?;
+    super::media::prepare(&work_dir, &task_id)?;
 
     {
         let mut snap = lock_or_recover(&snapshot_lock);
@@ -72,7 +71,11 @@ pub async fn run_dual_av_download(
         original_url: req.original_url.clone(),
         audio_url: None,
         variant_id: None,
-        filename: Some(if video_is_hls { "video_track".to_string() } else { "video.m4s".to_string() }),
+        filename: Some(if video_is_hls {
+            "video_track".to_string()
+        } else {
+            "video.m4s".to_string()
+        }),
         save_dir: work_dir.clone(),
         max_threads: video_threads,
         user_agent: req.user_agent.clone(),
@@ -84,18 +87,28 @@ pub async fn run_dual_av_download(
         handover_max_bytes: 0,
     };
 
+    let (audio_cookie, audio_headers) = crate::security::scope_media_credentials(
+        &req.url,
+        &audio_url,
+        req.cookie.as_deref(),
+        &req.extra_headers,
+    );
     let audio_req = DownloadRequest {
         url: audio_url,
         original_url: None,
         audio_url: None,
         variant_id: None,
-        filename: Some(if audio_is_hls { "audio_track".to_string() } else { "audio.m4s".to_string() }),
+        filename: Some(if audio_is_hls {
+            "audio_track".to_string()
+        } else {
+            "audio.m4s".to_string()
+        }),
         save_dir: work_dir.clone(),
         max_threads: audio_threads,
         user_agent: req.user_agent.clone(),
         referer: req.referer.clone(),
-        cookie: req.cookie.clone(),
-        extra_headers: req.extra_headers.clone(),
+        cookie: audio_cookie.map(str::to_owned),
+        extra_headers: audio_headers,
         speed_limit_bps: req.speed_limit_bps,
         browser_handover: false,
         handover_max_bytes: 0,
@@ -116,23 +129,13 @@ pub async fn run_dual_av_download(
     let v_cfg = cfg.clone();
     let v_snap_c = v_snap.clone();
     let v_ctrl = sub_ctrl_rx.clone();
-    let v_handle = tokio::spawn(async move {
-        if video_is_hls {
-            run_hls_single_track(v_tid, video_req, v_cfg, v_snap_c, v_ctrl).await
-        } else {
-            run_http_download(v_tid, video_req, v_cfg, v_snap_c, v_ctrl, None).await
-        }
-    });
+    let v_handle =
+        tokio::spawn(async move { track(v_tid, video_req, v_cfg, v_snap_c, v_ctrl, video_is_hls).await });
 
     let a_tid = format!("{}-a", task_id);
     let a_snap_c = a_snap.clone();
-    let a_handle = tokio::spawn(async move {
-        if audio_is_hls {
-            run_hls_single_track(a_tid, audio_req, cfg, a_snap_c, sub_ctrl_rx).await
-        } else {
-            run_http_download(a_tid, audio_req, cfg, a_snap_c, sub_ctrl_rx, None).await
-        }
-    });
+    let a_handle =
+        tokio::spawn(async move { track(a_tid, audio_req, cfg, a_snap_c, sub_ctrl_rx, audio_is_hls).await });
 
     // Aggregate live progress & forward Cancel/Pause signals until both tracks complete
     let agg_v = v_snap.clone();
@@ -189,11 +192,8 @@ pub async fn run_dual_av_download(
     let (v_res, a_res) = tokio::join!(v_handle, a_handle);
     agg_done.store(true, std::sync::atomic::Ordering::Relaxed);
     agg_task.abort();
-    delete_checkpoint_disk(&format!("{}-v", task_id));
-    delete_checkpoint_disk(&format!("{}-a", task_id));
 
     if *ctrl_rx.borrow() == ControlSignal::Cancel {
-        let _ = fs::remove_dir_all(&work_dir);
         let mut p = lock_or_recover(&snapshot_lock);
         p.status = TaskStatus::Cancelled;
         p.active_threads = 0;
@@ -204,15 +204,13 @@ pub async fn run_dual_av_download(
     let video_path = match v_res {
         Ok(Ok(DownloadOutcome::Completed { path, .. })) => path,
         Ok(Ok(DownloadOutcome::Paused(_))) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let mut p = lock_or_recover(&snapshot_lock);
             p.status = TaskStatus::Paused;
             p.active_threads = 0;
             p.speed_bps = 0;
-            return Err("双轨合流任务暂不支持暂停后恢复，请点击重试".to_string());
+            return Err("双轨已暂停，续传时校验缓存".to_string());
         }
         Ok(Err(e)) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let msg = format!("视频轨下载失败: {}", e);
             let mut p = lock_or_recover(&snapshot_lock);
             p.status = TaskStatus::Failed;
@@ -222,7 +220,6 @@ pub async fn run_dual_av_download(
             return Err(msg);
         }
         Err(e) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let msg = format!("视频轨任务异常: {}", e);
             let mut p = lock_or_recover(&snapshot_lock);
             p.status = TaskStatus::Failed;
@@ -234,11 +231,9 @@ pub async fn run_dual_av_download(
     let audio_path = match a_res {
         Ok(Ok(DownloadOutcome::Completed { path, .. })) => path,
         Ok(Ok(DownloadOutcome::Paused(_))) => {
-            let _ = fs::remove_dir_all(&work_dir);
             return Err("双轨合流任务已暂停".to_string());
         }
         Ok(Err(e)) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let msg = format!("音频轨下载失败: {}", e);
             let mut p = lock_or_recover(&snapshot_lock);
             p.status = TaskStatus::Failed;
@@ -248,7 +243,6 @@ pub async fn run_dual_av_download(
             return Err(msg);
         }
         Err(e) => {
-            let _ = fs::remove_dir_all(&work_dir);
             let msg = format!("音频轨任务异常: {}", e);
             let mut p = lock_or_recover(&snapshot_lock);
             p.status = TaskStatus::Failed;
@@ -260,13 +254,9 @@ pub async fn run_dual_av_download(
     // Mux video.m4s + audio.m4s into a single playable .mp4 with audio!
     let combined_est = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0)
         + fs::metadata(&audio_path).map(|m| m.len()).unwrap_or(0);
-    let use_handover = should_use_browser_handover(
-        req.browser_handover,
-        req.handover_max_bytes,
-        Some(combined_est),
-    );
+    let use_handover =
+        should_use_browser_handover(req.browser_handover, req.handover_max_bytes, Some(combined_est));
     if let Err(space_err) = check_disk_space(&req.save_dir, combined_est, 0, use_handover) {
-        let _ = fs::remove_dir_all(&work_dir);
         let mut p = lock_or_recover(&snapshot_lock);
         p.status = TaskStatus::Failed;
         p.error = Some(space_err.clone());
@@ -282,7 +272,7 @@ pub async fn run_dual_av_download(
     };
     fs::create_dir_all(&target_dir).map_err(|e| format!("创建输出目录失败: {}", e))?;
     let final_path = unique_target_path(&target_dir, &final_filename);
-    let temp_out = PathBuf::from(format!("{}.turbodl", final_path.display()));
+    let temp_out = work_dir.join(format!("output.{}.tmp", uuid::Uuid::new_v4()));
 
     {
         let mut p = lock_or_recover(&snapshot_lock);
@@ -299,20 +289,21 @@ pub async fn run_dual_av_download(
         .map_err(|e| format!("合流线程异常: {}", e))?
         .map_err(|e| {
             let _ = fs::remove_file(&temp_out);
-            let _ = fs::remove_dir_all(&work_dir);
             let mut p = lock_or_recover(&snapshot_lock);
             p.status = TaskStatus::Failed;
             p.error = Some(format!("音视频合成 MP4 失败: {}", e));
             format!("音视频合成 MP4 失败: {}", e)
         })?;
 
+    if *ctrl_rx.borrow() != ControlSignal::Run {
+        let _ = fs::remove_file(&temp_out);
+        return Err("合流已中断，已保留轨道".into());
+    }
     let final_done = finalize_file(&temp_out, &final_path)?;
     let _ = fs::remove_dir_all(&work_dir);
     delete_checkpoint_disk(&task_id);
 
-    let final_len = fs::metadata(&final_done)
-        .map(|m| m.len())
-        .unwrap_or(combined_est);
+    let final_len = fs::metadata(&final_done).map(|m| m.len()).unwrap_or(combined_est);
     let finished_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -358,4 +349,41 @@ pub async fn run_dual_av_download(
         path: final_done,
         used_handover: use_handover,
     })
+}
+
+async fn track(
+    id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snap: Arc<Mutex<ProgressSnapshot>>,
+    ctrl: watch::Receiver<ControlSignal>,
+    hls: bool,
+) -> Result<DownloadOutcome, String> {
+    let key = super::media::hash(req.url.as_bytes());
+    let finished = req.save_dir.join(format!("{id}.complete"));
+    if let Some(len) = super::media::valid(&finished, &key) {
+        let mut p = lock_or_recover(&snap);
+        p.downloaded = len;
+        p.total_size = Some(len);
+        p.status = TaskStatus::Finished;
+        return Ok(DownloadOutcome::Completed {
+            path: finished,
+            used_handover: false,
+        });
+    }
+    let result = if hls {
+        run_hls_single_track(id, req, cfg, snap, ctrl).await?
+    } else {
+        let cp = super::media::http_checkpoint(&id, &req);
+        run_http_download(id, req, cfg, snap, ctrl, cp).await?
+    };
+    if let DownloadOutcome::Completed { path, .. } = result {
+        fs::rename(&path, &finished).map_err(|e| e.to_string())?;
+        super::media::mark(&finished, &key).map_err(|e| e.to_string())?;
+        return Ok(DownloadOutcome::Completed {
+            path: finished,
+            used_handover: false,
+        });
+    }
+    Ok(result)
 }

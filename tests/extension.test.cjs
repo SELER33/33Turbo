@@ -115,3 +115,10 @@ test('Content script ignores untrusted clicks and falls back on failed handoff',
   click({...event,isTrusted:true});
   assert.deepEqual(actions,['prevent','PRE_INTERCEPT_CLICK','native']);
 });
+
+test('An unconfirmed probe must never erase the native download',async()=>{
+ const w=worker({status:'running',total_size:4096,downloaded:0});
+ await w.run();
+ assert.equal(w.log.at(-1),'resume');
+ assert.ok(!w.log.includes('cancel')&&!w.log.includes('erase'));
+});

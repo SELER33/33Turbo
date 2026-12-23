@@ -1,0 +1,184 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {spawn}=require('node:child_process');
+const {once}=require('node:events');
+const http=require('node:http');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const crypto=require('node:crypto');
+const {setTimeout:delay}=require('node:timers/promises');
+const exe=path.resolve(process.env.CARGO_TARGET_DIR||'target','debug','Turbo-DL.exe');
+async function until(fn){
+ for(let i=0;i<180;i++){const v=await fn();if(v)return v;await delay(100);}
+ throw Error('condition timed out');
+}
+async function fixture(t){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'33turbo-e2e-'));
+ const root=path.join(dir,'.turbo-dl'),out=path.join(dir,'Downloads');
+ fs.mkdirSync(root);fs.mkdirSync(out);
+ const env={...process.env,TURBO_TEST_HOME:dir};
+ const hits={};
+
+ function track(scale,marker){
+  function field(n,...pairs){const b=Buffer.alloc(n);for(const [i,v]of pairs)b.writeUInt32BE(v,i);return b;}
+  function box(kind,...parts){const b=Buffer.concat(parts);return Buffer.concat([field(4,[0,b.length+8]),Buffer.from(kind),b]);}
+  const ftyp=box("ftyp",Buffer.from("iso5\x00\x00\x00\x01iso5dash"));
+  const trak=box("trak",box("tkhd",field(84,[12,1])),box("mdia",box("mdhd",field(24,[12,scale]))));
+  const moov=box("moov",box("mvhd",field(100,[12,1000],[16,4000],[96,2])),trak,box("mvex",box("trex",field(24,[4,1],[8,1]))));
+  const moof=box("moof",box("mfhd",field(8,[4,1])),box("traf",box("tfhd",field(8,[4,1])),box("tfdt",field(8))));
+  return Buffer.concat([ftyp,moov,moof,box("mdat",Buffer.alloc(64,marker))]);
+ }
+ const source=http.createServer((req,res)=>{
+ const key=req.url.split('?')[0];hits[key]=(hits[key]||0)+1;
+ if(key==='/h.m3u8')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
+ if(key==='/d.mpd')return res.end('<MPD type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="2" media="s$Number$.ts" startNumber="1"/><Representation id="v1" bandwidth="30000" width="640" height="480"/></AdaptationSet></Period></MPD>');
+ if(key==='/a.m4s')return res.end(track(48000,34));
+ if(key==='/v.m4s')return setTimeout(()=>res.end(track(1000,17)),1300);
+ if(key==='/bad'){res.writeHead(404);return res.end();}
+ if(key.startsWith('/s')){return setTimeout(()=>res.end(Buffer.alloc(2048,Number(key[2]))),250);}
+ if(key==='/throttle'&&hits[key]===1){res.writeHead(429);return res.end();}
+ const bytes=Buffer.alloc(131072,77);
+ res.writeHead(200,{'Content-Length':bytes.length});res.end(bytes);
+ });
+ source.listen(0,'127.0.0.1');await once(source,'listening');
+ const url='http://127.0.0.1:'+source.address().port;
+ const temp=http.createServer();temp.listen(0,'127.0.0.1');await once(temp,'listening');
+ const port=temp.address().port;await new Promise(r=>temp.close(r));
+ fs.writeFileSync(path.join(root,'config.json'),JSON.stringify({download_dir:out,port,proxy_mode:'none'}));
+ let child,token;
+ function startProc(args,opts={}){return spawn(exe,args,{env,windowsHide:true,cwd:dir,...opts});}
+ async function api(route,body,method){
+ const r=await fetch('http://127.0.0.1:'+port+'/api/'+route,{method:method||(body?'POST':'GET'),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(4000)});
+ if(!r.ok)throw Error(route+' HTTP '+r.status+' '+await r.text());const data=await r.text();return data?JSON.parse(data):null;
+ }
+ async function stop(){if(child&&child.exitCode===null&&child.signalCode===null){const done=once(child,'exit');child.kill();await done;}}
+ async function start(){
+ child=startProc(['serve','--port',String(port),'--dir',out]);
+ await until(async()=>{try{token=fs.readFileSync(path.join(root,'session.token'),'utf8');return (await api('health')).ok;}catch{return false;}});
+ }
+ async function cli(args,input,options){
+ const proc=startProc(args,options);let stdout='',err='';proc.stdout.on('data',c=>stdout+=c);proc.stderr.on('data',c=>err+=c);
+ proc.stdin.end(input);
+ const timer=setTimeout(()=>proc.kill(),20000);
+ const [code]=await once(proc,'exit');clearTimeout(timer);assert.equal(code,0,err);return stdout;
+ }
+ t.after(async()=>{await stop();source.closeAllConnections();source.close();fs.rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:100});});
+ await start();
+ return {api,stop,start,out,root,hits,url,cli,env,port};
+}
+for(const [manifest,kind] of [['h.m3u8','hls'],['d.mpd','dash']]){
+ test(kind+' restart validates cached fragments and repairs only corrupt data',{timeout:45000},async t=>{
+ const f=await fixture(t);
+ const req={url:f.url+'/'+manifest,threads:1};
+ const {id}=await f.api('tasks',req);
+ assert.equal((await f.api('tasks',req)).id,id);
+ const cache=path.join(f.out,'.turbodl-'+kind+'-'+id);
+ const fragments=()=>fs.existsSync(cache)?fs.readdirSync(cache).filter(x=>x.endsWith('.seg.verified')&&!x.includes('init')).sort():[];
+ await until(()=>fragments().length>=2);
+ if(kind==='dash'){await f.api('tasks/'+id+'/pause',{});await until(async()=> (await f.api('tasks/'+id)).status==='paused');}
+ await f.stop();
+ const saved=fragments();assert.ok(saved.length>=2);
+ fs.writeFileSync(path.join(cache,saved[1].replace('.verified','')),Buffer.alloc(2048,0));
+ await f.start();
+ assert.equal((await f.api('tasks/'+id)).status,'paused');
+ await f.api('tasks/'+id+'/resume',{});
+ const done=await until(async()=>{const s=await f.api('tasks/'+id);if(s.status==='failed')throw Error(s.error);return s.status==='finished'&&s;});
+ assert.equal(f.hits['/s1.ts'],1);assert.equal(f.hits['/s2.ts'],2);
+ assert.deepEqual(fs.readFileSync(done.save_path),Buffer.concat([1,2,3,4].map(i=>Buffer.alloc(2048,i))));
+ assert.equal(fs.existsSync(cache),false);
+ });
+}
+test('MCP real engine download, progress, list, batch, control and directory restriction',{timeout:40000},async t=>{
+ const f=await fixture(t);
+ const rpc=async(name,args,extra={})=>{
+ const line=JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args,_meta:{progressToken:'test'}}});
+ const s=await f.cli(['mcp','--port',String(f.port)],line+'\n',{env:{...f.env,...extra}});
+ const messages=s.trim().split(/\r?\n/).map(x=>JSON.parse(x));
+ return {messages,result:messages.at(-1).result};
+ };
+ const file=await rpc('download_file',{url:f.url+'/f.bin',wait:true,save_dir:'ai'});
+ assert.equal(file.result.isError,false,file.result.content[0].text);
+ assert.equal(file.messages[0].method,'notifications/progress');
+ const info=JSON.parse(file.result.content[0].text);assert.equal(fs.statSync(info.save_path).size,131072);
+ assert.equal((await rpc('list_tasks',{})).result.isError,false);
+ assert.equal((await rpc('inspect_media',{url:f.url+'/h.m3u8'})).result.isError,false);
+ const batch=await rpc('download_batch',{urls:[f.url+'/a',f.url+'/b']});
+ const summary=JSON.parse(batch.result.content[0].text);assert.equal(summary.count,2);
+ const controlled=await rpc('control_task',{task_ids:summary.tasks.map(x=>x.task_id),action:'delete'});
+ assert.ok(JSON.parse(controlled.result.content[0].text).tasks.every(x=>x.ok));
+ const speed=await rpc('speedtest',{wait:false},{TURBO_TEST_SPEED_URL:f.url+'/benchmark'});
+ assert.equal(speed.result.isError,false);await until(()=>f.hits['/benchmark']>0);
+ await f.api('speedtest/stop',{});
+ assert.equal((await rpc('control_task',{task_id:info.task_id,action:'delete'})).result.isError,false);
+ assert.equal((await rpc('download_file',{url:f.url+'/denied',save_dir:'../unsafe'})).result.isError,true);
+ assert.equal((await rpc('download_file',{url:f.url+'/denied'},{TURBO_MCP_READONLY:'1'})).result.isError,true);
+ assert.equal(f.hits['/denied'],undefined);
+});
+test('CLI mirror selection, SHA-256, throttled retry and log privacy',{timeout:35000},async t=>{
+ const f=await fixture(t);
+ const sum=crypto.createHash('sha256').update(Buffer.alloc(131072,77)).digest('hex');
+ const dest=path.join(f.out,'ok.bin');
+ await f.cli(['get',f.url+'/bad','--mirror',f.url+'/good','--sha256',sum,'--no-proxy','-o',dest]);
+ assert.equal(fs.statSync(dest).size,131072);
+ const {id}=await f.api('tasks',{url:f.url+'/throttle?signature=DO_NOT_RECORD',cookie:'private=DO_NOT_RECORD'});
+ await until(async()=> (await f.api('tasks/'+id)).status==='finished');
+ assert.ok(f.hits['/throttle']>=2);
+ for(const name of ['history.json','engine.log'])if(fs.existsSync(path.join(f.root,name)))assert.ok(!fs.readFileSync(path.join(f.root,name),'utf8').includes('DO_NOT_RECORD'));
+});
+
+test('dual-track engine restarts with completed audio and remuxes both tracks',{timeout:30000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/v.m4s',audio_url:f.url+'/a.m4s',threads:2});
+ const dir=path.join(f.out,'.turbodl-av-'+id);
+ await until(()=>fs.existsSync(path.join(dir,id+'-a.complete.verified')));
+ await f.stop();await f.start();
+ await f.api('tasks/'+id+'/resume',{});
+ const done=await until(async()=>{const task=await f.api('tasks/'+id);if(task.status==='failed')throw Error(task.error);return task.status==='finished'&&task;});
+ const data=fs.readFileSync(done.save_path);assert.ok(data.includes(Buffer.alloc(64,17))&&data.includes(Buffer.alloc(64,34)));
+ assert.equal(f.hits['/a.m4s'],1);
+ assert.ok(!fs.existsSync(dir));
+});
+test('signed playlist needs reauthorization and reuses verified cache after URL refresh',{timeout:30000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/h.m3u8?sig=OLD_PRIVATE',threads:1});
+ const cache=path.join(f.out,'.turbodl-hls-'+id);
+ await until(()=>fs.existsSync(path.join(cache,'000000.seg.verified')));
+ await f.stop();
+ assert.ok(!fs.readFileSync(path.join(f.root,'checkpoints','media-v1',id+'.json'),'utf8').includes('OLD_PRIVATE'));
+ await f.start();
+ assert.equal((await f.api('tasks/'+id)).url_expired,true);
+ await f.api('tasks/'+id+'/replace-url',{url:f.url+'/h.m3u8?sig=UPDATED'});
+ await until(async()=> (await f.api('tasks/'+id)).status==='finished');
+ assert.equal(f.hits['/s1.ts'],1);
+});
+
+test('setup-ai detects all clients, checks live MCP stdio and restores original configuration',{timeout:45000},async t=>{
+ const f=await fixture(t);
+ const home=path.dirname(f.root);
+ const configs=['.codex/config.toml','.gemini/config/mcp_config.json','.cursor/mcp.json','.claude.json','.dsh/cordis.patch.yml'];
+ for(const file of configs){
+  const p=path.join(home,file);
+  fs.mkdirSync(path.dirname(p),{recursive:true});
+  fs.writeFileSync(p,file.endsWith('json')?'{"preserve":true}':'');
+ }
+ await f.cli(['setup-ai']);
+ for(const file of configs)assert.match(fs.readFileSync(path.join(home,file),'utf8'),/Turbo-DL[.]exe/);
+ const diagnostic=await f.cli(['setup-ai','--check']);
+ assert.match(diagnostic,/6 tools OK/);
+ await f.cli(['setup-ai','--uninstall']);
+ for(const file of configs)assert.equal(fs.readFileSync(path.join(home,file),'utf8'),file.endsWith('json')?'{"preserve":true}':'');
+});
+test('canceling paused media removes only its owned cache',{timeout:20000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/h.m3u8',threads:1});
+ const cache=path.join(f.out,'.turbodl-hls-'+id);
+ await until(()=>fs.existsSync(path.join(cache,'000000.seg.verified')));
+ await f.api('tasks/'+id+'/pause',{});
+ await until(async()=> (await f.api('tasks/'+id)).status==='paused');
+ const other=path.join(f.out,'unrelated.tmp');fs.writeFileSync(other,'untouched');
+ await f.api('tasks/'+id+'/cancel',{});
+ await until(()=>!fs.existsSync(cache));
+ assert.equal(fs.readFileSync(other,'utf8'),'untouched');
+ assert.equal(fs.existsSync(path.join(f.root,'checkpoints','media-v1',id+'.json')),false);
+});

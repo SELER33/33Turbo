@@ -1,24 +1,22 @@
 use super::client::{
-    apply_safe_extra_headers, format_error_chain, is_http2_fallback_error,
-    is_presigned_url_expired, parse_presigned_url_expiry, parse_total_from_content_range,
-    refresh_redirected_url, should_use_browser_handover, version_label,
+    apply_safe_extra_headers, format_error_chain, is_http2_fallback_error, is_presigned_url_expired,
+    parse_presigned_url_expiry, parse_total_from_content_range, refresh_redirected_url,
+    should_use_browser_handover, version_label,
 };
 use super::storage::{
-    append_log, check_disk_space, infer_filename_from_url, parse_content_disposition,
-    sanitize_filename, unique_target_path, write_all_at,
+    append_log, check_disk_space, infer_filename_from_url, parse_content_disposition, sanitize_filename,
+    unique_target_path, write_all_at,
 };
-use super::types::{
-    ControlSignal, DownloadRequest, SegmentState, SharedTask, SpeedLimiter,
-};
+use super::types::{ControlSignal, DownloadRequest, SegmentState, SharedTask, SpeedLimiter};
 use super::{
-    BASE_CONNECT_TIMEOUT_MS, CHUNK_READ_TIMEOUT_MS, LOCKED_CHUNK_READ_TIMEOUT_MS,
-    MAX_CONNECT_TIMEOUT_MS, SLOW_CIRCUIT_MIN_MS,
+    BASE_CONNECT_TIMEOUT_MS, CHUNK_READ_TIMEOUT_MS, LOCKED_CHUNK_READ_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS,
+    SLOW_CIRCUIT_MIN_MS,
 };
 use crate::security::lock_or_recover;
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE,
-    REFERER, USER_AGENT,
+    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE, REFERER,
+    USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use std::fs::{self, File, OpenOptions};
@@ -51,10 +49,7 @@ pub(super) fn spawn_worker(
         let _guard = WorkerGuard {
             shared: shared.clone(),
         };
-        let _ = worker_run(
-            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx,
-        )
-        .await;
+        let _ = worker_run(seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx).await;
     });
 }
 
@@ -170,6 +165,11 @@ async fn worker_run(
     };
 
     let status = resp.status();
+    if matches!(status.as_u16(), 429 | 503) {
+        let mut st = lock_or_recover(&shared);
+        st.dynamic_limit = (st.dynamic_limit / 2).max(1);
+        st.throttled_until = Some(Instant::now() + Duration::from_secs(10));
+    }
     if !status.is_success() {
         // Automatic HTTP/2 fallback when an HTTP/1.1 initial probe is rejected with 426/505/400 or non-expired 403.
         if is_first
@@ -218,8 +218,14 @@ async fn worker_run(
             };
 
             if let Some(orig_url) = can_refresh {
-                if let Some(new_url) =
-                    refresh_redirected_url(&client, &orig_url, &ua, req.referer.as_deref(), req.cookie.as_deref()).await
+                if let Some(new_url) = refresh_redirected_url(
+                    &client,
+                    &orig_url,
+                    &ua,
+                    req.referer.as_deref(),
+                    req.cookie.as_deref(),
+                )
+                .await
                 {
                     let mut st = lock_or_recover(&shared);
                     append_log(&format!(
@@ -272,10 +278,7 @@ async fn worker_run(
 
         let fatal = matches!(
             status,
-            StatusCode::NOT_FOUND
-                | StatusCode::FORBIDDEN
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::GONE
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED | StatusCode::GONE
         ) && is_first;
         mark_segment_error(&shared, seg_id, gen, msg.clone(), fatal);
         return Err(msg);
@@ -285,11 +288,8 @@ async fn worker_run(
     let resp_protocol = version_label(resp.version());
     let final_url = resp.url().to_string();
     let content_length = resp.content_length();
-    let content_range_total = parse_total_from_content_range(
-        resp.headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok()),
-    );
+    let content_range_total =
+        parse_total_from_content_range(resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()));
     let resp_etag = resp
         .headers()
         .get(ETAG)
@@ -324,11 +324,8 @@ async fn worker_run(
             st.total_size = content_length;
             st.etag = resp_etag;
             st.last_modified = resp_last_mod;
-            let use_ho = should_use_browser_handover(
-                req.browser_handover,
-                req.handover_max_bytes,
-                content_length,
-            );
+            let use_ho =
+                should_use_browser_handover(req.browser_handover, req.handover_max_bytes, content_length);
             st.use_handover = use_ho;
             let resolved_name = req
                 .filename
@@ -364,8 +361,7 @@ async fn worker_run(
                 }
             }
             let file = match OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .read(true)
                 .write(true)
                 .open(&temp_path)
@@ -377,7 +373,13 @@ async fn worker_run(
                 }
             };
             if let Some(total) = content_length {
-                let _ = file.set_len(total);
+                if let Err(e) = file.set_len(total) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_path);
+                    let msg = format!("无法预分配磁盘空间: {e}");
+                    st.fatal_error = Some(msg.clone());
+                    return Err(msg);
+                }
             }
             let arc_file = Arc::new(file);
             st.file = Some(arc_file.clone());
@@ -404,6 +406,25 @@ async fn worker_run(
                 }
             }
             if start_offset > 0 {
+                let offset_ok = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes "))
+                    .and_then(|s| s.split_once("-"))
+                    .and_then(|(n, _)| n.parse::<u64>().ok())
+                    == Some(start_offset);
+                if status == StatusCode::PARTIAL_CONTENT
+                    && (!offset_ok
+                        || st
+                            .etag
+                            .as_ref()
+                            .zip(resp_etag.as_ref())
+                            .is_some_and(|(a, b)| a != b))
+                {
+                    st.fatal_error = Some("远端文件版本或分段偏移变化，已停止合并".into());
+                    return Err("range identity changed".into());
+                }
                 let expected = st.total_size.map(|t| t.saturating_sub(start_offset));
                 let range_rejected = status != StatusCode::PARTIAL_CONTENT
                     || match (expected, content_length) {
@@ -465,8 +486,7 @@ async fn worker_run(
         } else {
             CHUNK_READ_TIMEOUT_MS
         };
-        let chunk_res =
-            tokio::time::timeout(Duration::from_millis(read_timeout_ms), stream.next()).await;
+        let chunk_res = tokio::time::timeout(Duration::from_millis(read_timeout_ms), stream.next()).await;
 
         let chunk = match chunk_res {
             Ok(Some(Ok(bytes))) => bytes,
@@ -500,7 +520,13 @@ async fn worker_run(
                 return Ok(());
             }
             Err(_) => {
-                mark_segment_error(&shared, seg_id, gen, "读取数据超时 (6s 无响应)".to_string(), false);
+                mark_segment_error(
+                    &shared,
+                    seg_id,
+                    gen,
+                    "读取数据超时 (6s 无响应)".to_string(),
+                    false,
+                );
                 return Err("read timeout".to_string());
             }
         };
@@ -573,12 +599,7 @@ async fn worker_run(
 /// If a speculative split (done == 0, idx > 0) fails connect/TLS handshake repeatedly (>= 2 times)
 /// while the preceding worker is still actively downloading, reclaim its range back to the live worker
 /// and apply a brief split cooldown instead of letting one bad TLS handshake abort the entire download.
-fn try_reclaim_failed_split(
-    shared: &Arc<Mutex<SharedTask>>,
-    seg_id: usize,
-    gen: u64,
-    reason: &str,
-) -> bool {
+fn try_reclaim_failed_split(shared: &Arc<Mutex<SharedTask>>, seg_id: usize, gen: u64, reason: &str) -> bool {
     let mut st = lock_or_recover(&shared);
     let idx = match st.find_segment_index(seg_id, gen) {
         Some(i) => i,
@@ -603,13 +624,7 @@ fn try_reclaim_failed_split(
     false
 }
 
-fn mark_segment_error(
-    shared: &Arc<Mutex<SharedTask>>,
-    seg_id: usize,
-    gen: u64,
-    reason: String,
-    fatal: bool,
-) {
+fn mark_segment_error(shared: &Arc<Mutex<SharedTask>>, seg_id: usize, gen: u64, reason: String, fatal: bool) {
     append_log(&format!("[seg {}] error (fatal={}): {}", seg_id, fatal, reason));
     let mut st = lock_or_recover(&shared);
     st.last_error = Some(reason.clone());

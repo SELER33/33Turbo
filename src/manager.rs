@@ -1,9 +1,10 @@
 use crate::config::AppConfig;
+use crate::downloader::media;
 use crate::downloader::{
     apply_crash_rollback, checkpoint_file_path, checkpoints_dir, delete_checkpoint_disk,
-    is_presigned_url_expired, probe_replacement_url, run_download, sanitize_filename,
-    save_checkpoint_disk, unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest,
-    ProgressSnapshot, ResumeCheckpoint, TaskStatus,
+    is_presigned_url_expired, probe_replacement_url, run_download, sanitize_filename, save_checkpoint_disk,
+    unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
+    TaskStatus,
 };
 use crate::security::{
     constant_time_eq, generate_random_hex_token, is_dangerous_executable_path, lock_or_recover,
@@ -46,7 +47,44 @@ impl DownloadManager {
             next_order: Arc::new(AtomicU64::new(1)),
         };
         mgr.load_history();
+
         mgr.load_checkpoints();
+        for (id, req, refresh) in media::restore() {
+            if crate::security::validate_task_save_dir(
+                &req.save_dir,
+                &PathBuf::from(&mgr.get_config().download_dir),
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let mut snap = ProgressSnapshot::new(id.clone(), &req);
+            snap.status = TaskStatus::Paused;
+            snap.resumable = true;
+            snap.url_expired = refresh;
+            snap.error = Some(
+                if refresh {
+                    "请换链并重新授权，已保留媒体缓存"
+                } else {
+                    "恢复后将重新校验媒体分片"
+                }
+                .into(),
+            );
+            let (ctrl_tx, _) = watch::channel(ControlSignal::Pause);
+            lock_or_recover(&mgr.tasks).insert(
+                id,
+                TaskEntry {
+                    req,
+                    snapshot: Arc::new(Mutex::new(snap)),
+                    ctrl_tx,
+                    checkpoint: None,
+                    handover_started: false,
+                    handover_token: None,
+                    running_spawned: false,
+                    queued_order: mgr.next_order.fetch_add(1, Ordering::SeqCst),
+                },
+            );
+        }
         mgr
     }
 
@@ -93,7 +131,10 @@ impl DownloadManager {
                 ctrl_tx,
                 checkpoint: None,
                 handover_started: false,
-                handover_token: Some((tok.clone(), Instant::now() + Duration::from_secs(HANDOVER_TOKEN_TTL_SECS))),
+                handover_token: Some((
+                    tok.clone(),
+                    Instant::now() + Duration::from_secs(HANDOVER_TOKEN_TTL_SECS),
+                )),
                 running_spawned: false,
                 queued_order: 0,
             },
@@ -194,6 +235,18 @@ impl DownloadManager {
                     continue;
                 }
             };
+            if !media::safe_id(&cp.task_id) && cp.task_id != "cli" {
+                continue;
+            }
+            if cp.task_id.ends_with("-v") || cp.task_id.ends_with("-a") {
+                continue;
+            }
+            if path != checkpoint_file_path(&cp.task_id)
+                || cp.temp_path.is_symlink()
+                || cp.final_path.is_symlink()
+            {
+                continue;
+            }
             if !cp.temp_path.is_file() || cp.total_size.is_none() {
                 let _ = fs::remove_file(&path);
                 continue;
@@ -285,20 +338,21 @@ impl DownloadManager {
                     TaskStatus::Finished | TaskStatus::Failed | TaskStatus::Cancelled
                 ) && !t.resumable
             })
+            .map(|mut s| {
+                s.url = media::clean_url(&s.url);
+                s.effective_url = media::clean_url(&s.effective_url);
+                s.referer = None;
+                s.error = s.error.map(|e| media::redact(&e));
+                s
+            })
             .take(MAX_HISTORY_ENTRIES)
             .collect();
         let path = Self::history_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-        if let Ok(json) = serde_json::to_string_pretty(&list) {
-            if fs::write(&tmp, json).is_ok() {
-                if path.exists() {
-                    let _ = fs::remove_file(&path);
-                }
-                let _ = fs::rename(&tmp, &path);
-            }
+        if let Ok(json) = serde_json::to_vec(&list) {
+            let _ = media::atomic(&path, &json);
         }
     }
 
@@ -331,9 +385,7 @@ impl DownloadManager {
             ids.push(snap.id);
         }
         self.schedule_next();
-        ids.into_iter()
-            .filter_map(|id| self.get_task(&id))
-            .collect()
+        ids.into_iter().filter_map(|id| self.get_task(&id)).collect()
     }
 
     fn enqueue_task_inner(&self, mut req: DownloadRequest) -> ProgressSnapshot {
@@ -346,7 +398,7 @@ impl DownloadManager {
         }
         req.max_threads = req.max_threads.clamp(1, 64);
 
-        let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        let id = uuid::Uuid::new_v4().to_string();
         let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new(id.clone(), &req)));
         let (ctrl_tx, _ctrl_rx) = watch::channel(ControlSignal::Run);
         let order = self.next_order.fetch_add(1, Ordering::SeqCst);
@@ -354,6 +406,23 @@ impl DownloadManager {
         let initial = lock_or_recover(&snapshot).clone();
         {
             let mut map = lock_or_recover(&self.tasks);
+            if let Some(existing) = map.values().find(|e| {
+                e.req.url == req.url
+                    && e.req.audio_url == req.audio_url
+                    && e.req.variant_id == req.variant_id
+                    && e.req.filename == req.filename
+                    && e.req.save_dir == req.save_dir
+                    && e.req.cookie == req.cookie
+                    && e.req.extra_headers == req.extra_headers
+                    && e.req.referer == req.referer
+                    && e.req.browser_handover == req.browser_handover
+                    && matches!(
+                        lock_or_recover(&e.snapshot).status,
+                        TaskStatus::Running | TaskStatus::Queued
+                    )
+            }) {
+                return lock_or_recover(&existing.snapshot).clone();
+            }
             map.insert(
                 id,
                 TaskEntry {
@@ -442,7 +511,14 @@ impl DownloadManager {
             }
             (entry.req.clone(), entry.snapshot.clone(), new_rx, cp)
         };
-        self.spawn_task_runner(id.to_string(), launch.0, cfg, launch.1.clone(), launch.2, launch.3);
+        self.spawn_task_runner(
+            id.to_string(),
+            launch.0,
+            cfg,
+            launch.1.clone(),
+            launch.2,
+            launch.3,
+        );
         let out = lock_or_recover(&launch.1).clone();
         Ok(out)
     }
@@ -459,20 +535,69 @@ impl DownloadManager {
         let mgr = self.clone();
         let task_id_for_cb = id.clone();
         tokio::spawn(async move {
-            let res = run_download(id, req, cfg, snapshot, ctrl_rx, resume_from).await;
+            let media_task = media::is_media(&req);
+            let res = match if media_task {
+                media::save(&id, &req)
+            } else {
+                Ok(())
+            } {
+                Ok(()) => {
+                    run_download(
+                        id.clone(),
+                        req.clone(),
+                        cfg,
+                        snapshot.clone(),
+                        ctrl_rx.clone(),
+                        resume_from,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            if media_task {
+                if matches!(res, Ok(DownloadOutcome::Completed { .. })) {
+                    media::forget(&id);
+                } else if *ctrl_rx.borrow() == ControlSignal::Cancel {
+                    let mut s = lock_or_recover(&snapshot);
+                    s.status = TaskStatus::Cancelled;
+                    s.resumable = false;
+                } else {
+                    let mut s = lock_or_recover(&snapshot);
+                    s.resumable = true;
+                    s.speed_bps = 0;
+                    s.active_threads = 0;
+                    if *ctrl_rx.borrow() == ControlSignal::Pause {
+                        s.status = TaskStatus::Paused;
+                        s.error = None;
+                    } else if let Err(ref e) = res {
+                        s.status = TaskStatus::Failed;
+                        s.error = Some(e.clone());
+                    }
+                }
+            }
             {
                 let mut map = lock_or_recover(&mgr.tasks);
                 if let Some(entry) = map.get_mut(&task_id_for_cb) {
+                    if let Ok(DownloadOutcome::Paused(cp)) = &res {
+                        entry.checkpoint = Some(cp.clone());
+                    }
+                    if let Err(e) = &res {
+                        let mut snap = lock_or_recover(&entry.snapshot);
+                        if snap.status == TaskStatus::Running {
+                            snap.status = TaskStatus::Failed;
+                            snap.error = Some(e.clone());
+                            snap.active_threads = 0;
+                            snap.speed_bps = 0;
+                        }
+                    }
                     entry.running_spawned = false;
                 }
             }
+            if media_task && *ctrl_rx.borrow() == ControlSignal::Cancel {
+                media::discard(&id, &req.save_dir);
+            }
             match res {
-                Ok(DownloadOutcome::Paused(cp)) => {
-                    let mut map = lock_or_recover(&mgr.tasks);
-                    if let Some(entry) = map.get_mut(&task_id_for_cb) {
-                        entry.checkpoint = Some(cp);
-                    }
-                }
+                Ok(DownloadOutcome::Paused(_)) => {}
                 Ok(DownloadOutcome::Completed { used_handover, .. }) => {
                     if used_handover {
                         // Issue a single-use short-lived token so only the authorized extension can stream the staged file.
@@ -566,6 +691,12 @@ impl DownloadManager {
             if status != TaskStatus::Paused && !(status == TaskStatus::Failed && is_resumable) {
                 return Err("该任务未处于可续传状态".to_string());
             }
+            if entry.running_spawned {
+                return Err("正在保存断点，请稍后重试".into());
+            }
+            if media::is_media(&entry.req) && lock_or_recover(&entry.snapshot).url_expired {
+                return Err("请换链并重新授权".into());
+            }
             let cp = entry.checkpoint.clone();
             let check_url = cp
                 .as_ref()
@@ -581,10 +712,8 @@ impl DownloadManager {
                 // Keep the checkpoint & .turbodl intact so user can click「换链续传」!
                 let mut snap = lock_or_recover(&entry.snapshot);
                 snap.url_expired = true;
-                snap.error = Some(
-                    "该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载"
-                        .to_string(),
-                );
+                snap.error =
+                    Some("该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载".to_string());
                 return Err("原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string());
             }
             entry.running_spawned = false;
@@ -604,6 +733,7 @@ impl DownloadManager {
         &self,
         id: &str,
         new_url: String,
+        new_audio_url: Option<String>,
         new_original_url: Option<String>,
         new_referer: Option<String>,
         new_cookie: Option<String>,
@@ -616,6 +746,51 @@ impl DownloadManager {
         }
 
         let cfg = self.get_config();
+
+        {
+            let mut map = lock_or_recover(&self.tasks);
+            if let Some(e) = map.get_mut(id) {
+                if media::is_media(&e.req) {
+                    let mut s = lock_or_recover(&e.snapshot);
+                    if e.running_spawned || !matches!(s.status, TaskStatus::Paused | TaskStatus::Failed) {
+                        return Err("请先暂停媒体任务".into());
+                    }
+                    if crate::downloader::is_hls_url(&trimmed) != crate::downloader::is_hls_url(&e.req.url)
+                        || crate::downloader::is_dash_url(&trimmed)
+                            != crate::downloader::is_dash_url(&e.req.url)
+                    {
+                        return Err("清单类型不一致".into());
+                    }
+                    if e.req.audio_url.is_some() && media::clean_url(&e.req.url) != media::clean_url(&trimmed)
+                    {
+                        return Err("双轨换链须匹配原视频".into());
+                    }
+                    if let Some(a) = new_audio_url {
+                        let Some(previous) = &e.req.audio_url else {
+                            return Err("当前任务没有独立音轨".into());
+                        };
+                        if !a.starts_with("https://") && !a.starts_with("http://")
+                            || media::clean_url(&a) != media::clean_url(previous)
+                        {
+                            return Err("音轨地址不匹配".into());
+                        }
+                        e.req.audio_url = Some(a);
+                    }
+                    e.req.url = trimmed;
+                    e.req.original_url = new_original_url;
+                    e.req.cookie = new_cookie;
+                    e.req.referer = new_referer;
+                    e.req.user_agent = new_ua;
+                    e.req.extra_headers = new_extra_headers.unwrap_or_default();
+                    s.url_expired = false;
+                    s.resumable = true;
+                    e.checkpoint = None;
+                    drop(s);
+                    drop(map);
+                    return self.resume_task(id);
+                }
+            }
+        }
         let (expected_size, fallback_ua, fallback_ref, fallback_extra) = {
             let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
@@ -810,8 +985,7 @@ impl DownloadManager {
         let safe_name = sanitize_filename(&filename);
         let final_path = unique_target_path(&save_dir, &safe_name);
         if fs::rename(&staging_path, &final_path).is_err() {
-            fs::copy(&staging_path, &final_path)
-                .map_err(|e| format!("移动暂存文件失败: {}", e))?;
+            fs::copy(&staging_path, &final_path).map_err(|e| format!("移动暂存文件失败: {}", e))?;
             let _ = fs::remove_file(&staging_path);
         }
         cleanup_staging_dirs(&staging_path);
@@ -865,6 +1039,9 @@ impl DownloadManager {
                 None => return false,
             };
             let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
+            if !entry.running_spawned && media::is_media(&entry.req) {
+                media::discard(id, &entry.req.save_dir);
+            }
             entry.handover_token = None;
             let mut snap = lock_or_recover(&entry.snapshot);
             let cp = entry.checkpoint.take();
@@ -898,7 +1075,7 @@ impl DownloadManager {
             map.get(id)
                 .map(|e| {
                     let s = lock_or_recover(&e.snapshot);
-                    s.resumable && e.checkpoint.is_some()
+                    s.resumable && (e.checkpoint.is_some() || media::is_media(&e.req))
                 })
                 .unwrap_or(false)
         };
@@ -921,7 +1098,10 @@ impl DownloadManager {
                 req.url = orig.clone();
             }
         } else if is_presigned_url_expired(&req.url) {
-            return Err("该临时签名链接已过期（一次性直链），无法直接重试，请点击「来源页」回到原网页重新点击下载".to_string());
+            return Err(
+                "该临时签名链接已过期（一次性直链），无法直接重试，请点击「来源页」回到原网页重新点击下载"
+                    .to_string(),
+            );
         }
 
         self.remove_task(id);
@@ -935,6 +1115,9 @@ impl DownloadManager {
             let mut paused_tmp = None;
             if let Some(entry) = map.get_mut(id) {
                 let _ = entry.ctrl_tx.send(ControlSignal::Cancel);
+                if !entry.running_spawned && media::is_media(&entry.req) {
+                    media::discard(id, &entry.req.save_dir);
+                }
                 staged = lock_or_recover(&entry.snapshot)
                     .staging_path
                     .clone()
@@ -973,10 +1156,7 @@ impl DownloadManager {
                     let s = lock_or_recover(&entry.snapshot);
                     let keep = matches!(
                         s.status,
-                        TaskStatus::Queued
-                            | TaskStatus::Running
-                            | TaskStatus::Paused
-                            | TaskStatus::Handover
+                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused | TaskStatus::Handover
                     ) || s.resumable;
                     if !keep {
                         Some(id.clone())
@@ -1014,8 +1194,7 @@ impl DownloadManager {
             } else {
                 cmd.arg(&save_path);
             }
-            cmd.spawn()
-                .map_err(|e| format!("打开资源管理器失败: {}", e))?;
+            cmd.spawn().map_err(|e| format!("打开资源管理器失败: {}", e))?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -1049,8 +1228,7 @@ impl DownloadManager {
             } else {
                 cmd.arg(&save_path);
             }
-            cmd.spawn()
-                .map_err(|e| format!("打开文件失败: {}", e))?;
+            cmd.spawn().map_err(|e| format!("打开文件失败: {}", e))?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -1165,14 +1343,8 @@ mod tests {
 
         let snaps = mgr.add_tasks_batch(reqs);
         assert_eq!(snaps.len(), 4);
-        let queued_now = snaps
-            .iter()
-            .filter(|s| s.status == TaskStatus::Queued)
-            .count();
-        let running_now = snaps
-            .iter()
-            .filter(|s| s.status == TaskStatus::Running)
-            .count();
+        let queued_now = snaps.iter().filter(|s| s.status == TaskStatus::Queued).count();
+        let running_now = snaps.iter().filter(|s| s.status == TaskStatus::Running).count();
         assert_eq!(running_now, 2, "at most 2 tasks should start immediately");
         assert_eq!(queued_now, 2, "remaining 2 tasks should wait in Queued state");
 
@@ -1205,5 +1377,7 @@ mod tests {
     }
 }
 
+#[cfg(all(not(test), debug_assertions))]
+use crate::debug_dirs as dirs;
 #[cfg(test)]
 use crate::test_dirs as dirs;

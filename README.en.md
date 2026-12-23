@@ -2,9 +2,16 @@
 
 **English** | [简体中文](README.md)
 
-A **single-file portable Windows download manager** that fuses a **Rust high-speed multi-connection HTTP/1.1 + HTTP/2 engine** with an embedded **Chrome / Edge MV3 browser extension** (~**3.6 MB** standalone `33Turbo.exe`, zero runtime dependencies, zero console window).
+A **single-file portable Windows download manager** that fuses a **Rust high-speed multi-connection HTTP/1.1 + HTTP/2 engine** with an embedded **Chrome / Edge MV3 browser extension** (~**4.1 MiB** standalone `33Turbo.exe`, zero runtime dependencies, zero console window).
 
 Designed to solve slow single-stream browser downloads on GitHub Releases, large AI model weights, and high-latency/lossy networks, 33Turbo implements an enhanced PCL2 `ModNet`-style dynamic work-stealing scheduler with all visual controls tucked neatly inside the browser extension popup.
+
+## What's new in v1.2.0
+
+- Resume managed HLS VOD, static DASH and dual-track downloads after restart. Verified fragments are reused. A new URL or authorization may be required.
+- Run `33Turbo.exe setup-ai` from a permanent location. Add `--check` to diagnose the integration or `--uninstall` to restore managed files. See [AI integrations](ai-integrations/README.md).
+- For public files, pass `--sha256 <trusted-hex-digest>` and up to eight `--mirror <url>` arguments to `get`. Mirrors are sampled and tried in order. Each fallback starts a new transfer. A bad digest quarantines the file with an .invalid suffix.
+- Unconfirmed browser takeovers fall back to the browser. HTTP 429/503 responses temporarily reduce concurrency.
 
 ---
 

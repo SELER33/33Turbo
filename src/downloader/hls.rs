@@ -8,8 +8,8 @@ use super::storage::{
     sanitize_filename, unique_target_path, weighted_speed,
 };
 use super::types::{
-    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
-    SegmentState, SegmentView, SpeedLimiter, TaskStatus,
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint, SegmentState,
+    SegmentView, SpeedLimiter, TaskStatus,
 };
 use crate::config::{resolve_proxy_url, AppConfig};
 use crate::security::{
@@ -582,12 +582,7 @@ pub async fn run_hls_download(
                         req.cookie.as_deref(),
                         &req.extra_headers,
                     );
-                    let (a_ck, a_extra) = scope_media_credentials(
-                        &req.url,
-                        sep_audio,
-                        v_ck,
-                        &v_extra,
-                    );
+                    let (a_ck, a_extra) = scope_media_credentials(&req.url, sep_audio, v_ck, &v_extra);
                     let mut video_req = req.clone();
                     video_req.url = best.url.clone();
                     video_req.audio_url = None;
@@ -659,6 +654,7 @@ pub(super) async fn run_hls_single_track(
     .await
     .map_err(|e| format!("拉取 M3U8 清单失败: {}", e))?;
 
+    let mut manifest = raw_bytes.clone();
     let mut parsed = parse_m3u8(
         &manifest_anchor_url,
         &playlist_url,
@@ -689,6 +685,7 @@ pub(super) async fn run_hls_single_track(
         )
         .await
         .map_err(|e| format!("拉取子清晰度 M3U8 失败: {}", e))?;
+        manifest = sub_bytes.clone();
         playlist_url = sub_url;
         proto_label = sub_proto;
         parsed = parse_m3u8(
@@ -720,10 +717,7 @@ pub(super) async fn run_hls_single_track(
     };
 
     if let Some(drm) = drm_method {
-        let msg = format!(
-            "该视频使用 DRM 版权加密（{}），纯解密不支持绕过 DRM 保护",
-            drm
-        );
+        let msg = format!("该视频使用 DRM 版权加密（{}），纯解密不支持绕过 DRM 保护", drm);
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Failed;
         snap.error = Some(msg.clone());
@@ -732,10 +726,8 @@ pub(super) async fn run_hls_single_track(
 
     let seg_count = segments.len();
     let final_filename = resolve_hls_output_name(req.filename.as_deref(), &req.url, is_fmp4);
-    let seg_dir = req
-        .save_dir
-        .join(format!(".turbodl-hls-{}", task_id));
-    fs::create_dir_all(&seg_dir).map_err(|e| format!("创建 HLS 缓存目录失败: {}", e))?;
+    let seg_dir = req.save_dir.join(format!(".turbodl-hls-{}", task_id));
+    super::media::prepare(&seg_dir, &task_id)?;
 
     {
         let mut snap = lock_or_recover(&snapshot_lock);
@@ -801,12 +793,19 @@ pub(super) async fn run_hls_single_track(
         .await
         .map_err(|e| format!("拉取 fMP4 初始化分片失败: {}", e))?;
         let p = seg_dir.join("init.seg");
-        fs::write(&p, &ibytes).map_err(|e| format!("写入初始化分片失败: {}", e))?;
+        super::media::atomic(&p, &ibytes).map_err(|e| format!("写入初始化分片失败: {}", e))?;
         Some(p)
     } else {
         None
     };
 
+    let manifest_key = super::media::manifest_key(
+        &manifest,
+        init_path.as_deref(),
+        String::from_utf8_lossy(&manifest)
+            .lines()
+            .any(|l| l.trim() == "#EXT-X-ENDLIST"),
+    )?;
     // 4. Download all media segments concurrently using Semaphore-bounded workers
     let seg_states = Arc::new(Mutex::new(vec![SegmentState::Pending; seg_count]));
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
@@ -829,18 +828,25 @@ pub(super) async fn run_hls_single_track(
         }
 
         let seg_path = seg_dir.join(format!("{:06}.seg", seg.index));
-        if seg_path.is_file() {
-            if let Ok(meta) = fs::metadata(&seg_path) {
-                if meta.len() > 0 {
-                    downloaded_bytes.fetch_add(meta.len(), Ordering::Relaxed);
-                    completed_segs.fetch_add(1, Ordering::Relaxed);
-                    lock_or_recover(&seg_states)[seg.index] = SegmentState::Finished;
-                    drop(permit);
-                    continue;
+        let cache_key = super::media::hash(
+            format!(
+                "{manifest_key} {} {} {:?} {:?}",
+                seg.index,
+                seg.url,
+                seg.byte_range,
+                match &seg.key {
+                    HlsKeyMethod::Aes128 { uri, .. } => key_cache.get(uri),
+                    _ => None,
                 }
-            }
+            )
+            .as_bytes(),
+        );
+        if let Some(len) = super::media::valid(&seg_path, &cache_key) {
+            downloaded_bytes.fetch_add(len, Ordering::Relaxed);
+            completed_segs.fetch_add(1, Ordering::Relaxed);
+            lock_or_recover(&seg_states)[seg.index] = SegmentState::Finished;
+            continue;
         }
-
         let c_ref = client_arc.clone();
         let req_c = req.clone();
         let ua_c = ua.clone();
@@ -888,8 +894,7 @@ pub(super) async fn run_hls_single_track(
                 let raw = match resp_res {
                     Ok((resp, _)) if resp.status().is_success() => {
                         lock_or_recover(&states_c)[seg.index] = SegmentState::Downloading;
-                        match read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "HLS 分片").await
-                        {
+                        match read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "HLS 分片").await {
                             Ok(b) => b,
                             Err(e) => {
                                 last_err = e;
@@ -948,17 +953,9 @@ pub(super) async fn run_hls_single_track(
                     }
                 };
 
-                let tmp_seg = PathBuf::from(format!("{}.tmp", seg_path.display()));
-                if let Err(e) = fs::write(&tmp_seg, &plain) {
-                    last_err = format!("写入缓存分片失败: {}", e);
+                if let Err(e) = super::media::store(&seg_path, &cache_key, &plain) {
+                    last_err = format!("写入缓存分片失败: {e}");
                     break;
-                }
-                if fs::rename(&tmp_seg, &seg_path).is_err() {
-                    let _ = fs::remove_file(&seg_path);
-                    if let Err(e) = fs::rename(&tmp_seg, &seg_path) {
-                        last_err = format!("保存缓存分片失败: {}", e);
-                        break;
-                    }
                 }
                 bytes_c.fetch_add(plain.len() as u64, Ordering::Relaxed);
                 done_c.fetch_add(1, Ordering::Relaxed);
@@ -1012,7 +1009,11 @@ pub(super) async fn run_hls_single_track(
             let st_views = summarize_hls_segment_views(&lock_or_recover(&seg_states));
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.downloaded = cur_bytes;
-            snap.total_size = if est_total > 0 { Some(est_total.max(cur_bytes)) } else { None };
+            snap.total_size = if est_total > 0 {
+                Some(est_total.max(cur_bytes))
+            } else {
+                None
+            };
             snap.speed_bps = speed;
             snap.active_threads = cur_active;
             snap.segments = st_views;
@@ -1021,6 +1022,9 @@ pub(super) async fn run_hls_single_track(
         if ctrl == ControlSignal::Cancel {
             for h in &handles {
                 h.abort();
+            }
+            for h in handles {
+                let _ = h.await;
             }
             let _ = fs::remove_dir_all(&seg_dir);
             delete_checkpoint_disk(&task_id);
@@ -1035,6 +1039,9 @@ pub(super) async fn run_hls_single_track(
         if ctrl == ControlSignal::Pause {
             for h in &handles {
                 h.abort();
+            }
+            for h in handles {
+                let _ = h.await;
             }
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.status = TaskStatus::Paused;
@@ -1068,9 +1075,13 @@ pub(super) async fn run_hls_single_track(
             }));
         }
 
-        if let Some(err) = lock_or_recover(&first_fatal).clone() {
+        let failure = lock_or_recover(&first_fatal).clone();
+        if let Some(err) = failure {
             for h in &handles {
                 h.abort();
+            }
+            for h in handles {
+                let _ = h.await;
             }
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.status = TaskStatus::Failed;
@@ -1113,17 +1124,15 @@ pub(super) async fn run_hls_single_track(
     };
     fs::create_dir_all(&target_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
     let final_path = unique_target_path(&target_dir, &final_filename);
-    let temp_out = PathBuf::from(format!("{}.turbodl", final_path.display()));
+    let temp_out = seg_dir.join(format!("output.{}.tmp", uuid::Uuid::new_v4()));
 
     {
-        let out_file =
-            File::create(&temp_out).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
+        let out_file = File::create(&temp_out).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
         let mut copy_buf = vec![0u8; 256 * 1024];
 
         let mut append_file = |src: &Path| -> Result<(), String> {
-            let f = File::open(src)
-                .map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
+            let f = File::open(src).map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
             let mut reader = BufReader::with_capacity(256 * 1024, f);
             loop {
                 let n = reader
@@ -1146,11 +1155,12 @@ pub(super) async fn run_hls_single_track(
             let sp = seg_dir.join(format!("{:06}.seg", idx));
             append_file(&sp)?;
         }
-        writer
-            .flush()
-            .map_err(|e| format!("刷新合并文件失败: {}", e))?;
+        writer.flush().map_err(|e| format!("刷新合并文件失败: {}", e))?;
     }
 
+    if *ctrl_rx.borrow() != ControlSignal::Run {
+        return Err("媒体合并已中断".into());
+    }
     let final_done = finalize_file(&temp_out, &final_path)?;
     let _ = fs::remove_dir_all(&seg_dir);
     delete_checkpoint_disk(&task_id);

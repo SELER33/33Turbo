@@ -47,3 +47,12 @@ Any MCP-compatible client works with the exact same `stdio` command:
   }
 }
 ```
+
+## Automatic setup (v1.2.0)
+
+Keep the EXE at its final location. Run `33Turbo.exe setup-ai` to configure detected user profiles or use `--client codex|antigravity|cursor|claude|deepseek` to select one. Restart the client afterwards.
+
+- `setup-ai --check` compares managed settings and Skill content and requests the six tools from a real stdio subprocess. Client approval and discovery are separate.
+- `setup-ai --uninstall` restores the original files when unchanged. Locally edited files are retained for manual merging. Backups alongside the originals can contain private configuration. Do not share them.
+- Codex uses ~/.codex/config.toml, Antigravity uses ~/.gemini/config/mcp_config.json, Cursor uses ~/.cursor/mcp.json, and Claude Code uses ~/.claude.json. DeepSeek generates ~/.dsh/cordis.patch.yml for import. If your client uses a different layout, use the manual instructions above.
+- Pass an array of up to 200 task_ids to control_task for bulk management. For completion progress, call download_file with wait=true and supply an MCP progress token. The optional TURBO_MCP_READONLY environment variable restricts the server to list_tasks. Relative save_dir paths resolve under the configured download directory.

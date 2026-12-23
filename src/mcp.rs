@@ -1,8 +1,6 @@
 use crate::config::AppConfig;
 use crate::downloader::is_dash_url;
-use crate::native_host::{
-    is_port_listening, spawn_detached_engine, wait_for_port, wait_for_session_token,
-};
+use crate::native_host::{is_port_listening, spawn_detached_engine, wait_for_port, wait_for_session_token};
 use crate::security;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Method, StatusCode};
@@ -21,10 +19,7 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
     let cfg = AppConfig::load();
     let port = port_override.unwrap_or(cfg.port);
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(io::stderr(), "[33Turbo MCP] Tokio runtime init failed: {}", e);
@@ -65,11 +60,7 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err_resp = json_rpc_error(
-                    Value::Null,
-                    -32700,
-                    &format!("Parse error: {}", e),
-                );
+                let err_resp = json_rpc_error(Value::Null, -32700, &format!("Parse error: {}", e));
                 if write_json_line(&mut writer, &err_resp).is_err() {
                     break;
                 }
@@ -77,8 +68,22 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
             }
         };
 
+        let progress = req
+            .pointer("/params/_meta/progressToken")
+            .filter(|v| v.is_string() || v.is_number())
+            .cloned();
         let maybe_resp = rt.block_on(handle_jsonrpc_message(&client, port, req));
         if let Some(resp) = maybe_resp {
+            if let Some(token) = progress {
+                if let Some(text) = resp.pointer("/result/content/0/text").and_then(Value::as_str) {
+                    if serde_json::from_str::<Value>(text).is_ok_and(|v| v["status"] == "finished") {
+                        let _ = write_json_line(
+                            &mut writer,
+                            &json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":1,"total":1,"message":"33Turbo 下载完成"}}),
+                        );
+                    }
+                }
+            }
             if write_json_line(&mut writer, &resp).is_err() {
                 break;
             }
@@ -87,8 +92,7 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
-    let encoded = serde_json::to_string(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let encoded = serde_json::to_string(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writer.write_all(encoded.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
@@ -114,7 +118,7 @@ fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 fn tool_ok(payload: Value) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{
             "type": "text",
@@ -179,14 +183,15 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "control_task",
-            "description": "Control a task (pause/resume/cancel/retry/start_now/delete).",
+            "description": "Control task_id or task_ids.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" },
+                    "task_ids": { "type":"array", "items":{"type":"string"}, "maxItems":200 },
                     "action": { "type": "string", "enum": ["pause", "resume", "cancel", "retry", "start_now", "delete"] }
                 },
-                "required": ["task_id", "action"]
+                "required": ["action"], "oneOf":[{"required":["task_id"]},{"required":["task_ids"]}]
             }
         },
         {
@@ -214,17 +219,14 @@ pub(crate) fn mcp_tools_schema() -> Value {
     ])
 }
 
-pub(crate) async fn handle_jsonrpc_message(
-    client: &Client,
-    port: u16,
-    req: Value,
-) -> Option<Value> {
+pub(crate) async fn handle_jsonrpc_message(client: &Client, port: u16, req: Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
 
     // JSON-RPC 2.0 notifications have no "id" and MUST NOT receive a response
-    let is_notification = id.is_none() || matches!(id, Some(Value::Null)) && method.starts_with("notifications/");
+    let is_notification =
+        id.is_none() || matches!(id, Some(Value::Null)) && method.starts_with("notifications/");
     if method.starts_with("notifications/") || is_notification {
         return None;
     }
@@ -258,16 +260,10 @@ pub(crate) async fn handle_jsonrpc_message(
             ))
         }
         "ping" => Some(json_rpc_result(req_id, json!({}))),
-        "tools/list" => Some(json_rpc_result(
-            req_id,
-            json!({ "tools": mcp_tools_schema() }),
-        )),
+        "tools/list" => Some(json_rpc_result(req_id, json!({ "tools": mcp_tools_schema() }))),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let res = dispatch_tool_call(client, port, name, args).await;
             Some(json_rpc_result(req_id, res))
         }
@@ -283,10 +279,7 @@ fn ensure_engine_and_token(port: u16) -> Result<String, String> {
     if !is_port_listening(port) {
         spawn_detached_engine(port)?;
         if !wait_for_port(port, Duration::from_secs(5)) {
-            return Err(format!(
-                "无法自动启动本地 33Turbo 引擎 (127.0.0.1:{})",
-                port
-            ));
+            return Err(format!("无法自动启动本地 33Turbo 引擎 (127.0.0.1:{})", port));
         }
     }
     wait_for_session_token(Duration::from_secs(3))
@@ -347,11 +340,65 @@ fn extract_api_error(status: StatusCode, body: &Value) -> String {
 }
 
 async fn dispatch_tool_call(client: &Client, port: u16, name: &str, args: Value) -> Value {
+    if std::env::var_os("TURBO_MCP_READONLY").is_some() && name != "list_tasks" {
+        return tool_err("MCP 已启用只读模式");
+    }
+    let mut args = args;
+    if matches!(name, "download_file" | "download_batch") {
+        if let Some(raw) = args
+            .get("save_dir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let base = std::path::PathBuf::from(AppConfig::load().download_dir);
+            let target = base.join(raw);
+            if crate::security::validate_task_save_dir(&target, &base).is_err() {
+                return tool_err("保存路径必须在下载目录内");
+            }
+            args["save_dir"] = json!(target);
+        }
+    }
     match name {
         "download_file" => handle_download_file(client, port, args).await,
         "download_batch" => handle_download_batch(client, port, args).await,
         "list_tasks" => handle_list_tasks(client, port, args).await,
-        "control_task" => handle_control_task(client, port, args).await,
+        "control_task" => {
+            if let Some(ids) = args.get("task_ids") {
+                let Some(ids) = ids.as_array() else {
+                    return tool_err("task_ids 必须为数组");
+                };
+                if args.get("task_id").is_some()
+                    || ids.is_empty()
+                    || ids.len() > 200
+                    || ids.iter().any(|i| {
+                        !i.as_str().is_some_and(|s| {
+                            !s.is_empty()
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        })
+                    })
+                {
+                    return tool_err("请提供 1–200 个有效任务 ID");
+                }
+                let mut results = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for id in ids {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let r = handle_control_task(client, port, json!({"task_id":id,"action":args["action"]}))
+                        .await;
+                    if r["isError"] == true {
+                        results.push(json!({"task_id":id,"error":r["content"][0]["text"]}));
+                    } else {
+                        results.push(json!({"task_id":id,"ok":true}));
+                    }
+                }
+                tool_ok(json!({"tasks":results}))
+            } else {
+                handle_control_task(client, port, args).await
+            }
+        }
         "inspect_media" => handle_inspect_media(client, port, args).await,
         "speedtest" => handle_speedtest(client, port, args).await,
         _ => tool_err(&format!("未知工具: {}", name)),
@@ -387,13 +434,25 @@ async fn handle_download_file(client: &Client, port: u16, args: Value) -> Value 
         "handover_max_bytes": 0
     });
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(f) = args.get("filename").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if let Some(f) = args
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             obj.insert("filename".to_string(), json!(f.trim()));
         }
-        if let Some(d) = args.get("save_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if let Some(d) = args
+            .get("save_dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             obj.insert("save_dir".to_string(), json!(d.trim()));
         }
-        if let Some(r) = args.get("referer").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if let Some(r) = args
+            .get("referer")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             obj.insert("referer".to_string(), json!(r.trim()));
         }
     }
@@ -452,10 +511,7 @@ async fn handle_download_file(client: &Client, port: u16, args: Value) -> Value 
                         }));
                     }
                     "failed" | "cancelled" => {
-                        let err_msg = task
-                            .get("error")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("下载未完成");
+                        let err_msg = task.get("error").and_then(|v| v.as_str()).unwrap_or("下载未完成");
                         return tool_err(&format!("任务 {} 状态 {}: {}", task_id, cur_status, err_msg));
                     }
                     "paused" => {
@@ -494,6 +550,12 @@ async fn handle_download_batch(client: &Client, port: u16, args: Value) -> Value
         })
         .unwrap_or_default();
 
+    if urls
+        .iter()
+        .any(|u| !url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https")))
+    {
+        return tool_err("仅支持 HTTP(S) 地址");
+    }
     if urls.is_empty() {
         return tool_err("参数 urls 不能为空");
     }
@@ -514,15 +576,20 @@ async fn handle_download_batch(client: &Client, port: u16, args: Value) -> Value
         "handover_max_bytes": 0
     });
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(d) = args.get("save_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if let Some(d) = args
+            .get("save_dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             obj.insert("save_dir".to_string(), json!(d.trim()));
         }
     }
 
-    let (status, resp) = match api_request(client, port, Method::POST, "/api/tasks/batch", Some(payload)).await {
-        Ok(v) => v,
-        Err(e) => return tool_err(&e),
-    };
+    let (status, resp) =
+        match api_request(client, port, Method::POST, "/api/tasks/batch", Some(payload)).await {
+            Ok(v) => v,
+            Err(e) => return tool_err(&e),
+        };
     if !status.is_success() {
         return tool_err(&extract_api_error(status, &resp));
     }
@@ -536,8 +603,7 @@ async fn handle_download_batch(client: &Client, port: u16, args: Value) -> Value
                     json!({
                         "task_id": t.get("id").cloned().unwrap_or(Value::Null),
                         "filename": t.get("filename").cloned().unwrap_or(Value::Null),
-                        "status": t.get("status").cloned().unwrap_or(Value::Null),
-                        "url": t.get("url").cloned().unwrap_or(Value::Null)
+                        "status": t.get("status").cloned().unwrap_or(Value::Null)
                     })
                 })
                 .collect()
@@ -648,7 +714,7 @@ async fn handle_control_task(client: &Client, port: u16, args: Value) -> Value {
         "ok": true,
         "task_id": task_id,
         "action": action,
-        "result": resp
+        "status": resp.get("status")
     }))
 }
 
@@ -667,7 +733,11 @@ async fn handle_inspect_media(client: &Client, port: u16, args: Value) -> Value 
         "/api/hls/inspect"
     };
     let mut payload = json!({ "url": url });
-    if let Some(r) = args.get("referer").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+    if let Some(r) = args
+        .get("referer")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("referer".to_string(), json!(r.trim()));
         }
@@ -683,13 +753,31 @@ async fn handle_inspect_media(client: &Client, port: u16, args: Value) -> Value 
     tool_ok(resp)
 }
 
+fn speedtest_target() -> Option<Value> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TURBO_TEST_HOME").is_some() {
+        if let Ok(u) = std::env::var("TURBO_TEST_SPEED_URL") {
+            if u.starts_with("http://127.0.0.1:") {
+                return Some(json!({"url":u}));
+            }
+        }
+    }
+    None
+}
 async fn handle_speedtest(client: &Client, port: u16, args: Value) -> Value {
     let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
-    let (status, started_snap) =
-        match api_request(client, port, Method::POST, "/api/speedtest/start", None).await {
-            Ok(v) => v,
-            Err(e) => return tool_err(&e),
-        };
+    let (status, started_snap) = match api_request(
+        client,
+        port,
+        Method::POST,
+        "/api/speedtest/start",
+        speedtest_target(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return tool_err(&e),
+    };
     if !status.is_success() {
         return tool_err(&extract_api_error(status, &started_snap));
     }
