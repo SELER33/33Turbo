@@ -162,6 +162,7 @@ pub fn build_router(state: ServerState) -> Router {
                 },
             ),
         )
+        .route("/api/tasks/:id/move", post(move_task))
         .route("/api/tasks/:id/hash", post(hash_task))
         .route("/api/tasks/:id/open-folder", post(open_folder_handler))
         .route("/api/tasks/:id/open-file", post(open_file_handler))
@@ -659,6 +660,24 @@ async fn delete_task_handler(State(st): State<ServerState>, Path(id): Path<Strin
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct QueueMove {
+    target: String,
+    after: bool,
+}
+
+async fn move_task(
+    State(st): State<ServerState>,
+    Path(id): Path<String>,
+    Json(m): Json<QueueMove>,
+) -> StatusCode {
+    if st.manager.move_queued(&id, Some((&m.target, m.after))) {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
     }
 }
 

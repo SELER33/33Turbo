@@ -20,7 +20,7 @@
     </div>
   </header>
 
-  <div id="pinNote" hidden>点击浏览器右上角的拼图，固定 33Turbo，随时查看下载。<button id="closePin" class="link-btn">知道了</button></div>
+  <div id="pinNote" hidden>点击浏览器右上角的拼图，固定 33Turbo，随时查看下载。<button id="closePin" class="btn-mini control">知道了</button></div>
   <nav class="tabs">
     <button class="tab active" data-tab="tasks">📥 下载任务</button>
     <button class="tab" data-tab="media" id="mediaTabBtn">🎬 本页媒体</button>
@@ -78,11 +78,11 @@
       </div>
     </div>
     <div class="tools">
-        <select id="sortTasks"><option value="">默认顺序</option><option value="total_size">大小</option><option value="speed_bps">速度</option><option value="status">状态</option><option value="finished_at">最近完成</option></select>
-        <button id="retryAll" class="link-btn" disabled>重试失败项</button>
-        <label class="link-btn">导入 TXT<input hidden type="file" id="importTxt" accept=".txt"></label>
-        <button id="exportTxt" title="导出地址会去除参数，临时链接可能失效" class="link-btn">导出</button>
-        <div><button id="clearFinishedBtn" class="link-btn">清空已结束</button>
+        <select id="sortTasks"><option value="">下载顺序</option><option value="total_size">大小</option><option value="speed_bps">速度</option><option value="status">状态</option><option value="finished_at">最近完成</option></select>
+        <button id="retryAll" class="btn-mini control" disabled>重试失败项</button>
+        <label class="btn-mini control">导入 TXT<input hidden type="file" id="importTxt" accept=".txt"></label>
+        <button id="exportTxt" title="导出地址会去除参数，临时链接可能失效" class="btn-mini control">导出</button>
+        <div><button id="clearFinishedBtn" class="btn-mini control">清空已结束</button>
       </div>
     </div>
 
@@ -129,7 +129,8 @@
       <div id="nativeErrBox" class="err-box hidden"></div>
     </div>
 
-    <div id="hashPanel" hidden><input id="hashResult" readonly><button class="link-btn" id="copyHash">复制 SHA-256</button><button class="link-btn" id="closeHash">收起</button></div>
+    <div id="hashPanel" hidden><input id="hashResult" readonly><button class="btn-mini control" id="copyHash">复制 SHA-256</button><button class="btn-mini control" id="closeHash">收起</button></div>
+    <div id="queueHint" hidden><span id="queueText"></span> <button id="queueView" class="btn-mini control" hidden>按队列显示</button></div>
     <div id="taskList" class="tasks"></div>
   </section>
 
@@ -139,13 +140,13 @@
       <span id="mediaSummary">正在检测当前页面媒体流...</span>
       <div class="list-corner-actions">
         <button id="refreshMediaBtn" class="corner-chip">刷新</button>
-        <button id="clearMediaBtn" class="link-btn">清空</button>
+        <button id="clearMediaBtn" class="btn-mini control">清空</button>
       </div>
     </div>
     <div class="tools">
       <select id="mediaFilter"><option value="">全部</option><option value="video">视频</option><option value="audio">音频</option><option value="image">图片</option><option value="doc">文档</option></select>
       <input id="minSize" type="number" min="0" placeholder="最小 MB" style="width:76px">
-      <button id="choose-all" class="link-btn">全选</button><button id="choose-invert" class="link-btn">反选</button><button id="choose-none" class="link-btn">取消</button>
+      <button id="choose-all" class="btn-mini control">全选</button><button id="choose-invert" class="btn-mini control">反选</button><button id="choose-none" class="btn-mini control">取消</button>
       <button id="downloadPicked" class="btn-mini primary">下载选中</button>
     </div>
     <div class="tools"><label>统一画质 <select id="qualityPref"><option value="">按各项选择</option><option value="9999">最高画质</option><option value="2160">4K</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
@@ -271,7 +272,7 @@
     </div>
 
     <div class="tools"><label><input type="checkbox" id="completion">完成后通知</label>
-    <button class="link-btn" id="defaults">恢复默认偏好</button></div>
+    <button class="btn-mini control" id="defaults">恢复默认偏好</button></div>
     <button id="saveAllBtn" class="btn-primary" style="width:100%;padding:9px">保存全部设置</button>
     <div id="extIdInfo" class="ext-meta"></div>
     <div class="ext-meta">🔒 本地 API 启用每会话随机 Bearer 令牌鉴权；登录信息仅用于对应网站下载。无需注册 33Turbo 账号。</div>

@@ -683,7 +683,69 @@ function renderSegments(t) {
     .join("");
 }
 
+let dragging = null, moving = false, queueRevision = 0;
+const queueList = byId("taskList");
+function clearQueueMarker() {
+  queueList.querySelectorAll(".drop-before,.drop-after").forEach(el => el.classList.remove("drop-before","drop-after"));
+}
+function finishQueueDrag() {
+  clearQueueMarker();
+  dragging?.classList.remove("dragging");
+  dragging = null;
+}
+function queueTarget(e) {
+  const row = e.target.closest("[data-queued]");
+  if (!dragging || !row || row === dragging) return null;
+  const r = row.getBoundingClientRect();
+  return {row,after:e.clientY >= r.top+r.height/2};
+}
+queueList.addEventListener("dragstart", e => {
+  const handle = e.target.closest(".queue-grip");
+  if (!handle || moving) return;
+  dragging = handle.closest("[data-queued]");
+  queueRevision++;
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("application/x-33turbo-queue", dragging.dataset.queued);
+  dragging.classList.add("dragging");
+});
+queueList.addEventListener("dragover", e => {
+  if (!dragging) return;
+  clearQueueMarker();
+  const dest = queueTarget(e);
+  if (!dest) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  dest.row.classList.add(dest.after ? "drop-after" : "drop-before");
+});
+queueList.addEventListener("dragend",finishQueueDrag);
+queueList.addEventListener("drop", async e => {
+  const dest = queueTarget(e);
+  if (!dest) return;
+  e.preventDefault();
+  const id = dragging.dataset.queued;
+  moving = true;
+  finishQueueDrag();
+  try {
+    const res = await apiFetch("/api/tasks/"+encodeURIComponent(id)+"/move", {
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({target:dest.row.dataset.queued,after:dest.after})
+    });
+    if (res.ok) showToast("已调整下载顺序");
+    else if (res.status === 409) showToast("队列已变化，请按新顺序重新拖动。",true);
+    else showToast("未能调整顺序，请检查下载引擎版本。",true);
+  } catch {
+    showToast("未能确认下载顺序，请查看刷新后的队列。",true);
+  } finally {
+    moving = false;
+    queueRevision++;
+    refresh();
+  }
+});
+byId("queueView").onclick = () => { byId("sortTasks").value = ""; refresh(); };
+
 async function refresh() {
+  if (moving || dragging) return;
+  const revision = queueRevision;
   refreshUrlCaptureBanner();
   const listEl = document.getElementById("taskList");
   const summaryEl = document.getElementById("taskSummary");
@@ -714,6 +776,7 @@ async function refresh() {
       apiFetch("/api/tasks").then((r) => r.json()),
       apiFetch("/api/speedtest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
     ]);
+    if (moving || dragging || revision !== queueRevision) return;
     updateControls(tasks);
     renderSpeedTest(stSnap);
     const running = tasks.filter((t) => t.status === "running");
@@ -734,6 +797,7 @@ async function refresh() {
     const qPart = queued.length > 0 ? ` · 排队 ${queued.length}` : "";
     summaryEl.textContent = `运行 ${running.length}${qPart} · 完成 ${finished.length} · 共 ${tasks.length}`;
 
+    byId("queueHint").hidden = true;
     if (!tasks.length) {
       listEl.innerHTML = '<div class="empty">引擎已就绪。在上方粘贴链接（支持多行批量导入），或在网页直接点击下载。</div>';
       return;
@@ -754,6 +818,12 @@ async function refresh() {
     });
 
     const sort=byId("sortTasks").value;
+    const queuedRows = filteredTasks.filter(t => t.status === "queued");
+    const draggable = !sort && queuedRows.length > 1;
+    byId("queueHint").hidden = queuedRows.length < 2;
+    byId("queueView").hidden = !sort;
+    byId("queueText").textContent = sort ? "切回下载顺序后可拖动排队任务。" : "按住 ⠿ 上下拖动，蓝线表示放入位置。";
+    const positions = new Map(queued.map((t,i)=>[t.id,i+1]));
     if(sort)filteredTasks.sort((a,b)=>sort==="status"?a.status.localeCompare(b.status):(b[sort]||0)-(a[sort]||0));
     if (!filteredTasks.length) {
       listEl.innerHTML = '<div class="empty">当前筛选/搜索条件下没有匹配的任务。</div>';
@@ -792,10 +862,11 @@ async function refresh() {
         const activeT = safeInt(t.active_threads);
         const maxT = safeInt(t.max_threads);
         return `
-          <div class="task">
+          <div class="task" ${safeStatus==="queued" ? 'data-queued="'+safeId+'"' : ""}>
             <div class="task-head">
               <div class="task-title">
-                <span class="st-tag st-${safeStatus}">${esc(stLabel[safeStatus] || safeStatus)}</span>
+                ${safeStatus==="queued" && draggable ? '<button type="button" draggable="true" class="btn-mini queue-grip" title="按住并上下拖动，调整下载顺序" aria-label="拖动调整下载顺序">⠿</button>' : ""}
+                <span class="st-tag st-${safeStatus}">${esc(stLabel[safeStatus] || safeStatus)}${safeStatus==="queued" ? " "+positions.get(t.id) : ""}</span>
                 ${protoBadge}${missingBadge}
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
@@ -818,7 +889,7 @@ async function refresh() {
               <span>${esc(fmtBytes(t.downloaded))} / ${t.total_size ? esc(fmtBytes(t.total_size)) : "?"} (${esc(pct)})</span>
               <span>${safeStatus === "running" && t.retry_seconds ? "网站限流，"+safeInt(t.retry_seconds)+" 秒后重试" : safeStatus === "running" ? `${esc(fmtBytes(t.speed_bps))}/s · ${activeT} 个连接${t.speed_bps && t.total_size > t.downloaded ? " · 约剩 " + fmtDuration((t.total_size-t.downloaded)/t.speed_bps) : ""}` : safeStatus === "queued" ? "等待其他任务完成" : t.resumable ? `已保留断点缓存 · ${segCount}片` : `${esc(avgTxt)}${esc(rangeTxt)} · ${segCount}片`}</span>
             </div>
-            ${t.error ? `<div class="task-err" title="${esc(diagnostic(t.error))}">${esc(friendlyError(t.error))}<button class="link-btn" data-act="diagnose" data-id="${safeId}">复制诊断</button></div>` : ""}
+            ${t.error ? `<div class="task-err" title="${esc(diagnostic(t.error))}">${esc(friendlyError(t.error))}<button class="btn-mini control" data-act="diagnose" data-id="${safeId}">复制诊断</button></div>` : ""}
             ${showReplaceBox ? `
               <div class="replace-box">
                 <input class="replace-url-input" data-id="${safeId}" placeholder="粘贴新的有效直链，点击续传..." value="${esc(preservedDraft)}" />
@@ -837,6 +908,8 @@ async function refresh() {
       }
     }
   } catch {
+    if (moving || dragging || revision !== queueRevision) return;
+    byId("queueHint").hidden=true;
     updateEngineHeaderUI(false);
     renderSpeedTest(null);
     summaryEl.textContent = "引擎未启动";

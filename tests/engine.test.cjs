@@ -35,6 +35,7 @@ async function fixture(t){
  if(key==='/d.mpd')return res.end('<MPD type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="2" media="s$Number$.ts" startNumber="1"/><Representation id="v1" bandwidth="30000" width="640" height="480"/></AdaptationSet></Period></MPD>');
  if(key==='/a.m4s')return res.end(track(48000,34));
  if(key==='/v.m4s')return setTimeout(()=>res.end(track(1000,17)),1300);
+ if(key==='/order-hold')return setTimeout(()=>res.end('hold'),6000).unref();
  if(key==='/bad'){res.writeHead(404);return res.end();}
  if(key.startsWith('/s')){return setTimeout(()=>res.end(Buffer.alloc(2048,Number(key[2]))),250);}
  if(key==='/throttle'&&hits[key]===1){res.writeHead(429,{'Retry-After':'2'});return res.end();}
@@ -257,4 +258,24 @@ test('Classified downloads land in a local folder and share the reported memory 
  const {id}=await f.api('tasks',{url:f.url+'/file.zip',filename:'sample.zip',browser_handover:true});
  await until(async()=> (await f.api('tasks/'+id)).status==='finished');
  assert.deepEqual(fs.readFileSync(path.join(f.out,'压缩包','sample.zip')),Buffer.alloc(131072,77));
+});
+
+test('Queue moves alter actual start order and reject stale targets', {timeout:25000},async t=>{
+ const f=await fixture(t);
+ await f.api('config',{...await f.api('config'),max_concurrent_tasks:1});
+ const ids=[];
+ for(const key of ['hold','a','b','c'])ids.push((await f.api('tasks',{url:f.url+'/order-'+key})).id);
+ const [hold,a,b,c]=ids;
+ const move=(id,target,after)=>f.api('tasks/'+id+'/move',{target,after});
+ const order=async()=> (await f.api('tasks')).filter(x=>x.status==='queued').map(x=>x.id);
+ await move(c,a,false);
+ assert.deepEqual(await order(),[c,a,b]);
+ await move(a,b,true);
+ await assert.rejects(move(hold,c,true),/409/);
+ await assert.rejects(move(b,b,true),/409/);
+ await assert.rejects(move(c,'missing',false),/409/);
+ assert.deepEqual(await order(),[c,b,a]);
+ await f.api('tasks/'+hold+'/cancel', {});
+ await until(async()=> (await f.api('tasks/'+a)).status==='finished');
+ assert.deepEqual(Object.keys(f.hits).filter(k=>/^\/order-[abc]$/.test(k)),['/order-c','/order-b','/order-a']);
 });

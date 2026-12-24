@@ -535,18 +535,34 @@ impl DownloadManager {
     }
 
     pub fn prioritize(&self, id: &str) -> bool {
+        self.move_queued(id, None)
+    }
+
+    // Resolve both endpoints while holding the same lock used by schedule_next.
+    // New arrivals and tasks hidden by a popup filter retain their relative order.
+    pub fn move_queued(&self, id: &str, anchor: Option<(&str, bool)>) -> bool {
         let mut map = lock_or_recover(&self.tasks);
-        if !map
-            .get(id)
-            .is_some_and(|e| lock_or_recover(&e.snapshot).status == TaskStatus::Queued)
-        {
-            return false;
-        }
         let mut pending: Vec<_> = map
             .iter_mut()
-            .filter(|(_, e)| lock_or_recover(&e.snapshot).status == TaskStatus::Queued)
+            .filter(|(_, e)| {
+                !e.running_spawned && lock_or_recover(&e.snapshot).status == TaskStatus::Queued
+            })
             .collect();
-        pending.sort_by_key(|(k, e)| (k.as_str() != id, e.queued_order));
+        pending.sort_by_key(|(_, e)| e.queued_order);
+        let Some(from) = pending.iter().position(|(key, _)| key.as_str() == id) else {
+            return false;
+        };
+        let moved = pending.remove(from);
+        let to = match anchor {
+            None => 0,
+            Some((target, after)) => {
+                let Some(index) = pending.iter().position(|(key, _)| key.as_str() == target) else {
+                    return false;
+                };
+                index + usize::from(after)
+            }
+        };
+        pending.insert(to, moved);
         for (_, e) in pending {
             e.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
         }
@@ -1107,9 +1123,15 @@ impl DownloadManager {
             .values()
             .map(|e| lock_or_recover(&e.snapshot).clone())
             .collect();
+        let group = |t: &ProgressSnapshot| match t.status {
+            TaskStatus::Running | TaskStatus::Handover => (0, 0),
+            TaskStatus::Queued => (1, map[&t.id].queued_order),
+            _ => (2, 0),
+        };
         list.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            group(a)
+                .cmp(&group(b))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| b.id.cmp(&a.id))
         });
         list

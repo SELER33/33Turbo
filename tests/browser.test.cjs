@@ -38,10 +38,40 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  const placed=all.getBoundingClientRect().left>=speed.getBoundingClientRect().right&&all.textContent.includes("暂停");
  updateControls([{status:"paused"}]);
  if(placed&&all.textContent.includes("开始")&&ok&&calls.length===3&&calls[0]===base+"/download/33Turbo.exe"&&calls[2]===base&&urls.length===3&&urls[2].endsWith("03.zip")&&document.getElementById('batchUrls').getClientRects().length)document.body.dataset.smoke="passed";
+ (async()=>{
+   engineOnline=true;cachedEngineConfig={};engineKnown=true;
+   chrome.runtime.getManifest=()=>({version:"1.5.1"});
+   chrome.storage.local.set=async()=>{};
+   const queue=["a","b","c"];
+   apiFetch=async (route,opts)=>{
+     if(route.endsWith("/move")){
+       const {target,after}=JSON.parse(opts.body);
+       const [id]=queue.splice(queue.indexOf(route.split("/")[3]),1);
+       queue.splice(queue.indexOf(target)+Number(after),0,id);
+     }
+     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.5.1"}:null};
+   };
+   await refresh();
+   const rows=[...document.querySelectorAll("[data-queued]")];
+   const dt=new DataTransfer();
+   const fire=(node,type,y)=>node.dispatchEvent(new DragEvent(type,{bubbles:true,cancelable:true,clientY:y,dataTransfer:dt}));
+   fire(rows[2].querySelector(".queue-grip"),"dragstart",0);
+   const y=rows[0].getBoundingClientRect().top+1;
+   fire(rows[0],"dragover",y);
+   if(!rows[0].classList.contains("drop-before"))return;
+   await refresh();
+   if(!rows[2].isConnected)return;
+   fire(rows[0],"drop",y);
+   await Promise.resolve();await refresh();
+   const controls=[...document.querySelectorAll(".btn-mini.control")];
+   if(queue.join("")==="cab" && document.querySelector("[data-queued]").dataset.queued==="c" &&
+      controls.length>=10 && controls.every(el=>getComputedStyle(el).backgroundColor!=="rgba(0, 0, 0, 0)")) document.body.dataset.queue="passed";
+ })();
  </script>`);
  const file=path.join(dir,'test.html');fs.writeFileSync(file,html);
  const r=spawnSync(exe,['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','--disable-extensions','--user-data-dir='+path.join(dir,'profile'),'--dump-dom',pathToFileURL(file).href],{encoding:'utf8',timeout:35000,windowsHide:true,maxBuffer:4*1024*1024});
  assert.equal(r.status,0,r.error?.message||r.stderr.slice(-240));
+ assert.ok(r.stdout.includes('data-queue="passed"'),'Queue drag failed in '+name);
  assert.ok(r.stdout.includes('data-smoke="passed"'),'Popup assertions failed in '+name);
  });
 }

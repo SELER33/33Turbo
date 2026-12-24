@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.5.1
+
+Popup actions use consistent buttons. With two or more waiting tasks in queue order, drag the grip to the blue line above or below another waiting item. This changes the shared engine’s scheduling order and leaves active transfers running.
+
 ### v1.5.0
 
 Pause or resume all tasks from the toolbar popup. Hover over an error for technical details, select page resources in bulk and set preferred video quality. For regular files, provide a trusted SHA-256 and up to eight mirrors. A mismatch quarantines the file before delivery. Browser and MCP tasks share a memory-aware limit of up to 64 download connections per engine process. No 33Turbo account or custom keyboard shortcuts are required.
