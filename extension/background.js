@@ -1003,6 +1003,14 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
   chrome.downloads.onChanged.addListener(async (delta) => {
     if (!delta.state || delta.state.current === "in_progress") return;
+    if (delta.state.current === "complete" && !activeBrowserHandovers.has(delta.id)) {
+      const [item] = await chrome.downloads.search({ id: delta.id }).catch(() => []);
+      if (item?.byExtensionId === chrome.runtime.id &&
+          item.url === "https://github.com/SELER33/33Turbo/releases/latest/download/33Turbo.exe") {
+        await chrome.storage.local.set({ engineObtained: true });
+        return;
+      }
+    }
     const meta = activeBrowserHandovers.get(delta.id);
     if (meta) await reconcileHandover(meta.taskId, meta.port).catch(() => {});
   });

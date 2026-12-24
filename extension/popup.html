@@ -108,9 +108,9 @@
       <div class="offline-desc">点击下方按钮直接后台静默启动（不弹 cmd 窗口），所有任务与分片进度将直接显示在此小窗口中。</div>
       <div class="offline-actions">
         <button id="bigStartBtn" class="btn-start-lg">▶ 一键启动下载引擎</button>
-        <button id="downloadEngineBtn" class="btn-download-engine">⬇ 下载安装配套引擎 (33Turbo.exe)</button>
+        <button id="downloadEngineBtn" class="btn-download-engine hidden">⬇ 下载安装配套引擎 (33Turbo.exe)</button>
       </div>
-      <div class="offline-sublink">下载完成后点击右上角 <b>33Turbo.exe</b> 运行一次即可 · <a href="https://github.com/SELER33/33Turbo/releases/latest" target="_blank" rel="noopener">GitHub 发布页 ↗</a></div>
+      <div id="installHint" class="offline-sublink hidden">请将 <b>33Turbo.exe</b> 放入固定目录后运行一次 · <a href="https://github.com/SELER33/33Turbo/releases/latest" target="_blank" rel="noopener">GitHub 发布页 ↗</a></div>
       <div id="nativeErrBox" class="err-box hidden"></div>
     </div>
 

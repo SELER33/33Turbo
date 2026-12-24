@@ -158,3 +158,21 @@ test('Updates compare numeric stable versions and respect opt-out', async () => 
   ctx.chrome.storage.local.get = async () => ({autoUpdate:false});
   await ctx.checkUpdate(false);
 });
+
+test('Show the installer only before a completed download or successful host detection',async()=>{
+ for(const state of ['new','failed','downloaded','installed','remembered']){
+  const {ctx}=popup(false);
+  const hidden={};
+  ctx.document.getElementById=id=>({classList:{toggle:(_,value)=>{hidden[id]=value;}}});
+  ctx.chrome.storage.local.get=async()=>({engineObtained:state==='remembered'});
+  ctx.chrome.storage.local.set=async()=>{};
+  ctx.chrome.runtime.sendNativeMessage=async()=>({ok:state==='installed',running:false});
+  ctx.chrome.downloads.search=async query=>{
+    assert.equal(query.state,'complete');
+    assert.ok(new RegExp(query.urlRegex).test(installer));
+    return state==='downloaded'?[{}]:[];
+  };
+  await ctx.detectEngine();
+  for(const id of ['downloadEngineBtn','installHint'])assert.equal(hidden[id],!['new','failed'].includes(state));
+ }
+});

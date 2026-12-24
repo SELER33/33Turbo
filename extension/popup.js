@@ -123,7 +123,52 @@ function sendBg(msg) {
   });
 }
 
+let engineKnown = false;
+
+function showInstaller(visible) {
+  for (const id of ["downloadEngineBtn", "installHint"]) {
+    document.getElementById(id).classList.toggle("hidden", !visible || engineKnown);
+  }
+}
+
+function rememberEngine() {
+  if (engineKnown) return;
+  engineKnown = true;
+  showInstaller(false);
+  chrome.storage.local.set({ engineObtained: true }).catch(() => {});
+}
+
+async function detectEngine() {
+  const { engineObtained } = await chrome.storage.local.get("engineObtained");
+  if (engineObtained) {
+    engineKnown = true;
+    showInstaller(false);
+    return;
+  }
+  try {
+    const response = await chrome.runtime.sendNativeMessage("com.turbodl.host", { action: "status" });
+    if (response?.ok) return rememberEngine();
+  } catch {}
+  try {
+    const matches = await chrome.downloads.search({
+      state: "complete", urlRegex: "^https://github[.]com/SELER33/33Turbo/releases/(latest/download|download/[^/]+)/33Turbo[.]exe([?].*)?$",
+      limit: 1
+    });
+    if (matches.length) return rememberEngine();
+  } catch {}
+  showInstaller(true);
+}
+
+detectEngine().catch(() => showInstaller(true));
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area === "local" && changes.engineObtained?.newValue) {
+    engineKnown = true;
+    showInstaller(false);
+  }
+});
+
 function updateEngineHeaderUI(online, subText) {
+  if (online) rememberEngine();
   engineOnline = online;
   const pill = document.getElementById("enginePill");
   const btn = document.getElementById("toggleEngineBtn");
@@ -701,7 +746,9 @@ async function startEngine() {
     showToast("下载引擎已在后台静默启动（无黑窗）");
   } catch (err) {
     const msg = String(err.message || err);
-    errBox.textContent = `启动失败：${msg}。如首次使用请先下载并双击 33Turbo.exe；如移动过目录，重新双击 33Turbo.exe 即可修复。`;
+    errBox.textContent = /native messaging host not found/i.test(msg)
+      ? "找不到本机引擎。请在固定目录重新运行 33Turbo.exe，或到设置中重新下载。"
+      : "启动失败：" + msg;
     errBox.classList.remove("hidden");
     showToast("启动引擎失败", true);
   } finally {
