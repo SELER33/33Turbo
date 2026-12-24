@@ -14,7 +14,7 @@
 [![CI Tests](https://img.shields.io/github/actions/workflow/status/SELER33/33Turbo/test.yml?style=flat-square&label=Tests)](https://github.com/SELER33/33Turbo/actions/workflows/test.yml)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=flat-square)](https://github.com/SELER33/33Turbo/releases/latest)
-[![License: MITNC](https://img.shields.io/badge/License-MITNC%20(Non--Commercial)-f59e0b?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square)](LICENSE)
 
 [**🧩 Edge 官方商店安装**](https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion) · [**⬇️ 下载 33Turbo.exe**](https://github.com/SELER33/33Turbo/releases/latest/download/33Turbo.exe) · [**📜 版本更新日志**](https://github.com/SELER33/33Turbo/releases) · [**🔒 隐私政策**](PRIVACY.md)
 
@@ -171,4 +171,4 @@ cargo build --release   # 编译优化版单文件二进制（位于 target/rele
 
 ## 📄 License
 
-本项目采用 **[MITNC（MIT Non-Commercial License）](LICENSE)** 协议发布：**仅限个人与非商业用途免费使用、修改与分发**；任何商业用途（含打包售卖、付费分发或集成至商业产品/服务）须事先获得作者书面授权。欢迎提交 Issue 与 Pull Request！
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`LicenseRef-MITNC-1.0`）发布：对除 **Anthropic, PBC** 及其关联方、爬虫与训练管线之外的所有个人、开发者与企业授予完整 MIT 宽松授权（含使用、修改、分发与商用），并保留 EU DSM 指令第 4(3) 条文本与数据挖掘权利。欢迎提交 Issue 与 Pull Request！

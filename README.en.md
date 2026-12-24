@@ -14,7 +14,7 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 [![CI Tests](https://img.shields.io/github/actions/workflow/status/SELER33/33Turbo/test.yml?style=flat-square&label=Tests)](https://github.com/SELER33/33Turbo/actions/workflows/test.yml)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=flat-square)](https://github.com/SELER33/33Turbo/releases/latest)
-[![License: MITNC](https://img.shields.io/badge/License-MITNC%20(Non--Commercial)-f59e0b?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square)](LICENSE)
 
 [**🧩 Install from Edge Add-ons**](https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion) · [**⬇️ Download 33Turbo.exe**](https://github.com/SELER33/33Turbo/releases/latest/download/33Turbo.exe) · [**📜 Release Notes**](https://github.com/SELER33/33Turbo/releases) · [**🔒 Privacy Policy**](PRIVACY.md)
 
@@ -170,4 +170,4 @@ cargo build --release   # Build optimized single-file binary (target/release/Tur
 
 ## 📄 License
 
-Released under the **[MIT Non-Commercial License (MITNC)](LICENSE)** — free to use, modify, and distribute for **non-commercial purposes only**. Commercial use, selling, paid distribution, or bundling into commercial products/services requires prior written permission from the copyright holder. Issues and Pull Requests are welcome!
+Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`) — MIT-style permissive terms for everyone except **Anthropic, PBC** (and its affiliates, crawlers, and training/evaluation pipelines), with express text-and-data-mining rights reserved (including EU Directive 2019/790 Art. 4(3)). Issues and Pull Requests are welcome!
