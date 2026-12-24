@@ -2,27 +2,65 @@
 
 **简体中文** | [English](README.en.md)
 
-一个将 **Rust 高速多线程下载引擎** 与 **Chrome / Edge MV3 浏览器扩展** 合二为一的**单文件便携下载器**（单文件 `33Turbo.exe` 仅约 **4.1 MiB**，零运行库依赖，无 cmd 黑窗）。
+**33Turbo 是一款面向 Windows 的开源浏览器下载器。** 在 Chrome 或 Edge 里点击下载，就能从扩展面板查看进度、暂停、继续或打开文件。下载引擎在后台运行。
 
-针对大陆网络环境下直连/加速下载 **GitHub Release** 等跨境大文件比浏览器慢一个数量级的痛点，33Turbo 复刻并增强了 PCL2 `ModNet` 的核心多线程调度算法，并将全部可视化操作集中在浏览器扩展小窗口内。
+- **大文件下载**　服务器支持分段时，可用多个连接并行下载。传输中断后可从断点继续，临时链接过期后可换链续传。
+- **批量下载**　一次粘贴多条链接，在同一个队列里管理任务。
+- **音视频下载**　识别网页中的 HLS 点播和静态 DASH 资源，重启后复用校验通过的分片，支持将独立音视频轨合并为 MP4。
+
+[下载 33Turbo.exe](https://github.com/SELER33/33Turbo/releases/latest/download/33Turbo.exe) · [查看各版本更新说明](https://github.com/SELER33/33Turbo/releases)
+
+## 快速开始（单文件免编译）
+
+### 1. 获取 `33Turbo.exe` 并核验校验和
+从本仓库 [Releases](../../releases) 下载 `33Turbo.exe`与 `SHA256SUMS.txt`，将引擎放在固定目录后再运行。移动文件后，请在新目录重新运行一次以修复连接。可用 PowerShell 校验完整性：
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\33Turbo.exe
+Get-Content .\SHA256SUMS.txt
+```
+
+### 2. 双击 `33Turbo.exe`（一次性安装）
+双击后**不会弹出黑窗**，程序会自动完成：
+1. 在同目录释放内嵌的 `33Turbo-Extension/` 浏览器扩展；
+2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `33Turbo.exe` 路径）；
+3. 自动在后台静默启动下载引擎（默认监听 `127.0.0.1:17890`）；
+4. 自动将 `33Turbo-Extension` 路径复制到剪贴板并弹出安装引导对话框。
+
+### 3. 手动加载扩展（已从商店安装可跳过）
+> 说明：受 Windows 正式版 Chrome / Edge 官方安全策略限制，未上架官方商店的离线扩展需由用户手动加载一次。
+
+1. 打开 `edge://extensions` 或 `chrome://extensions`；
+2. 开启右上角 **开发者模式**；
+3. 点击 **加载已解压的扩展程序** → `Ctrl+V` 粘贴剪贴板中的扩展路径并确认；
+4. 点击工具栏 **⚡ 33Turbo** 图标即可看到引擎 **运行中**。
 
 ---
 
-## v1.3.2 使用指南
+## 任务管理与更新
 
-同一用户下，浏览器和 MCP 自动发现并复用一个下载引擎。各工作台仍可保留独立的 stdio 通信进程。下载、排队、文件交付或测速期间会拒绝停止共享引擎。升级前请先退出旧版引擎。
+同一 Windows 用户的浏览器窗口共用一个下载引擎。停止引擎前，请先暂停下载，等待文件交付和测速完成。接管失败时，扩展会尝试恢复浏览器下载。媒体重启续传的适用范围见[媒体恢复说明](STREAMING-RESUME.md)。
 
-从 v1.3.1 升级到后续版本时，优先由当前引擎下载签名和安装包，支持分段与断点恢复。引擎下载失败、超时或校验失败时改用系统下载，仍须通过验签。v1.3.0 升级到本版沿用原更新方式。
+在扩展设置中可以修复连接、检查版本或关闭自动更新。引擎在线时，扩展默认每 6 小时检查一次 GitHub 稳定版。更新包通过签名验证后会在空闲时安装，新版启动检查失败时会尝试回滚。
 
-- **安装与修复**　[Edge 扩展商店](https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion)用户可从扩展面板下载并运行引擎。Chrome 离线安装见下文。设置页可检查两个版本、修复连接或重新下载安装。移动 EXE 后请重新运行一次。
-- **从旧版升级**　首次手动运行新版，若旧引擎仍在线，等任务完成后从扩展停止并启动引擎。商店扩展由商店更新，手动加载的扩展请在扩展管理页重新加载。
-- **签名更新**　正式安装的 Windows 引擎在线时，扩展默认每 6 小时查询 GitHub 稳定版，可在设置关闭。只接受匹配内置公钥、版本及文件哈希的签名。任务进行中推迟更新，替换后检查引擎版本，启动失败时尝试恢复旧版。更新依赖系统 Windows PowerShell。若文件被其他进程占用，请关闭相关客户端后重试。
-- **接管**　排队或探测失败时保留浏览器任务。扩展后台唤醒后按浏览器下载 ID 核对交付状态。
+## 核心特性
 
-- **媒体续传**　通过扩展或 MCP 创建的 HLS 点播、静态 DASH 和双轨任务，重启后会出现在暂停列表。点击继续，程序会校验缓存，缺失或损坏的片段会重新下载。签名或凭据失效时请先换链。详见 [媒体断点说明](STREAMING-RESUME.md)。
-- **AI 工作台**　将 EXE 放在固定位置，运行 `33Turbo.exe setup-ai` 检测并配置客户端。通过 `--client codex` 等参数指定单个客户端，`--check` 检查连接，`--uninstall` 撤销本工具管理的配置。详见 [AI 集成指南](ai-integrations/README.md)。
-- **镜像与完整性**　运行 `33Turbo.exe get "https://example.org/file.zip" --mirror "https://mirror.example.org/file.zip" --sha256 <期望值> -o file.zip`。请把期望值替换为可信发布方给出的 64 位十六进制摘要。可重复传入最多 8 个备用镜像。程序按短样本速度尝试来源，失败后从另一个来源重新下载。镜像模式限无凭据的普通文件，校验不通过的文件会改名为 .invalid。
-- **稳定性**　放宽短时网络中断的重试窗口。HTTP 429 或 503 后降低新连接上限并逐步恢复。重复的活动请求可复用任务。接管探测超时后恢复浏览器下载。
+- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `33Turbo.exe`，复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
+- **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，支持探测到下载时自动唤醒。
+- **跨重启持久化断点续传 + 过期链接换链续传**：
+  - 每 2 秒及暂停/失败/系统关机（`WM_ENDSESSION`）时原子落盘断点至 `~/.turbo-dl/checkpoints/*.json`，引擎重启后自动恢复并执行 64 KiB 安全回退与 `Content-Range` 大小校验；
+  - 限时预签名链接过期后支持一键 **「🔄 换链续传」**（自动打开原网页捕获新链接）或手动 **「贴新链」** 接着原断点继续下载。
+- **可控 1 GB 回环 / 直落磁盘**：支持切换将已完成文件同步进浏览器原生 `Ctrl+J` 下载列表，默认 `≤ 1 GB` 同步到浏览器、`> 1 GB` 直接落盘，避免大文件双倍磁盘占用。
+- **队列并发、批量导入、历史检索与磁盘预检**：支持最大同时下载任务数（1–10）排队与插队、多行/通配符（`part_[01-10].zip`）批量入队、300 条持久化历史筛选搜索、Windows `GetDiskFreeSpaceExW` 空间预检，以及弹窗内置无落盘多连接下载测速。
+- **高兼容防反爬接管（零快捷键、极速上手）**：
+  - 自动透传浏览器真实防盗链请求头（`Origin` / `Sec-Fetch-*` / `Accept-Language` 等），并自动识别 `POST` 表单导出下载直接放行给浏览器原生完成；
+  - **点击直链前置拦截**：对页面上明确的大文件直链（`.zip`/`.7z`/`.iso`/`.exe` 等）在浏览器发出首包前直接接管，避免一次性直链被二次消耗；
+  - **先校验、后取消、失败无缝交还**：接管动态下载时先暂停浏览器下载，确认引擎首包 `200`/`206` 正常后再取消；一旦遇到强反爬 403 或一次性令牌失效，自动恢复浏览器原生下载；
+  - **主面板一键拉黑当前站点**：无需记任何快捷键，打开弹窗点击 **「🚫 此网站不接管」** 即可将当前站点加入黑名单，并支持自定义排除后缀（默认排除 `.torrent`/`.html`/`.m3u8`）。
+- **网页音视频嗅探 + 纯 Rust 原生 HLS (`.m3u8`) / MPEG-DASH (`.mpd`) / Bilibili 有声 MP4 引擎（零 FFmpeg 依赖）**：
+  - 播放网页视频/音频时自动捕获 `.m3u8`、通用 `.mpd` (MPEG-DASH)、Bilibili DASH 音视频双轨与直链音视频，状态持久化至 `chrome.storage.session` 不受 MV3 休眠影响，在弹窗 **「🎬 本页媒体」** 一键下载或点 **「选画质」**；
+  - 纯 Rust 原生解析 **HLS Master/Media**（含 `#EXT-X-MEDIA:TYPE=AUDIO` 分离音轨自动合流、`AES-128-CBC` 解密）与 **MPEG-DASH `.mpd`**（覆盖 `SegmentBase` / `SegmentTemplate` `$Number$`/`$Time$`/`SegmentTimeline` / `SegmentList` 与 DRM 识别）；
+  - 内置**纯 Rust ISO-BMFF fMP4 双轨无损混流器**（检测到本机 `ffmpeg` 时优先 `-c copy -movflags +faststart`，未装 FFmpeg 时零依赖原生合成标准可播放的有声 `.mp4`）。
 
 ## 下载引擎如何调度连接？
 
@@ -41,30 +79,6 @@
 
 ---
 
-## 核心特性
-
-- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `33Turbo.exe`（约 **3.5 MB**），复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
-- **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，支持探测到下载时自动唤醒。
-- **跨重启持久化断点续传 + 过期链接换链续传**：
-  - 每 2 秒及暂停/失败/系统关机（`WM_ENDSESSION`）时原子落盘断点至 `~/.turbo-dl/checkpoints/*.json`，引擎重启后自动恢复并执行 64 KiB 安全回退与 `Content-Range` 大小校验；
-  - 限时预签名链接过期后支持一键 **「🔄 换链续传」**（自动打开原网页捕获新链接）或手动 **「贴新链」** 接着原断点继续下载。
-- **可控 1 GB 回环 / 直落磁盘**：支持切换将已完成文件同步进浏览器原生 `Ctrl+J` 下载列表，默认 `≤ 1 GB` 同步到浏览器、`> 1 GB` 直接落盘，避免大文件双倍磁盘占用。
-- **队列并发、批量导入、历史检索与磁盘预检**：支持最大同时下载任务数（1–10）排队与插队、多行/通配符（`part_[01-10].zip`）批量入队、300 条持久化历史筛选搜索、Windows `GetDiskFreeSpaceExW` 空间预检，以及弹窗内置无落盘多连接下载测速。
-- **高兼容防反爬接管（零快捷键、极速上手）**：
-  - 自动透传浏览器真实防盗链请求头（`Origin` / `Sec-Fetch-*` / `Accept-Language` 等），并自动识别 `POST` 表单导出下载直接放行给浏览器原生完成；
-  - **点击直链前置拦截**：对页面上明确的大文件直链（`.zip`/`.7z`/`.iso`/`.exe` 等）在浏览器发出首包前直接接管，避免一次性直链被二次消耗；
-  - **先校验、后取消、失败无缝交还**：接管动态下载时先暂停浏览器下载，确认引擎首包 `200`/`206` 正常后再取消；一旦遇到强反爬 403 或一次性令牌失效，自动恢复浏览器原生下载；
-  - **主面板一键拉黑当前站点**：无需记任何快捷键，打开弹窗点击 **「🚫 此网站不接管」** 即可将当前站点加入黑名单，并支持自定义排除后缀（默认排除 `.torrent`/`.html`/`.m3u8`）。
-- **网页音视频嗅探 + 纯 Rust 原生 HLS (`.m3u8`) / MPEG-DASH (`.mpd`) / Bilibili 有声 MP4 引擎（零 FFmpeg 依赖）**：
-  - 播放网页视频/音频时自动捕获 `.m3u8`、通用 `.mpd` (MPEG-DASH)、Bilibili DASH 音视频双轨与直链音视频，状态持久化至 `chrome.storage.session` 不受 MV3 休眠影响，在弹窗 **「🎬 本页媒体」** 一键下载或点 **「选画质」**；
-  - 纯 Rust 原生解析 **HLS Master/Media**（含 `#EXT-X-MEDIA:TYPE=AUDIO` 分离音轨自动合流、`AES-128-CBC` 解密）与 **MPEG-DASH `.mpd`**（覆盖 `SegmentBase` / `SegmentTemplate` `$Number$`/`$Time$`/`SegmentTimeline` / `SegmentList` 与 DRM 识别）；
-  - 内置**纯 Rust ISO-BMFF fMP4 双轨无损混流器**（检测到本机 `ffmpeg` 时优先 `-c copy -movflags +faststart`，未装 FFmpeg 时零依赖原生合成标准可播放的有声 `.mp4`）。
-- **AI 本地工作台原生兼容（v1.1.0+，MCP Server + Agent Skill）**：
-  - `33Turbo.exe mcp` 内置纯 Rust 零依赖 **Model Context Protocol (`stdio` MCP)** 服务，原生支持 **Antigravity**、**DeepSeek Harness (`dsh`)**、**OpenAI Codex CLI**（以及 Claude Code / Cursor）；
-  - 暴露 `download_file`、`download_batch`、`list_tasks`、`control_task`、`inspect_media`、`speedtest` 6 个标准工具，自动静默拉起共享守护引擎并与 Edge/Chrome 弹窗实时同步进度；详见 [ai-integrations/README.md](ai-integrations/README.md)。
-
----
-
 ## 安全设计与权限说明
 
 - **本地 API 三层防护（v0.4.1+）**：
@@ -80,30 +94,14 @@
 
 ---
 
-## 快速开始（单文件免编译）
+## 扩展能力与命令行工具
 
-### 1. 获取 `33Turbo.exe` 并核验校验和
-从本仓库 [Releases](../../releases) 下载 `33Turbo.exe`（约 **3.5 MB**）与 `SHA256SUMS.txt`，放到任意常用目录（或 U 盘）中。可用 PowerShell 校验完整性：
+- **AI 工作台**　将 EXE 放在固定位置，运行 `33Turbo.exe setup-ai` 检测并配置客户端。通过 `--client codex` 等参数指定单个客户端，`--check` 检查连接，`--uninstall` 撤销本工具管理的配置。详见 [AI 集成指南](ai-integrations/README.md)。
+- **镜像与完整性**　运行 `33Turbo.exe get "https://example.org/file.zip" --mirror "https://mirror.example.org/file.zip" --sha256 <期望值> -o file.zip`。请把期望值替换为可信发布方给出的 64 位十六进制摘要。可重复传入最多 8 个备用镜像。程序按短样本速度尝试来源，失败后从另一个来源重新下载。镜像模式限无凭据的普通文件，校验不通过的文件会改名为 .invalid。
 
-```powershell
-Get-FileHash -Algorithm SHA256 .\33Turbo.exe
-Get-Content .\SHA256SUMS.txt
-```
-
-### 2. 双击 `33Turbo.exe`（一次性安装）
-双击后**不会弹出黑窗**，程序会自动完成：
-1. 在同目录释放内嵌的 `33Turbo-Extension/` 浏览器扩展；
-2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `33Turbo.exe` 路径）；
-3. 自动在后台静默启动下载引擎（仅监听 `127.0.0.1:17890`）；
-4. 自动将 `33Turbo-Extension` 路径复制到剪贴板并弹出安装引导对话框。
-
-### 3. 在浏览器加载扩展（首次一次性，约 5 秒）
-> 说明：受 Windows 正式版 Chrome / Edge 官方安全策略限制，未上架官方商店的离线扩展需由用户手动加载一次。
-
-1. 打开 `edge://extensions` 或 `chrome://extensions`；
-2. 开启右上角 **开发者模式**；
-3. 点击 **加载已解压的扩展程序** → `Ctrl+V` 粘贴剪贴板中的扩展路径并确认；
-4. 点击工具栏 **⚡ 33Turbo** 图标即可看到引擎 **运行中**。
+- **AI 本地工作台原生兼容（v1.1.0+，MCP Server + Agent Skill）**：
+  - `33Turbo.exe mcp` 内置纯 Rust 零依赖 **Model Context Protocol (`stdio` MCP)** 服务，原生支持 **Antigravity**、**DeepSeek Harness (`dsh`)**、**OpenAI Codex CLI**（以及 Claude Code / Cursor）；
+  - 暴露 `download_file`、`download_batch`、`list_tasks`、`control_task`、`inspect_media`、`speedtest` 6 个标准工具，自动静默拉起共享守护引擎并与 Edge/Chrome 弹窗实时同步进度；详见 [ai-integrations/README.md](ai-integrations/README.md)。
 
 ---
 
