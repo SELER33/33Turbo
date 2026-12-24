@@ -1,174 +1,169 @@
+<div align="center">
+
+<img src="docs/assets/logo.png" alt="33Turbo Logo" width="88" height="88" />
+
 # ⚡ 33Turbo
+
+**面向 Windows 的开源 Rust 高速多线程浏览器下载器**  
+单文件 `33Turbo.exe`（约 4 MB，零运行库 / 零 FFmpeg 依赖，无黑窗） · 原生整合 Chrome / Edge MV3 扩展
 
 **简体中文** | [English](README.en.md)
 
-**33Turbo 是一款面向 Windows 的开源浏览器下载器。** 在 Chrome 或 Edge 里点击下载，就能从扩展面板查看进度、暂停、继续或打开文件。下载引擎在后台运行。
+[![Release](https://img.shields.io/github/v/release/SELER33/33Turbo?style=flat-square&color=2563eb&label=最新版本)](https://github.com/SELER33/33Turbo/releases/latest)
+[![Edge Add-ons](https://img.shields.io/badge/Microsoft%20Edge-官方商店已上架-0078d7?style=flat-square&logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion)
+[![CI Tests](https://img.shields.io/github/actions/workflow/status/SELER33/33Turbo/test.yml?style=flat-square&label=Tests)](https://github.com/SELER33/33Turbo/actions/workflows/test.yml)
+[![Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=flat-square)](https://github.com/SELER33/33Turbo/releases/latest)
+[![License](https://img.shields.io/github/license/SELER33/33Turbo?style=flat-square&color=16a34a)](LICENSE)
 
-- **大文件下载**　服务器支持分段时，可用多个连接并行下载。传输中断后可从断点继续，临时链接过期后可换链续传。
-- **批量下载**　一次粘贴多条链接，在同一个队列里管理任务。
-- **音视频下载**　识别网页中的 HLS 点播和静态 DASH 资源，重启后复用校验通过的分片，支持将独立音视频轨合并为 MP4。
+[**🧩 Edge 官方商店安装**](https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion) · [**⬇️ 下载 33Turbo.exe**](https://github.com/SELER33/33Turbo/releases/latest/download/33Turbo.exe) · [**📜 版本更新日志**](https://github.com/SELER33/33Turbo/releases) · [**🔒 隐私政策**](PRIVACY.md)
 
-[下载 33Turbo.exe](https://github.com/SELER33/33Turbo/releases/latest/download/33Turbo.exe) · [查看各版本更新说明](https://github.com/SELER33/33Turbo/releases)
-
-## 快速开始（单文件免编译）
-
-### 1. 获取 `33Turbo.exe` 并核验校验和
-从本仓库 [Releases](../../releases) 下载 `33Turbo.exe`与 `SHA256SUMS.txt`，将引擎放在固定目录后再运行。移动文件后，请在新目录重新运行一次以修复连接。可用 PowerShell 校验完整性：
-
-```powershell
-Get-FileHash -Algorithm SHA256 .\33Turbo.exe
-Get-Content .\SHA256SUMS.txt
-```
-
-### 2. 双击 `33Turbo.exe`（一次性安装）
-双击后**不会弹出黑窗**，程序会自动完成：
-1. 在同目录释放内嵌的 `33Turbo-Extension/` 浏览器扩展；
-2. 自动为 **Chrome / Edge / Brave / Chromium** 注册 Native Messaging 宿主机（指向当前 `33Turbo.exe` 路径）；
-3. 自动在后台静默启动下载引擎（默认监听 `127.0.0.1:17890`）；
-4. 自动将 `33Turbo-Extension` 路径复制到剪贴板并弹出安装引导对话框。
-
-### 3. 手动加载扩展（已从商店安装可跳过）
-> 说明：受 Windows 正式版 Chrome / Edge 官方安全策略限制，未上架官方商店的离线扩展需由用户手动加载一次。
-
-1. 打开 `edge://extensions` 或 `chrome://extensions`；
-2. 开启右上角 **开发者模式**；
-3. 点击 **加载已解压的扩展程序** → `Ctrl+V` 粘贴剪贴板中的扩展路径并确认；
-4. 点击工具栏 **⚡ 33Turbo** 图标即可看到引擎 **运行中**。
+</div>
 
 ---
 
-## 任务管理与更新
+## ✨ 界面预览
 
-扩展检测到已安装的引擎或确认安装包下载完成后，会隐藏首页下载按钮。首次下载后，请把 `33Turbo.exe` 放入固定目录并运行一次。需要重新下载时，打开扩展的「设置」→「下载最新版引擎」。
-
-同一 Windows 用户的浏览器窗口共用一个下载引擎。停止引擎前，请先暂停下载，等待文件交付和测速完成。接管失败时，扩展会尝试恢复浏览器下载。媒体重启续传的适用范围见[媒体恢复说明](STREAMING-RESUME.md)。
-
-在扩展设置中可以修复连接、检查版本或关闭自动更新。引擎在线时，扩展默认每 6 小时检查一次 GitHub 稳定版。更新包通过签名验证后会在空闲时安装，新版启动检查失败时会尝试回滚。
-
-## 核心特性
-
-- **单文件便携**：全部浏览器扩展资源通过 `include_bytes!` 编译进单个 `33Turbo.exe`，复制到任意电脑或 U 盘，双击即可自动释放并刷新注册表路径。
-- **无黑窗静默引擎 + 浏览器一键启停**：采用 `windows_subsystem = "windows"` + Chrome/Edge Native Messaging 宿主机（`com.turbodl.host`），点击扩展弹窗的 **「▶ 启动引擎 / ⏹ 停止」** 即可静默启停后台引擎，支持探测到下载时自动唤醒。
-- **跨重启持久化断点续传 + 过期链接换链续传**：
-  - 每 2 秒及暂停/失败/系统关机（`WM_ENDSESSION`）时原子落盘断点至 `~/.turbo-dl/checkpoints/*.json`，引擎重启后自动恢复并执行 64 KiB 安全回退与 `Content-Range` 大小校验；
-  - 限时预签名链接过期后支持一键 **「🔄 换链续传」**（自动打开原网页捕获新链接）或手动 **「贴新链」** 接着原断点继续下载。
-- **可控 1 GB 回环 / 直落磁盘**：支持切换将已完成文件同步进浏览器原生 `Ctrl+J` 下载列表，默认 `≤ 1 GB` 同步到浏览器、`> 1 GB` 直接落盘，避免大文件双倍磁盘占用。
-- **队列并发、批量导入、历史检索与磁盘预检**：支持最大同时下载任务数（1–10）排队与插队、多行/通配符（`part_[01-10].zip`）批量入队、300 条持久化历史筛选搜索、Windows `GetDiskFreeSpaceExW` 空间预检，以及弹窗内置无落盘多连接下载测速。
-- **高兼容防反爬接管（零快捷键、极速上手）**：
-  - 自动透传浏览器真实防盗链请求头（`Origin` / `Sec-Fetch-*` / `Accept-Language` 等），并自动识别 `POST` 表单导出下载直接放行给浏览器原生完成；
-  - **点击直链前置拦截**：对页面上明确的大文件直链（`.zip`/`.7z`/`.iso`/`.exe` 等）在浏览器发出首包前直接接管，避免一次性直链被二次消耗；
-  - **先校验、后取消、失败无缝交还**：接管动态下载时先暂停浏览器下载，确认引擎首包 `200`/`206` 正常后再取消；一旦遇到强反爬 403 或一次性令牌失效，自动恢复浏览器原生下载；
-  - **主面板一键拉黑当前站点**：无需记任何快捷键，打开弹窗点击 **「🚫 此网站不接管」** 即可将当前站点加入黑名单，并支持自定义排除后缀（默认排除 `.torrent`/`.html`/`.m3u8`）。
-- **网页音视频嗅探 + 纯 Rust 原生 HLS (`.m3u8`) / MPEG-DASH (`.mpd`) / Bilibili 有声 MP4 引擎（零 FFmpeg 依赖）**：
-  - 播放网页视频/音频时自动捕获 `.m3u8`、通用 `.mpd` (MPEG-DASH)、Bilibili DASH 音视频双轨与直链音视频，状态持久化至 `chrome.storage.session` 不受 MV3 休眠影响，在弹窗 **「🎬 本页媒体」** 一键下载或点 **「选画质」**；
-  - 纯 Rust 原生解析 **HLS Master/Media**（含 `#EXT-X-MEDIA:TYPE=AUDIO` 分离音轨自动合流、`AES-128-CBC` 解密）与 **MPEG-DASH `.mpd`**（覆盖 `SegmentBase` / `SegmentTemplate` `$Number$`/`$Time$`/`SegmentTimeline` / `SegmentList` 与 DRM 识别）；
-  - 内置**纯 Rust ISO-BMFF fMP4 双轨无损混流器**（检测到本机 `ffmpeg` 时优先 `-c copy -movflags +faststart`，未装 FFmpeg 时零依赖原生合成标准可播放的有声 `.mp4`）。
-
-## 下载引擎如何调度连接？
-
-1. **优先 HTTP/1.1 真多连接 + HTTP/2 自动回退**
-   - 浏览器下载 `*.githubusercontent.com` 时默认走 HTTP/2，会把同域名请求折叠复用到 **1 条 TCP 连接**上；在大陆跨境高 RTT + 丢包/单流 QoS 限速环境下，单条 TCP 拥塞窗口极易暴跌。
-   - 33Turbo 默认启用 `.http1_only()` + `pool_max_idle_per_host(256)`，实打实并行建立最高 **64 条独立 TCP/TLS 连接**聚合带宽；遇到明确要求 HTTP/2 的少数站点（如 `426`/`505`/协议拒绝）时，自动通过 Windows SChannel ALPN 回退至 HTTP/2。
-2. **302 最终 CDN 地址缓存**
-   - 首线程不带 `Range` 直接 `GET` 探测文件大小，自动将 302 跳转后的真实 CDN 链接（如 `release-assets.githubusercontent.com`）缓存给所有后续分片线程直连，避免反复握手易阻断的 `github.com` 入口。
-3. **动态 40% 尾部窃取 + 自适应扩容**
-   - 维护按起始偏移有序的分片链表：当全局速度低于历史均速 85% 且握手队列未拥堵时，自动寻找剩余量最大（最慢）的线程，从其尾部切走 **40%**（最小片 `256 KiB`）交给新连接，避免“99% 长尾卡死”。
-4. **激进的慢连接熔断与断点接力**
-   - `6s~25s` 自适应首包超时 + 传输中瞬时速度 `< 1 KB/s` 立即主动断开慢连接，50ms 内在精确已下载偏移处拉起新连接接力。
-5. **随机偏移直写单文件 + Windows 原生 TLS（SChannel）**
-   - 在 Windows 上使用 `FileExt::seek_write` 直接并发写入同一 `.turbodl` 临时文件，无 2 GiB 分片合并内存溢出风险；
-   - 自动信任 Windows 系统根证书存储，完美兼容 Watt Toolkit（Steam++）等本地 HTTPS 加速工具。
+| 多线程并发下载 · 实时分片与换链续传 | 网页音视频嗅探 · 原生无损合流 MP4 |
+| :---: | :---: |
+| ![33Turbo 多线程下载界面](docs/assets/preview-tasks.png) | ![33Turbo 流媒体嗅探与合流界面](docs/assets/preview-media.png) |
 
 ---
 
-## 安全设计与权限说明
+## 🎯 核心能力一览
 
-- **本地 API 三层防护（v0.4.1+）**：
-  1. **每会话随机 Bearer Token**：引擎每次启动生成 256-bit 随机令牌并写入 `~/.turbo-dl/session.token`，仅允许受信任的 33Turbo 扩展 ID（Microsoft Edge 官方商店版 `ndcbccmmfbdhhapbgaknnmkjhhckgion` 与本地开发版 `cghnhbiljhkniglhaiclbjklnoaanbbe`）通过 Chrome/Edge Native Messaging 获取并保存在内存态 `chrome.storage.session`，所有 `/api/*` 请求强制常量时间鉴权（阻断任意网页 CSRF 与未授权访问）。
-  2. **严格 `Host` 与 `Origin` 校验**：精确校验 `Host` 必须为 `127.0.0.1:<port>` / `localhost:<port>`（阻断 DNS Rebinding）；精确比对 `Origin` 必须等于本扩展 ID（阻断 `localhost.evil.com` 等前缀绕过）。
-  3. **路径护栏 & 可执行文件保护**：任务 `save_dir` 限制在已配置的默认下载目录内并禁止 `..` 路径穿越；全局配置禁止设置为 Windows 系统/程序/自启动目录；文件名自动净化 Windows 保留设备名（`CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）并限制最大长度；点击打开 `.exe/.msi/.bat/.ps1/.lnk` 等高危可执行文件时自动降级为资源管理器定位，绝不静默执行；浏览器回环流使用单次有效、短时过期的随机 `handover_token`。
-- **流媒体安全与 DoS 防护（v0.6.1+）**：
-  1. **HLS / DASH 内网 SSRF 拦截**：公网清单引用的子播放列表、密钥、`#EXT-X-MAP`、`<BaseURL>` 及分片（含每跳 3xx 重定向与 DNS 解析结果）均禁止访问回环、链路本地（如 `169.254.169.254`）与内网私有 IP；同时保留用户主动下载局域网 NAS 清单的兼容性。
-  2. **跨源凭据隔离**：拉取流媒体子资源及跨源重定向时，`Authorization` 仅限严格同源发送，`Cookie` 仅限同源/同站（且禁止 HTTPS→HTTP 降级）发送，彻底杜绝第三方域名窃取登录态。
-  3. **真实用户点击校验 & 内存上限**：前置点击拦截仅响应 `e.isTrusted === true` 的真实用户点击；清单（8 MiB）、AES 密钥（1 KiB）、分片总数（20,000 片）、XML 嵌套深度（64 层）及批量导入（200 条/次）均设有严格上限。
-- **扩展权限透明说明**：为支持全站大文件接管时透传登录态（如 GitHub 私有仓库、itch.io 付费包等），扩展申请了 `<all_urls>` 与 `cookies` 权限。Cookie 仅在接管下载瞬间透传给本地 `127.0.0.1` 引擎，**绝不写入断点文件、历史记录或日志文件，也不会上传至任何第三方服务器**。
-- **校验与签名说明**：每个 Release 均附带 `SHA256SUMS.txt` 校验和文件及 GitHub Actions SLSA 构建溯源证明（CI 依赖均固定至 40 位 Commit SHA）。本项目为个人开源项目，未购买商业 Authenticode 代码签名证书；如遇 Windows SmartScreen 提示，可核对 `SHA256SUMS.txt` 或自行从源码执行 `cargo build --release` 构建。
+| 模块 | 亮点特性 |
+| :--- | :--- |
+| **🚀 极速并发引擎** | 默认 **HTTP/1.1 真多连接（最高 64 并发）** + ALPN **HTTP/2 自动回退** + **动态 40% 尾部窃取** + 慢流熔断 + 302 最终 CDN 直连缓存，突破跨境与 GitHub Release 单流限速 |
+| **♻️ 断点与换链续传** | 每 2 秒及暂停 / 关机（`WM_ENDSESSION`）原子落盘断点；限时预签名链接过期后，一键 **「🔄 换链续传」** 或手动贴新链继续下载，媒体分片重启后自动校验复用（[媒体恢复说明](STREAMING-RESUME.md)） |
+| **🛡️ 高兼容防反爬接管** | 零快捷键极速上手：静态直链前置拦截、动态下载**先探测再取消**（失败无缝交还浏览器）、自动放行 `POST` 表单、主面板一键 **「🚫 此网站不接管」**、可控 **1 GB 回环 / 直落磁盘**分界 |
+| **🎬 网页流媒体合流** | 自动嗅探 **HLS (`.m3u8`)**、**MPEG-DASH (`.mpd`)** 与 Bilibili 双轨 `.m4s`，纯 Rust 原生 **AES-128 解密**与 **ISO-BMFF fMP4 无损混流**（无需安装 FFmpeg，检测到本机 FFmpeg 时自动优先） |
+| **🔄 多窗口共享与签名更新** | 同 Windows 用户下 Chrome / Edge 多窗口与 MCP 共享同一静默引擎；内置 **6 小时自动版本检查 + 签名校验 + 空闲静默安装 + 启动失败回滚**，并在设置中支持一键修复连接 |
+| **🤖 可选 AI 工作台与镜像校验** | 内置零依赖 **`stdio` MCP Server** 与 `setup-ai` 一键接入 **Antigravity / DeepSeek Harness / Codex CLI**；命令行支持 `--mirror`（最多 8 镜像测速回退）与 `--sha256` 完整性校验 |
 
 ---
 
-## 扩展能力与命令行工具
+## ⚡ 30 秒快速开始
 
-- **AI 工作台**　将 EXE 放在固定位置，运行 `33Turbo.exe setup-ai` 检测并配置客户端。通过 `--client codex` 等参数指定单个客户端，`--check` 检查连接，`--uninstall` 撤销本工具管理的配置。详见 [AI 集成指南](ai-integrations/README.md)。
-- **镜像与完整性**　运行 `33Turbo.exe get "https://example.org/file.zip" --mirror "https://mirror.example.org/file.zip" --sha256 <期望值> -o file.zip`。请把期望值替换为可信发布方给出的 64 位十六进制摘要。可重复传入最多 8 个备用镜像。程序按短样本速度尝试来源，失败后从另一个来源重新下载。镜像模式限无凭据的普通文件，校验不通过的文件会改名为 .invalid。
+### 1. 安装浏览器扩展
+- **Microsoft Edge（推荐）**：直接前往 [Edge 官方扩展商店](https://microsoftedge.microsoft.com/addons/detail/ndcbccmmfbdhhapbgaknnmkjhhckgion) 点击「获取」。
+- **Chrome / Brave / 离线便携使用**：跳过此步，双击第 2 步的 `33Turbo.exe` 后按引导加载同目录自动释放的 `33Turbo-Extension/` 即可（约 5 秒）。
 
-- **AI 本地工作台原生兼容（v1.1.0+，MCP Server + Agent Skill）**：
-  - `33Turbo.exe mcp` 内置纯 Rust 零依赖 **Model Context Protocol (`stdio` MCP)** 服务，原生支持 **Antigravity**、**DeepSeek Harness (`dsh`)**、**OpenAI Codex CLI**（以及 Claude Code / Cursor）；
-  - 暴露 `download_file`、`download_batch`、`list_tasks`、`control_task`、`inspect_media`、`speedtest` 6 个标准工具，自动静默拉起共享守护引擎并与 Edge/Chrome 弹窗实时同步进度；详见 [ai-integrations/README.md](ai-integrations/README.md)。
+### 2. 下载并双击运行 `33Turbo.exe`（仅需一次）
+从 [GitHub Releases](https://github.com/SELER33/33Turbo/releases/latest) 下载 **`33Turbo.exe`**（也可在 Edge 扩展弹窗首页直接点击下载按钮），放入一个**固定文件夹**后双击运行（无 cmd 黑窗）：
+1. 自动为 **Edge / Chrome / Brave / Chromium** 注册当前用户 Native Messaging 宿主机（无需管理员权限）；
+2. 自动在后台静默启动下载引擎（`127.0.0.1:17890`）；
+3. 若移动了 `33Turbo.exe` 所在位置，在新位置重新双击一次即可自动修复路径。
+
+> **可选：PowerShell 校验文件完整性**
+> ```powershell
+> Get-FileHash -Algorithm SHA256 .\33Turbo.exe
+> Get-Content .\SHA256SUMS.txt
+> ```
+
+### 3. 开始使用
+打开工具栏 **⚡ 33Turbo** 图标看到绿色 **「运行中」** 即可：
+- 在任意网页点击下载自动高速接管（遇到反爬或 `POST` 表单自动无缝交还浏览器）；
+- 在弹窗支持多行/通配符（如 `part_[01-10].zip`）批量导入、300 条历史搜索、1–10 并发队列调度与 6 秒无落盘多线程测速；
+- 播放网页视频后点 **「🎬 本页媒体」** 一键选画质并合成为有声 MP4；
+- 扩展检测到本机引擎或完成安装包下载后会自动隐藏首页下载按钮；如需重新获取，前往 **「设置 → 下载最新版引擎」**。
 
 ---
 
-## 从源码构建与命令行模式
+## 🔍 技术原理解析与安全架构
 
-```powershell
-# 运行全部单元测试与安全集成测试
-cargo test
+<details>
+<summary><b>⚡ 为什么比浏览器原生下载快一个数量级？（展开查看调度原理）</b></summary>
 
-# 编译单文件可移植 Release 版本
-cargo build --release
-```
+1. **优先 HTTP/1.1 真多连接 + HTTP/2 自动回退**：浏览器下载 `*.githubusercontent.com` 时默认走 HTTP/2，将所有请求折叠到单条 TCP 流上，高 RTT / 丢包 / 单流 QoS 下拥塞窗口极易暴跌。33Turbo 默认启用 `.http1_only()` + `pool_max_idle_per_host(256)` 建立最高 **64 条独立 TCP/TLS 连接**聚合带宽，遇到明确拒绝 HTTP/1.1 的站点自动通过 Windows SChannel ALPN 回退至 HTTP/2。
+2. **302 最终 CDN 直连缓存**：首线程探测大小并缓存 302 跳转后的真实 CDN 地址（如 `release-assets.githubusercontent.com`），后续分片直连目标节点。
+3. **动态 40% 尾部窃取 + 429/503 自适应退避**：速度低于滚动均速 85% 且队列未拥堵时，自动切走最慢分片剩余量的 **40%**（最小 `256 KiB`）交给新连接，避免 99% 长尾卡死；遇到 HTTP 429/503 自动降速并逐步恢复。
+4. **慢连接熔断与精确接力**：`6s–25s` 自适应首包超时 + 传输瞬时速度 `< 1 KB/s` 立即断开重连，50ms 内从精确已下偏移接力。
+5. **随机偏移单文件直写 + 原生 Windows TLS**：通过 `FileExt::seek_write` 并发写入同一 `.turbodl` 临时文件避免大文件合并内存峰值；自动信任 Windows 系统根证书，无缝兼容 Watt Toolkit (Steam++) 等本地 HTTPS 加速工具。
 
-支持的可选命令行子命令：
+</details>
 
+<details>
+<summary><b>🔒 安全设计、权限透明说明与可复现验证链条（展开查看）</b></summary>
+
+- **本地 API 三层防护**：
+  1. **每会话 256-bit Bearer Token**：每次启动写入 `~/.turbo-dl/session.token`，仅允许受信任的 33Turbo 扩展 ID（Edge 官方商店 `ndcbccmmfbdhhapbgaknnmkjhhckgion` 与本地开发版 `cghnhbiljhkniglhaiclbjklnoaanbbe`）经 Native Messaging 领取，所有 `/api/*` 强制常量时间鉴权。
+  2. **严格 `Host` 与精确 `Origin` 校验**：精确校验 `127.0.0.1:<port>` / `localhost:<port>`（阻断 DNS Rebinding）与精确扩展 `Origin`（阻断前缀绕过与任意网页 CSRF）。
+  3. **路径护栏 & 可执行文件保护**：禁止 `..` 路径穿越与 Windows 系统/自启动目录写入；自动净化 Windows 保留设备名（`CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）与超长文件名；打开 `.exe/.msi/.bat/.ps1/.lnk` 等文件自动降级为资源管理器定位；回环流使用单次有效短时 `handover_token`。
+- **流媒体 SSRF、凭据隔离与 DoS 防护**：
+  - 公网 `.m3u8` / `.mpd` 清单禁止引用回环、链路本地（`169.254.169.254`）与私有内网地址（手动逐跳校验 3xx 重定向与直连 DNS，兼容局域网 NAS 与 Clash Fake-IP）。
+  - `Authorization` 仅限严格同源透传，`Cookie` 仅限同源/同站且禁止 HTTPS→HTTP 降级；前置点击拦截强制校验 `e.isTrusted === true`；对清单体积（8 MiB）、密钥（1 KiB）、分片总数（20,000）、XML 深度（64）和批量导入（200 条）均设硬上限。
+- **签名更新与零遥测**：自动更新包强制签名校验并在空闲时安装、启动自检失败自动回滚；所有 Release 由 GitHub Actions 云端构建（CI 依赖均锁定 40 位 Commit SHA），附带 `SHA256SUMS.txt` 与 [SLSA v1 构建溯源证明](https://github.com/SELER33/33Turbo/attestations)。隐私细节见 [PRIVACY.md](PRIVACY.md)。
+- **为什么需要 `<all_urls>` 与 `cookies` 权限？** Cookie 仅在用户主动下载需登录站点（如私有 GitHub 仓库、网盘）瞬间透传给本机 `127.0.0.1` 引擎，**绝不写入断点、历史或日志，也绝不上传任何第三方服务器**。
+
+</details>
+
+---
+
+## 🛠️ 命令行、镜像校验与 AI 工作台集成（可选）
+
+### 常用命令行子命令
 ```powershell
 # 静默安装（释放扩展 + 注册宿主机 + 后台启引擎，不弹窗）
 .\33Turbo.exe install --silent
 
+# 命令行高速下载 + 多镜像测速回退（最多 8 个）+ SHA-256 完整性校验（不匹配自动隔离为 .invalid）
+.\33Turbo.exe get "https://example.org/file.zip" --mirror "https://mirror.example.org/file.zip" --sha256 <64位十六进制摘要> -o file.zip -t 32
+
+# 一键检测并接入本地 AI 工作台（Antigravity / DeepSeek Harness / Codex CLI）
+.\33Turbo.exe setup-ai            # 自动配置（可加 --client codex / --check / --uninstall）
+.\33Turbo.exe mcp                 # 启动本地 stdio MCP Server（暴露 6 个下载与媒体工具）
+
 # 干净卸载（停止后台引擎 + 清理浏览器 Native Messaging 注册表项）
 .\33Turbo.exe uninstall
-
-# 命令行直接多线程高速下载单个 URL
-.\33Turbo.exe get "https://github.com/owner/repo/releases/download/v1.0/app.zip" -t 32
-
-# 作为本地 stdio MCP Server 启动（供 Antigravity / DeepSeek Harness / Codex 调用）
-.\33Turbo.exe mcp
 ```
+
+详见：[AI 本地工作台集成指南](ai-integrations/README.md) · [媒体断点恢复说明](STREAMING-RESUME.md) · [测试指南](TESTING.md)
 
 ---
 
-## 项目结构
+## 🏗️ 从源码构建与项目结构
 
-```text
-turbo-dl/
-├── Cargo.toml
-├── .github/workflows/release.yml  # 固定 SHA 的 CI 自动构建、SHA256 与 SLSA 溯源发布
-├── src/
-│   ├── main.rs                    # 无黑窗入口、Native Host 路由、CLI 子命令
-│   ├── config.rs                  # 配置持久化 (~/.turbo-dl/config.json) 与 Windows 系统代理读取
-│   ├── security.rs                # Bearer Token、常量时间校验、Host/Origin 防护、路径护栏与锁恢复
-│   ├── downloader/
-│   │   ├── mod.rs                 # 核心调度主循环（40% 窃取、断点定时落盘、H2 自动切换、HLS 路由）
-│   │   ├── hls.rs                 # 纯 Rust 原生 HLS (M3U8) 引擎（含分离音轨合流、AES-128 解密）
-│   │   ├── dash.rs                # 纯 Rust 原生 MPEG-DASH (MPD) 解析与双轨并发合流引擎
-│   │   ├── dual.rs                # 音视频双轨并发高速下载与进度聚合调度
-│   │   ├── mp4mux.rs              # 纯 Rust ISO-BMFF fMP4 双轨无损混流器（零依赖合成有声 MP4）
-│   │   ├── types.rs               # 请求、进度快照、断点、分片与限速器定义
-│   │   ├── client.rs              # HTTP/1.1 & ALPN HTTP/2 客户端、预签名过期解析与换链探测
-│   │   ├── storage.rs             # 磁盘空间预检、原子断点持久化、崩溃回退与 seek_write
-│   │   ├── worker.rs              # 单分片下载协程、403/慢连接熔断与零字节回收
-│   │   └── tests.rs               # 下载器单元与集成测试
-│   ├── manager.rs                 # 任务队列并发调度、历史持久化、单次 Handover Token 与安全打开
-│   ├── server.rs                  # 本地 127.0.0.1 Axum RPC API、三层安全中间件与安全测试
-│   ├── speedtest.rs               # 无落盘多连接实时下载测速
-│   ├── native_host.rs             # Chrome/Edge Native Messaging 协议与会话令牌安全下发
-│   └── portable.rs                # 内嵌扩展自解压、剪贴板/引导弹窗与一键卸载
-└── extension/                     # Chrome / Edge MV3 浏览器扩展（编译时内嵌进 exe）
-    ├── manifest.json
-    ├── background.js
-    ├── content.js                 # 静态大文件直链前置拦截（零快捷键、零二次消耗）
-    ├── popup.html / popup.css / popup.js
-    └── icons/
+```powershell
+cargo test              # 运行全部 Rust 单元测试与安全集成测试
+cargo build --release   # 编译优化版单文件二进制（位于 target/release/Turbo-DL.exe）
+.\test-local.ps1        # 运行全套 Rust + 扩展 + 引擎 + MCP 回归测试
 ```
 
-## License
+<details>
+<summary><b>📂 查看完整项目目录结构</b></summary>
 
-[MIT](LICENSE)
+```text
+33Turbo/
+├── Cargo.toml                         # Rust 项目配置与 Release 体积优化
+├── PRIVACY.md / STREAMING-RESUME.md / TESTING.md
+├── .github/workflows/
+│   ├── release.yml                    # 锁定 SHA 的自动构建、33Turbo.exe 打包、SHA256 与 SLSA 溯源
+│   └── test.yml                       # 自动测试流水线
+├── src/
+│   ├── main.rs                        # 无黑窗入口、Native Host 路由与 CLI 子命令
+│   ├── config.rs                      # 配置持久化 (~/.turbo-dl/config.json) 与 Windows 系统代理
+│   ├── security.rs                    # Bearer Token、Host/Origin 校验、路径护栏、SSRF 与凭据隔离
+│   ├── server.rs                      # 本地 127.0.0.1 Axum RPC API 与三层安全中间件
+│   ├── manager.rs                     # 任务队列并发调度、历史持久化、单次 Handover 与安全打开
+│   ├── native_host.rs                 # Chrome/Edge Native Messaging 宿主机与双扩展 ID 白名单
+│   ├── portable.rs                    # 内嵌扩展自解压、剪贴板引导与干净卸载
+│   ├── update.rs / update.ps1         # 签名校验、空闲静默自更新与失败回滚
+│   ├── mirrors.rs                     # 多镜像短样本测速回退与 SHA-256 校验隔离
+│   ├── mcp.rs / setup_ai.rs           # 零依赖 stdio MCP Server 与 AI 工作台一键配置
+│   ├── speedtest.rs                   # 6 秒无落盘多连接实时下载测速
+│   └── downloader/                    # mod, types, client, storage, worker, hls, dash, dual, media, mp4mux, tests
+├── extension/                         # Chrome / Edge MV3 扩展（编译时内嵌进 exe）
+│   ├── manifest.json / _locales/{en,zh_CN}/messages.json
+│   ├── background.js / content.js / popup.{html,css,js} / icons/
+├── ai-integrations/                   # Antigravity / DeepSeek Harness / Codex 集成配置与 SKILL.md
+└── tests/                             # 引擎、扩展、浏览器与 MCP 自动化回归测试套件
+```
+
+</details>
+
+---
+
+## 📄 License
+
+本项目基于 [MIT License](LICENSE) 开源。欢迎提交 Issue 与 Pull Request！
