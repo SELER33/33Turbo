@@ -39,6 +39,8 @@ Double-clicking runs with **no console window** and automatically:
 
 ## Managing downloads and updates
 
+The extension hides the installer button on the main panel after detecting the native host or a completed installer download. Save `33Turbo.exe` in a permanent folder and run it once. To download it again, open Settings and select Download latest engine.
+
 Browser windows share a single engine per Windows user. Pause active downloads and wait for file delivery or speed tests to finish before stopping it. Open Settings to repair the connection or check for updates. Automatic updates check GitHub every six hours while the engine is online, verify the signature, and install when idle.
 
 ## Key Features
