@@ -144,6 +144,8 @@ pub(crate) async fn transfer(
         original_url: None,
         audio_url: None,
         variant_id: None,
+        sha256: None,
+        mirrors: Vec::new(),
         filename: Some(name.into()),
         save_dir: dir,
         max_threads: cfg.default_threads.clamp(1, 8),

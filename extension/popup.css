@@ -328,3 +328,14 @@ input:checked + .slider:before { transform: translateX(16px); }
   border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer;
 }
 .variant-chip:hover { background: rgba(59,130,246,0.28); }
+
+.tools,#pinNote,.more{font-size:12px;margin:6px 0;color:var(--muted)}
+.tools{display:flex;gap:4px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.tools select,.tools input{width:auto;min-width:0;padding:4px}
+.more summary,.tools label{cursor:pointer;color:#75baff}
+.more input,.more textarea,#hashResult{width:100%;margin:4px 0}
+#allToggle{background:#135b56;color:#d0fff2;border-color:#288d82}
+button:disabled{opacity:.52;cursor:default}
+.task[hidden]{display:none}
+.task-err[title]{cursor:help}
+#pinNote{padding:7px 10px;background:#18324c;border-radius:8px;color:#cee7ff}

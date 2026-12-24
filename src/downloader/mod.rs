@@ -1,3 +1,4 @@
+pub(crate) mod budget;
 mod client;
 mod dash;
 mod dual;
@@ -18,12 +19,12 @@ pub use dash::{inspect_dash_mpd, is_dash_url, run_dash_download};
 pub use hls::{inspect_hls_playlist, is_hls_url, run_hls_download};
 pub(crate) use storage::unique_target_path;
 pub use storage::{
-    apply_crash_rollback, check_disk_space, checkpoint_file_path, checkpoints_dir, delete_checkpoint_disk,
-    infer_filename_from_url, sanitize_filename, save_checkpoint_disk,
+    apply_crash_rollback, check_disk_space, checkpoint_file_path, checkpoints_dir,
+    delete_checkpoint_disk, infer_filename_from_url, sanitize_filename, save_checkpoint_disk,
 };
 pub use types::{
-    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint, SegmentState,
-    TaskStatus,
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
+    SegmentState, TaskStatus,
 };
 
 use crate::config::AppConfig;
@@ -74,13 +75,51 @@ pub async fn run_download(
         .clone()
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
     {
-        return dual::run_dual_av_download(task_id, req, audio_url, cfg, snapshot_lock, ctrl_rx).await;
+        return dual::run_dual_av_download(task_id, req, audio_url, cfg, snapshot_lock, ctrl_rx)
+            .await;
     }
     if is_dash_url(&req.url) {
         return run_dash_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
     }
     if is_hls_url(&req.url) {
         return run_hls_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
+    }
+    if !req.mirrors.is_empty() && resume_from.is_none() {
+        let mut sources = vec![req.url.clone()];
+        for url in &req.mirrors {
+            if !sources.contains(url) {
+                sources.push(url.clone());
+            }
+        }
+        let mut last = String::from("没有可用的下载地址");
+        for url in crate::mirrors::rank(&cfg, sources).await? {
+            if *ctrl_rx.borrow() != ControlSignal::Run {
+                return run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, None).await;
+            }
+            let mut next = req.clone();
+            next.url = url;
+            next.mirrors.clear();
+            {
+                let mut snap = lock_or_recover(&snapshot_lock);
+                snap.status = TaskStatus::Running;
+                snap.error = None;
+                snap.downloaded = 0;
+            }
+            match run_http_download(
+                task_id.clone(),
+                next,
+                cfg.clone(),
+                snapshot_lock.clone(),
+                ctrl_rx.clone(),
+                None,
+            )
+            .await
+            {
+                Err(e) if !lock_or_recover(&snapshot_lock).resumable => last = e,
+                result => return result,
+            }
+        }
+        return Err(last);
     }
     run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from).await
 }
@@ -95,17 +134,13 @@ pub(super) async fn run_http_download(
 ) -> Result<DownloadOutcome, String> {
     let mut active_client = build_http_client(&cfg)?;
     let download_started_at = Instant::now();
-    let max_threads = req.max_threads.clamp(1, 64);
+    let max_threads = req.max_threads.clamp(1, budget::limit());
     let ua = req
         .user_agent
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| cfg.default_user_agent.clone());
-    let limiter = Arc::new(SpeedLimiter::new(if req.speed_limit_bps > 0 {
-        req.speed_limit_bps
-    } else {
-        cfg.speed_limit_bps
-    }));
+    let limiter = Arc::new(SpeedLimiter::new(req.speed_limit_bps, cfg.speed_limit_bps));
 
     let original_url = req
         .original_url
@@ -147,8 +182,9 @@ pub(super) async fn run_http_download(
             });
         }
         let exp = parse_presigned_url_expiry(&cp.effective_url);
-        let use_ho = should_use_browser_handover(cp.browser_handover, cp.handover_max_bytes, cp.total_size)
-            && cp.final_path.to_string_lossy().contains(".turbodl-staging");
+        let use_ho =
+            should_use_browser_handover(cp.browser_handover, cp.handover_max_bytes, cp.total_size)
+                && cp.final_path.to_string_lossy().contains(".turbodl-staging");
         let st = SharedTask {
             original_url,
             effective_url: cp.effective_url,
@@ -275,6 +311,7 @@ pub(super) async fn run_http_download(
             return None;
         }
         Some(ResumeCheckpoint {
+            sha256: req.sha256.clone(),
             task_id: task_id.clone(),
             url: req.url.clone(),
             original_url: req.original_url.clone(),
@@ -316,7 +353,8 @@ pub(super) async fn run_http_download(
         }
         if ctrl == ControlSignal::Pause {
             let wait_start = Instant::now();
-            while lock_or_recover(&shared).active_workers > 0 && wait_start.elapsed() < Duration::from_secs(3)
+            while lock_or_recover(&shared).active_workers > 0
+                && wait_start.elapsed() < Duration::from_secs(3)
             {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
@@ -345,6 +383,7 @@ pub(super) async fn run_http_download(
             return match cp_opt {
                 Some(cp) => Ok(DownloadOutcome::Paused(cp)),
                 None => Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                    sha256: req.sha256.clone(),
                     task_id: task_id.clone(),
                     url: req.url.clone(),
                     original_url: req.original_url.clone(),
@@ -448,6 +487,10 @@ pub(super) async fn run_http_download(
                 }
                 snap.total_size = st.total_size;
                 snap.downloaded = st.downloaded;
+                snap.retry_seconds = st
+                    .retry_until
+                    .filter(|t| *t > now)
+                    .map_or(0, |t| t.duration_since(now).as_secs() + 1);
                 snap.speed_bps = current_speed;
                 snap.active_threads = st.active_workers;
                 snap.supports_range = st.supports_range;
@@ -464,8 +507,8 @@ pub(super) async fn run_http_download(
                     let sync_result = st.file.take().map(|f| f.sync_data()).transpose();
                     if let Err(e) = sync_result {
                         Some(Err(format!("磁盘写入失败，保留断点: {e}")))
-                    } else if let (Some(tmp), Some(fin)) = (temp_path, final_path) {
-                        Some(finalize_file(&tmp, &fin))
+                    } else if let (Some(_tmp), Some(fin)) = (temp_path, final_path) {
+                        Some(Ok(fin))
                     } else {
                         Some(Err("未能创建目标文件".to_string()))
                     }
@@ -492,8 +535,10 @@ pub(super) async fn run_http_download(
             } else {
                 // A sustained drop with several connections can signal a server-side bandwidth cap.
                 // Let existing ranges finish, but stop adding connections during recovery.
-                if st.throttled_until.is_none() && st.active_workers >= 3
-                    && req.speed_limit_bps == 0 && speed_samples.len() >= 20
+                if st.throttled_until.is_none()
+                    && st.active_workers >= 3
+                    && req.speed_limit_bps == 0
+                    && speed_samples.len() >= 20
                 {
                     let recent: u64 = speed_samples.iter().take(10).sum();
                     let prior: u64 = speed_samples.iter().skip(10).take(10).sum();
@@ -512,7 +557,11 @@ pub(super) async fn run_http_download(
                     };
                 }
                 let cooling = st.retry_until.is_some_and(|t| now < t);
-                let max_threads = if cooling { 0 } else { st.dynamic_limit };
+                let max_threads = if cooling {
+                    0
+                } else {
+                    st.dynamic_limit.min(budget::share())
+                };
                 // Only schedule extra/recovery workers after initial metadata (file + total_size or retry of seg 0) is ready.
                 let has_metadata = st.file.is_some();
 
@@ -535,19 +584,29 @@ pub(super) async fn run_http_download(
                 } else {
                     // 1) Priority 1: Resume any errored segment with undone > 0 (respecting exponential backoff & retry cap)
                     let mut idx = 0;
-                    while idx < st.segments.len() && st.active_workers + to_spawn.len() < max_threads {
-                        let retry_ready = st.segments[idx].next_retry_at.map(|t| now >= t).unwrap_or(true);
+                    while idx < st.segments.len()
+                        && st.active_workers + to_spawn.len() < max_threads
+                    {
+                        let retry_ready = st.segments[idx]
+                            .next_retry_at
+                            .map(|t| now >= t)
+                            .unwrap_or(true);
                         if st.segments[idx].state == SegmentState::Error
                             && st.segment_undone(idx) > 0
                             && st.segments[idx].fail_count < MAX_SEGMENT_RETRIES
                             && retry_ready
                         {
                             if st.segments[idx].done == 0 {
-                                let is_first = st.segments[idx].start == 0 && st.total_size.is_none();
+                                let is_first =
+                                    st.segments[idx].start == 0 && st.total_size.is_none();
                                 st.segments[idx].generation += 1;
                                 st.segments[idx].state = SegmentState::Pending;
                                 st.segments[idx].next_retry_at = None;
-                                to_spawn.push((st.segments[idx].id, st.segments[idx].generation, is_first));
+                                to_spawn.push((
+                                    st.segments[idx].id,
+                                    st.segments[idx].generation,
+                                    is_first,
+                                ));
                             } else {
                                 // Freeze downloaded prefix as Finished and spawn a fresh segment at exact resume offset.
                                 let resume_start = st.segments[idx].start + st.segments[idx].done;
@@ -588,7 +647,8 @@ pub(super) async fn run_http_download(
                         ));
                     }
 
-                    let cooled_from_split_err = st.split_cooldown_until.map(|t| now >= t).unwrap_or(true);
+                    let cooled_from_split_err =
+                        st.split_cooldown_until.map(|t| now >= t).unwrap_or(true);
                     let pace_ok = last_split_spawn_at
                         .map(|t| now.duration_since(t) >= Duration::from_millis(100))
                         .unwrap_or(true);
@@ -604,7 +664,9 @@ pub(super) async fn run_http_download(
                         let connecting = st
                             .segments
                             .iter()
-                            .filter(|s| matches!(s.state, SegmentState::Pending | SegmentState::Connecting))
+                            .filter(|s| {
+                                matches!(s.state, SegmentState::Pending | SegmentState::Connecting)
+                            })
                             .count();
                         let downloading = st
                             .segments
@@ -615,13 +677,16 @@ pub(super) async fn run_http_download(
                         // If URL is a short-lived pre-signed link (<= 15 min remaining), ramp up smoothly before it expires!
                         let eager_ramp = st
                             .url_expires_at
-                            .map(|exp| exp.saturating_duration_since(now) <= Duration::from_secs(900))
+                            .map(|exp| {
+                                exp.saturating_duration_since(now) <= Duration::from_secs(900)
+                            })
                             .unwrap_or(false);
 
                         // Limit concurrent in-flight TLS handshakes to <= 4 to prevent Cloudflare R2 / CDN handshake resets!
-                        let should_ramp = (eager_ramp || downloading <= 1 || current_speed < speed_limit_low)
-                            && connecting < 4
-                            && connecting <= downloading.max(2);
+                        let should_ramp =
+                            (eager_ramp || downloading <= 1 || current_speed < speed_limit_low)
+                                && connecting < 4
+                                && connecting <= downloading.max(2);
 
                         if should_ramp {
                             let mut best: Option<(usize, u64)> = None;
@@ -643,10 +708,13 @@ pub(super) async fn run_http_download(
 
                             if let Some((best_idx, undone)) = best {
                                 let end = st.segment_end(best_idx);
-                                let steal =
-                                    ((undone as f64) * 0.4).round().clamp(1.0, (undone - 1) as f64) as u64;
+                                let steal = ((undone as f64) * 0.4)
+                                    .round()
+                                    .clamp(1.0, (undone - 1) as f64)
+                                    as u64;
                                 let split_start = end + 1 - steal;
-                                let seg_pos = st.segments[best_idx].start + st.segments[best_idx].done;
+                                let seg_pos =
+                                    st.segments[best_idx].start + st.segments[best_idx].done;
                                 if split_start > seg_pos && split_start <= end {
                                     let new_id = st.next_segment_id;
                                     st.next_segment_id += 1;
@@ -674,6 +742,32 @@ pub(super) async fn run_http_download(
         };
 
         if let Some(res) = outcome {
+            let res = if let Ok(fin) = res {
+                let tmp = lock_or_recover(&shared)
+                    .temp_path
+                    .clone()
+                    .ok_or("缺少临时文件")?;
+                if let Some(expected) = &req.sha256 {
+                    let path = tmp.clone();
+                    let actual = tokio::task::spawn_blocking(move || media::file_hash(&path))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                    if !expected.eq_ignore_ascii_case(&actual) {
+                        delete_checkpoint_disk(&task_id);
+                        fs::rename(
+                            &tmp,
+                            tmp.with_extension(format!("{}.invalid", uuid::Uuid::new_v4())),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        lock_or_recover(&snapshot_lock).resumable = false;
+                        return Err("SHA-256 不匹配，文件已隔离".into());
+                    }
+                }
+                finalize_file(&tmp, &fin)
+            } else {
+                res
+            };
             match res {
                 Ok(final_path) => {
                     delete_checkpoint_disk(&task_id);
@@ -702,7 +796,8 @@ pub(super) async fn run_http_download(
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
                     snap.finished_at = Some(finished_ts);
-                    snap.avg_speed_bps = Some(((st.downloaded as f64) / elapsed_secs).round() as u64);
+                    snap.avg_speed_bps =
+                        Some(((st.downloaded as f64) / elapsed_secs).round() as u64);
                     snap.file_exists = Some(!used_handover);
                     snap.protocol = st.negotiated_protocol.clone();
                     snap.segments = st.to_segment_views();
@@ -743,9 +838,11 @@ pub(super) async fn run_http_download(
                     snap.resumable = saved_cp.is_some();
                     snap.error = Some(if expired_flag {
                         if saved_cp.is_some() {
-                            "限时签名链接已过期（已保留断点缓存，可点「换链续传」继续下载）".to_string()
+                            "限时签名链接已过期（已保留断点缓存，可点「换链续传」继续下载）"
+                                .to_string()
                         } else {
-                            "该临时签名链接已过期（HTTP 403），请点击「来源页」重新下载获取新链接".to_string()
+                            "该临时签名链接已过期（HTTP 403），请点击「来源页」重新下载获取新链接"
+                                .to_string()
                         }
                     } else if saved_cp.is_some() {
                         format!("{}（已保留断点缓存，可点「继续」或「换链续传」）", e)

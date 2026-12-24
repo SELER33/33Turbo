@@ -96,7 +96,8 @@ fn build_http_client_inner(
     follow_redirects: bool,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
-        .pool_max_idle_per_host(256)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)
         .redirect(if follow_redirects {
             reqwest::redirect::Policy::limited(10)
@@ -282,6 +283,7 @@ pub(super) async fn fetch_media_bytes_safe(
     label: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
     let using_proxy = resolve_proxy_url(cfg).is_some();
+    let _slot = super::budget::permit().await;
     let attempt = |c: Client| {
         let m_url = manifest_url.to_string();
         let t_url = target_url.to_string();

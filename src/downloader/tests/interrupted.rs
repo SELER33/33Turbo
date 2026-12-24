@@ -74,6 +74,8 @@ async fn interrupted_transfer_resumes_with_range_and_exact_bytes() {
         original_url: None,
         audio_url: None,
         variant_id: None,
+        sha256: None,
+        mirrors: Vec::new(),
         filename: Some("data.bin".into()),
         save_dir: dir.clone(),
         max_threads: 1,

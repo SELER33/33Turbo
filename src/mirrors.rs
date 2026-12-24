@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<String>, String> {
+pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<String>, String> {
     if urls.len() < 2 {
         return Ok(urls);
     }
@@ -17,6 +17,7 @@ async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<String>, String>
     for url in urls {
         let c = client.clone();
         probes.push(async move {
+            let _slot = downloader::budget::permit().await;
             let t = Instant::now();
             let sample = tokio::time::timeout(Duration::from_secs(4), async {
                 let mut r = c.get(&url).header("Range", "bytes=0-65535").send().await.ok()?;

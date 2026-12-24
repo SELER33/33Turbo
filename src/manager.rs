@@ -2,9 +2,9 @@ use crate::config::AppConfig;
 use crate::downloader::media;
 use crate::downloader::{
     apply_crash_rollback, checkpoint_file_path, checkpoints_dir, delete_checkpoint_disk,
-    is_presigned_url_expired, probe_replacement_url, run_download, sanitize_filename, save_checkpoint_disk,
-    unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
-    TaskStatus,
+    is_presigned_url_expired, probe_replacement_url, run_download, sanitize_filename,
+    save_checkpoint_disk, unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest,
+    ProgressSnapshot, ResumeCheckpoint, TaskStatus,
 };
 use crate::security::{
     constant_time_eq, generate_random_hex_token, is_dangerous_executable_path, lock_or_recover,
@@ -98,13 +98,20 @@ impl DownloadManager {
     }
 
     #[cfg(test)]
-    pub fn insert_mock_handover_for_test(&self, id: &str, staged_path: PathBuf, filename: &str) -> String {
+    pub fn insert_mock_handover_for_test(
+        &self,
+        id: &str,
+        staged_path: PathBuf,
+        filename: &str,
+    ) -> String {
         let tok = generate_random_hex_token();
         let req = DownloadRequest {
             url: "http://127.0.0.1/mock".to_string(),
             original_url: None,
             audio_url: None,
             variant_id: None,
+            sha256: None,
+            mirrors: Vec::new(),
             filename: Some(filename.to_string()),
             save_dir: staged_path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             max_threads: 1,
@@ -164,7 +171,10 @@ impl DownloadManager {
         for mut snap in list.into_iter().take(MAX_HISTORY_ENTRIES) {
             if matches!(
                 snap.status,
-                TaskStatus::Running | TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Handover
+                TaskStatus::Running
+                    | TaskStatus::Queued
+                    | TaskStatus::Paused
+                    | TaskStatus::Handover
             ) {
                 continue;
             }
@@ -175,7 +185,8 @@ impl DownloadManager {
             snap.staging_path = None;
             snap.resumable = false;
             if snap.status == TaskStatus::Finished {
-                snap.file_exists = Some(!snap.save_path.is_empty() && Path::new(&snap.save_path).is_file());
+                snap.file_exists =
+                    Some(!snap.save_path.is_empty() && Path::new(&snap.save_path).is_file());
             }
             let (ctrl_tx, _) = watch::channel(ControlSignal::Cancel);
             let req = DownloadRequest {
@@ -183,6 +194,8 @@ impl DownloadManager {
                 original_url: None,
                 audio_url: None,
                 variant_id: None,
+                sha256: snap.expected_sha256.clone(),
+                mirrors: Vec::new(),
                 filename: Some(snap.filename.clone()),
                 save_dir: PathBuf::from(&cfg.download_dir),
                 max_threads: snap.max_threads.clamp(1, 64),
@@ -263,6 +276,7 @@ impl DownloadManager {
                 && is_presigned_url_expired(&cp.effective_url);
 
             let snap = ProgressSnapshot {
+                expected_sha256: cp.sha256.clone(),
                 id: cp.task_id.clone(),
                 url: cp.url.clone(),
                 effective_url: cp.effective_url.clone(),
@@ -272,6 +286,7 @@ impl DownloadManager {
                 total_size: cp.total_size,
                 downloaded: cp.downloaded,
                 speed_bps: 0,
+                retry_seconds: 0,
                 active_threads: 0,
                 max_threads: cp.max_threads.clamp(1, 64),
                 supports_range: cp.supports_range,
@@ -299,6 +314,8 @@ impl DownloadManager {
                 original_url: cp.original_url.clone(),
                 audio_url: None,
                 variant_id: None,
+                sha256: cp.sha256.clone(),
+                mirrors: Vec::new(),
                 filename: Some(cp.filename.clone()),
                 save_dir: cp.save_dir.clone(),
                 max_threads: cp.max_threads.clamp(1, 64),
@@ -385,7 +402,9 @@ impl DownloadManager {
             ids.push(snap.id);
         }
         self.schedule_next();
-        ids.into_iter().filter_map(|id| self.get_task(&id)).collect()
+        ids.into_iter()
+            .filter_map(|id| self.get_task(&id))
+            .collect()
     }
 
     fn enqueue_task_inner(&self, mut req: DownloadRequest) -> (ProgressSnapshot, bool) {
@@ -397,6 +416,28 @@ impl DownloadManager {
             req.max_threads = cfg.default_threads;
         }
         req.max_threads = req.max_threads.clamp(1, 64);
+        if cfg.classify && req.save_dir == PathBuf::from(&cfg.download_dir) {
+            let guessed = crate::downloader::infer_filename_from_url(&req.url);
+            let name = req.filename.as_deref().unwrap_or(&guessed);
+            let ext = Path::new(name)
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let category = match ext.as_str() {
+                "mp4" | "mkv" | "mpd" | "m3u8" | "webm" | "mov" => "视频",
+                "mp3" | "aac" | "m4a" | "flac" | "wav" => "音频",
+                "jpg" | "jpeg" | "webp" | "png" | "avif" => "图片",
+                "pdf" | "doc" | "docx" | "xlsx" | "pptx" | "txt" | "epub" => "文档",
+                "zip" | "rar" | "7z" | "gz" => "压缩包",
+                _ => "其他",
+            };
+            let child = req.save_dir.join(category);
+            if crate::security::validate_task_save_dir(&child, &req.save_dir).is_ok() {
+                req.save_dir = child;
+                req.browser_handover = false;
+            }
+        }
 
         let id = uuid::Uuid::new_v4().to_string();
         let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new(id.clone(), &req)));
@@ -410,6 +451,8 @@ impl DownloadManager {
                 e.req.url == req.url
                     && e.req.audio_url == req.audio_url
                     && e.req.variant_id == req.variant_id
+                    && e.req.sha256 == req.sha256
+                    && e.req.mirrors == req.mirrors
                     && e.req.filename == req.filename
                     && e.req.save_dir == req.save_dir
                     && e.req.cookie == req.cookie
@@ -454,7 +497,8 @@ impl DownloadManager {
                 let next_id = map
                     .iter()
                     .filter(|(_, e)| {
-                        !e.running_spawned && lock_or_recover(&e.snapshot).status == TaskStatus::Queued
+                        !e.running_spawned
+                            && lock_or_recover(&e.snapshot).status == TaskStatus::Queued
                     })
                     .min_by_key(|(_, e)| e.queued_order)
                     .map(|(id, _)| id.clone());
@@ -488,6 +532,25 @@ impl DownloadManager {
         for (id, req, cfg_i, snapshot, ctrl_rx, cp) in to_launch {
             self.spawn_task_runner(id, req, cfg_i, snapshot, ctrl_rx, cp);
         }
+    }
+
+    pub fn prioritize(&self, id: &str) -> bool {
+        let mut map = lock_or_recover(&self.tasks);
+        if !map
+            .get(id)
+            .is_some_and(|e| lock_or_recover(&e.snapshot).status == TaskStatus::Queued)
+        {
+            return false;
+        }
+        let mut pending: Vec<_> = map
+            .iter_mut()
+            .filter(|(_, e)| lock_or_recover(&e.snapshot).status == TaskStatus::Queued)
+            .collect();
+        pending.sort_by_key(|(k, e)| (k.as_str() != id, e.queued_order));
+        for (_, e) in pending {
+            e.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
+        }
+        true
     }
 
     /// Force-start a queued task immediately, bypassing `max_concurrent_tasks`.
@@ -535,6 +598,7 @@ impl DownloadManager {
         let mgr = self.clone();
         let task_id_for_cb = id.clone();
         tokio::spawn(async move {
+            let _transfer = crate::downloader::budget::Transfer::begin();
             let media_task = media::is_media(&req);
             let res = match if media_task {
                 media::save(&id, &req)
@@ -712,9 +776,13 @@ impl DownloadManager {
                 // Keep the checkpoint & .turbodl intact so user can click「换链续传」!
                 let mut snap = lock_or_recover(&entry.snapshot);
                 snap.url_expired = true;
-                snap.error =
-                    Some("该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载".to_string());
-                return Err("原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string());
+                snap.error = Some(
+                    "该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载"
+                        .to_string(),
+                );
+                return Err(
+                    "原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string(),
+                );
             }
             entry.running_spawned = false;
             entry.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
@@ -752,16 +820,20 @@ impl DownloadManager {
             if let Some(e) = map.get_mut(id) {
                 if media::is_media(&e.req) {
                     let mut s = lock_or_recover(&e.snapshot);
-                    if e.running_spawned || !matches!(s.status, TaskStatus::Paused | TaskStatus::Failed) {
+                    if e.running_spawned
+                        || !matches!(s.status, TaskStatus::Paused | TaskStatus::Failed)
+                    {
                         return Err("请先暂停媒体任务".into());
                     }
-                    if crate::downloader::is_hls_url(&trimmed) != crate::downloader::is_hls_url(&e.req.url)
+                    if crate::downloader::is_hls_url(&trimmed)
+                        != crate::downloader::is_hls_url(&e.req.url)
                         || crate::downloader::is_dash_url(&trimmed)
                             != crate::downloader::is_dash_url(&e.req.url)
                     {
                         return Err("清单类型不一致".into());
                     }
-                    if e.req.audio_url.is_some() && media::clean_url(&e.req.url) != media::clean_url(&trimmed)
+                    if e.req.audio_url.is_some()
+                        && media::clean_url(&e.req.url) != media::clean_url(&trimmed)
                     {
                         return Err("双轨换链须匹配原视频".into());
                     }
@@ -881,7 +953,14 @@ impl DownloadManager {
             (entry.req.clone(), entry.snapshot.clone(), cp, new_rx)
         };
 
-        self.spawn_task_runner(id.to_string(), req, cfg, snapshot.clone(), ctrl_rx, Some(cp));
+        self.spawn_task_runner(
+            id.to_string(),
+            req,
+            cfg,
+            snapshot.clone(),
+            ctrl_rx,
+            Some(cp),
+        );
         let out = lock_or_recover(&snapshot).clone();
         Ok(out)
     }
@@ -910,13 +989,18 @@ impl DownloadManager {
         }
 
         let mut snap = lock_or_recover(&entry.snapshot);
-        let staging = snap
-            .staging_path
-            .as_ref()
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "该任务没有待回传的暂存文件".to_string()))?;
+        let staging = snap.staging_path.as_ref().ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "该任务没有待回传的暂存文件".to_string(),
+            )
+        })?;
         let path = PathBuf::from(staging);
         if !path.is_file() {
-            return Err((StatusCode::NOT_FOUND, "暂存文件不存在或已被清理".to_string()));
+            return Err((
+                StatusCode::NOT_FOUND,
+                "暂存文件不存在或已被清理".to_string(),
+            ));
         }
         // Single-use token: consume immediately upon starting stream!
         entry.handover_token = None;
@@ -950,7 +1034,8 @@ impl DownloadManager {
                         .as_secs(),
                 );
             }
-            snap.file_exists = Some(!snap.save_path.is_empty() && Path::new(&snap.save_path).is_file());
+            snap.file_exists =
+                Some(!snap.save_path.is_empty() && Path::new(&snap.save_path).is_file());
             (staging, snap.clone())
         };
 
@@ -1022,7 +1107,11 @@ impl DownloadManager {
             .values()
             .map(|e| lock_or_recover(&e.snapshot).clone())
             .collect();
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        list.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         list
     }
 
@@ -1156,7 +1245,10 @@ impl DownloadManager {
                     let s = lock_or_recover(&entry.snapshot);
                     let keep = matches!(
                         s.status,
-                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused | TaskStatus::Handover
+                        TaskStatus::Queued
+                            | TaskStatus::Running
+                            | TaskStatus::Paused
+                            | TaskStatus::Handover
                     ) || s.resumable;
                     if !keep {
                         Some(id.clone())
@@ -1194,7 +1286,8 @@ impl DownloadManager {
             } else {
                 cmd.arg(&save_path);
             }
-            cmd.spawn().map_err(|e| format!("打开资源管理器失败: {}", e))?;
+            cmd.spawn()
+                .map_err(|e| format!("打开资源管理器失败: {}", e))?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -1328,6 +1421,8 @@ mod tests {
                 original_url: None,
                 audio_url: None,
                 variant_id: None,
+                sha256: None,
+                mirrors: Vec::new(),
                 filename: Some(format!("batch_{}.bin", i)),
                 save_dir: tmp_dir.clone(),
                 max_threads: 1,
@@ -1347,10 +1442,19 @@ mod tests {
         assert!(!created);
         assert_eq!(existing.id, snaps[3].id);
         assert_eq!(snaps.len(), 4);
-        let queued_now = snaps.iter().filter(|s| s.status == TaskStatus::Queued).count();
-        let running_now = snaps.iter().filter(|s| s.status == TaskStatus::Running).count();
+        let queued_now = snaps
+            .iter()
+            .filter(|s| s.status == TaskStatus::Queued)
+            .count();
+        let running_now = snaps
+            .iter()
+            .filter(|s| s.status == TaskStatus::Running)
+            .count();
         assert_eq!(running_now, 2, "at most 2 tasks should start immediately");
-        assert_eq!(queued_now, 2, "remaining 2 tasks should wait in Queued state");
+        assert_eq!(
+            queued_now, 2,
+            "remaining 2 tasks should wait in Queued state"
+        );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -1361,7 +1465,9 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "batch queued tasks timed out: {:?}",
-                list.iter().map(|t| (&t.filename, t.status)).collect::<Vec<_>>()
+                list.iter()
+                    .map(|t| (&t.filename, t.status))
+                    .collect::<Vec<_>>()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

@@ -192,3 +192,18 @@ test('CDN selection ignores unrelated hosts and falls back when all probes fail'
   assert.deepEqual(seen,[main,good]);
   assert.equal(await choose(main,['https://bad.bilivideo.cn/v']),main);
 });
+
+test('Friendly hints and technical details never disclose URL parameters',()=>{
+ const {ctx}=popup(false);
+ assert.match(ctx.friendlyError('HTTP 429'),/限制/);
+ assert.match(ctx.friendlyError('HTTP 403'),/原网页/);
+ assert(!ctx.diagnostic('HTTP 403 https://example.com/?key=PRIVATE').includes('PRIVATE'));
+ assert.doesNotMatch(read('extension/popup.js'),/addEventListener\("keydown"/);
+ assert(!JSON.parse(read('extension/manifest.json')).side_panel);
+});
+test('Unconfirmed probe removal cannot silently restart a second transfer',async()=>{
+ const w=worker({status:'failed'});
+ w.ctx.removeProbe=async()=>false;
+ w.ctx.recoverProbe=async()=>w.log.push('recover');
+ await w.run();assert.deepEqual(w.log.slice(-1),['recover']);assert(!w.log.includes('resume'));
+});

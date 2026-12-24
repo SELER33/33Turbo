@@ -224,3 +224,37 @@ test('simultaneous cold starts elect one engine and allow idle shutdown',async t
  assert.equal(result.status,200);
  await until(()=>owner.exitCode===0);
 });
+
+test('Verified mirrors deliver exact bytes and reject corrupted files before completion',async t=>{
+ const f=await fixture(t), bytes=Buffer.alloc(131072,77),sha256=crypto.createHash('sha256').update(bytes).digest('hex');
+ const req={url:f.url+'/bad',mirrors:[f.url+'/good'],sha256,filename:'verified.bin'};
+ await assert.rejects(f.api('tasks',{...req,cookie:'secret'}),/400/);
+ await assert.rejects(f.api('tasks',{...req,sha256:null}),/400/);
+ const {id}=await f.api('tasks',req);
+ await until(async()=> (await f.api('tasks/'+id)).status==='finished');
+ assert.deepEqual(fs.readFileSync(path.join(f.out,req.filename)),bytes);
+ assert.equal((await f.api('tasks/'+id+'/hash',{},'POST')).sha256,sha256);
+ const bad=await f.api('tasks',{url:f.url+'/good',filename:'wrong.bin',sha256:'0'.repeat(64)});
+ await until(async()=> (await f.api('tasks/'+bad.id)).status==='failed');
+ assert(!fs.existsSync(path.join(f.out,'wrong.bin')));
+ await delay(250);await f.stop();await f.start();
+ assert.equal((await f.api('tasks/'+bad.id)).expected_sha256,'0'.repeat(64));
+ assert(fs.readdirSync(f.out).some(n=>n.endsWith('.invalid')));
+});
+test('Real native host frames reach the shared test service',async t=>{
+ const f=await fixture(t),p=f.startProc(['--native-host']);
+ const msg=Buffer.from(JSON.stringify({action:'status',port:f.port})),len=Buffer.alloc(4);len.writeUInt32LE(msg.length);
+ const data=[];p.stdout.on('data',b=>data.push(b));p.stdin.end(Buffer.concat([len,msg]));
+ await once(p,'exit');const reply=JSON.parse(Buffer.concat(data).subarray(4));
+ assert(reply.running&&reply.port===f.port&&reply.token);
+});
+
+test('Classified downloads land in a local folder and share the reported memory budget',async t=>{
+ const f=await fixture(t), config=await f.api('config');
+ const limit=(await f.api('health')).connection_budget;
+ assert(limit>=4&&limit<=64);
+ await f.api('config',{...config,classify:true});
+ const {id}=await f.api('tasks',{url:f.url+'/file.zip',filename:'sample.zip',browser_handover:true});
+ await until(async()=> (await f.api('tasks/'+id)).status==='finished');
+ assert.deepEqual(fs.readFileSync(path.join(f.out,'压缩包','sample.zip')),Buffer.alloc(131072,77));
+});

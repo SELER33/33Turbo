@@ -51,6 +51,9 @@ pub struct CreateTaskPayload {
     pub original_url: Option<String>,
     pub audio_url: Option<String>,
     pub variant_id: Option<String>,
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub threads: Option<usize>,
@@ -105,6 +108,7 @@ pub struct HandoverCompletePayload {
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
+    connection_budget: usize,
     ok: bool,
     version: &'static str,
     engine: &'static str,
@@ -130,7 +134,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/speedtest/stop", post(speedtest_stop_handler))
         .route("/api/hls/inspect", post(hls_inspect_handler))
         .route("/api/dash/inspect", post(dash_inspect_handler))
-        .route("/api/tasks", get(list_tasks_handler).post(create_task_handler))
+        .route(
+            "/api/tasks",
+            get(list_tasks_handler).post(create_task_handler),
+        )
         .route("/api/tasks/batch", post(create_tasks_batch_handler))
         .route("/api/tasks/clear", post(clear_inactive_handler))
         .route(
@@ -143,11 +150,30 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/tasks/:id/replace-url", post(replace_url_handler))
         .route("/api/tasks/:id/cancel", post(cancel_task_handler))
         .route("/api/tasks/:id/retry", post(retry_task_handler))
+        .route(
+            "/api/tasks/:id/priority",
+            post(
+                |State(st): State<ServerState>, Path(id): Path<String>| async move {
+                    if st.manager.prioritize(&id) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CONFLICT
+                    }
+                },
+            ),
+        )
+        .route("/api/tasks/:id/hash", post(hash_task))
         .route("/api/tasks/:id/open-folder", post(open_folder_handler))
         .route("/api/tasks/:id/open-file", post(open_file_handler))
         .route("/api/tasks/:id/file", get(stream_staged_file_handler))
-        .route("/api/tasks/:id/handover-complete", post(handover_complete_handler))
-        .route("/api/tasks/:id/handover-fallback", post(handover_fallback_handler))
+        .route(
+            "/api/tasks/:id/handover-complete",
+            post(handover_complete_handler),
+        )
+        .route(
+            "/api/tasks/:id/handover-fallback",
+            post(handover_fallback_handler),
+        )
         .route(
             "/api/config",
             get(get_config_handler).post(update_config_handler),
@@ -168,10 +194,14 @@ pub async fn run_server(
     let _ = SESSION_SHUTDOWN_TX.set(shutdown_tx.clone());
     spawn_windows_shutdown_listener(manager.clone());
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-        .await.map_err(|e| format!("Cannot bind 127.0.0.1:{port}: {e}"))?;
+        .await
+        .map_err(|e| format!("Cannot bind 127.0.0.1:{port}: {e}"))?;
     crate::security::write_session_token(&session_token).map_err(|e| e.to_string())?;
-    std::fs::write(crate::security::session_token_path().with_file_name("engine.port"), port.to_string())
-        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        crate::security::session_token_path().with_file_name("engine.port"),
+        port.to_string(),
+    )
+    .map_err(|e| e.to_string())?;
     let state = ServerState {
         manager,
         speedtest: SpeedTestManager::new(),
@@ -245,9 +275,8 @@ async fn security_middleware(
     // 3. Enforce per-session Bearer Token on every API route
     // (Single-use browser handover stream `/api/tasks/:id/file` validates its own one-time `?token=` inside the handler.)
     let path = req.uri().path();
-    let is_handover_file_stream = req.method() == Method::GET
-        && path.starts_with("/api/tasks/")
-        && path.ends_with("/file");
+    let is_handover_file_stream =
+        req.method() == Method::GET && path.starts_with("/api/tasks/") && path.ends_with("/file");
 
     if !is_handover_file_stream {
         let auth_ok = req
@@ -271,16 +300,17 @@ async fn security_middleware(
         }
     }
 
-    let mut resp = if req.method() == Method::GET || matches!(path, "/api/update/idle" | "/api/shutdown") {
-        next.run(req).await
-    } else {
-        let gate = UPDATE_GATE.read().await;
-        if *gate {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        } else {
+    let mut resp =
+        if req.method() == Method::GET || matches!(path, "/api/update/idle" | "/api/shutdown") {
             next.run(req).await
-        }
-    };
+        } else {
+            let gate = UPDATE_GATE.read().await;
+            if *gate {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                next.run(req).await
+            }
+        };
     apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
     resp
 }
@@ -308,6 +338,7 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
 async fn health_handler(State(st): State<ServerState>) -> Json<HealthResponse> {
     let cfg = st.manager.get_config();
     Json(HealthResponse {
+        connection_budget: crate::downloader::budget::limit(),
         ok: true,
         version: env!("CARGO_PKG_VERSION"),
         engine: "turbo-dl",
@@ -324,9 +355,12 @@ async fn update_status() -> String {
 
 fn busy(st: &ServerState) -> bool {
     use crate::downloader::TaskStatus::*;
-    st.speedtest.status().running || st.manager.list_tasks().iter().any(|t| {
-        matches!(t.status, Running | Queued | Handover)
-    })
+    st.speedtest.status().running
+        || st
+            .manager
+            .list_tasks()
+            .iter()
+            .any(|t| matches!(t.status, Running | Queued | Handover))
 }
 
 async fn update_handler(State(st): State<ServerState>, Path(target): Path<String>) -> Response {
@@ -415,11 +449,44 @@ async fn create_task_handler(
         None => configured_dir,
     };
 
+    if payload.sha256.is_some() || !payload.mirrors.is_empty() {
+        let valid = payload
+            .sha256
+            .as_ref()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid
+            || payload.mirrors.len() > 8
+            || payload.cookie.is_some()
+            || payload.referer.is_some()
+            || payload.extra_headers.is_some()
+            || payload.audio_url.is_some()
+            || payload.original_url.is_some()
+            || std::iter::once(&url).chain(&payload.mirrors).any(|s| {
+                crate::downloader::is_hls_url(s)
+                    || crate::downloader::is_dash_url(s)
+                    || !url::Url::parse(s).is_ok_and(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                    })
+            })
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    error: "仅支持普通文件，请输入正确的 SHA-256 和最多 8 个备用地址".into(),
+                }),
+            )
+                .into_response();
+        }
+    }
     let req = DownloadRequest {
         url,
         original_url: payload.original_url.filter(|s| !s.trim().is_empty()),
         audio_url: payload.audio_url.filter(|s| !s.trim().is_empty()),
         variant_id: payload.variant_id.filter(|s| !s.trim().is_empty()),
+        sha256: payload.sha256,
+        mirrors: payload.mirrors,
         filename: payload.filename.filter(|s| !s.trim().is_empty()),
         save_dir,
         max_threads: payload.threads.unwrap_or(cfg.default_threads).clamp(1, 64),
@@ -435,7 +502,11 @@ async fn create_task_handler(
     };
 
     let (snapshot, created) = st.manager.add_task(req);
-    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
     (status, Json(snapshot)).into_response()
 }
 
@@ -485,6 +556,8 @@ async fn create_tasks_batch_handler(
                 original_url: None,
                 audio_url: None,
                 variant_id: None,
+                sha256: None,
+                mirrors: Vec::new(),
                 filename: None,
                 save_dir: save_dir.clone(),
                 max_threads: threads,
@@ -521,10 +594,7 @@ async fn create_tasks_batch_handler(
         .into_response()
 }
 
-async fn start_task_now_handler(
-    State(st): State<ServerState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn start_task_now_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
     match st.manager.start_task_now(&id) {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
@@ -592,6 +662,23 @@ async fn delete_task_handler(State(st): State<ServerState>, Path(id): Path<Strin
     }
 }
 
+async fn hash_task(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    let Some(t) = st.manager.get_task(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if t.status != crate::downloader::TaskStatus::Finished {
+        return StatusCode::CONFLICT.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        crate::downloader::media::file_hash(std::path::Path::new(&t.save_path))
+    })
+    .await
+    {
+        Ok(Ok(h)) => Json(serde_json::json!({"sha256":h})).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn open_folder_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
     match st.manager.open_folder(&id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -611,7 +698,10 @@ async fn stream_staged_file_handler(
     Path(id): Path<String>,
     Query(query): Query<HandoverQuery>,
 ) -> Response {
-    let (path, filename) = match st.manager.begin_handover_stream(&id, query.token.as_deref()) {
+    let (path, filename) = match st
+        .manager
+        .begin_handover_stream(&id, query.token.as_deref())
+    {
         Ok(v) => v,
         Err((status, e)) => {
             return (status, Json(ApiError { error: e })).into_response();
@@ -648,7 +738,13 @@ async fn stream_staged_file_handler(
     let encoded_name = percent_encode_rfc5987(&filename);
     let ascii_fallback: String = filename
         .chars()
-        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let disp = format!(
         "attachment; filename=\"{}\"; filename*=UTF-8''{}",
@@ -851,12 +947,22 @@ fn spawn_windows_shutdown_listener(manager: DownloadManager) {
                 h_instance: isize,
                 lp_param: *mut core::ffi::c_void,
             ) -> isize;
-            fn GetMessageW(lp_msg: *mut Msg, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+            fn GetMessageW(
+                lp_msg: *mut Msg,
+                h_wnd: isize,
+                w_msg_filter_min: u32,
+                w_msg_filter_max: u32,
+            ) -> i32;
             fn DispatchMessageW(lp_msg: *const Msg) -> isize;
             fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
         }
 
-        unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+        unsafe extern "system" fn wnd_proc(
+            hwnd: isize,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize {
             const WM_QUERYENDSESSION: u32 = 0x0011;
             const WM_ENDSESSION: u32 = 0x0016;
             match msg {
@@ -939,7 +1045,10 @@ mod tests {
     use crate::security::is_dangerous_executable_path;
     use std::fs;
 
-    async fn spawn_test_server(download_dir: PathBuf, token: &str) -> (SocketAddr, DownloadManager, tokio::task::JoinHandle<()>) {
+    async fn spawn_test_server(
+        download_dir: PathBuf,
+        token: &str,
+    ) -> (SocketAddr, DownloadManager, tokio::task::JoinHandle<()>) {
         let mut cfg = AppConfig::default();
         cfg.download_dir = download_dir.to_string_lossy().to_string();
         cfg.proxy_mode = "none".to_string();
@@ -970,7 +1079,11 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // 1. Missing token -> 401
-        let r1 = client.get(format!("http://{}/api/health", addr)).send().await.unwrap();
+        let r1 = client
+            .get(format!("http://{}/api/health", addr))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
 
         // 2. Wrong token -> 401
@@ -1034,7 +1147,10 @@ mod tests {
         // 3. Other Chrome extension ID MUST be 403 Forbidden
         let r_other_ext = client
             .get(format!("http://{}/api/health", addr))
-            .header(header::ORIGIN, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .header(
+                header::ORIGIN,
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
             .header(header::AUTHORIZATION, format!("Bearer {}", token))
             .send()
             .await
@@ -1044,7 +1160,10 @@ mod tests {
         // 4. DNS Rebinding spoofed Host header MUST be 403 Forbidden
         let r_rebind = client
             .get(format!("http://{}/api/health", addr))
-            .header(header::HOST, format!("attacker.rebind.example:{}", addr.port()))
+            .header(
+                header::HOST,
+                format!("attacker.rebind.example:{}", addr.port()),
+            )
             .header(header::AUTHORIZATION, format!("Bearer {}", token))
             .send()
             .await
@@ -1161,8 +1280,12 @@ mod tests {
 
         // An active browser delivery must block both staging and the final idle check.
         for target in ["1.4.0", "idle"] {
-            let result = client.post(format!("http://{addr}/api/update/{target}"))
-                .bearer_auth(token).send().await.unwrap();
+            let result = client
+                .post(format!("http://{addr}/api/update/{target}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(result.status(), StatusCode::CONFLICT);
         }
         // 1. Missing handover token -> 401
@@ -1183,16 +1306,25 @@ mod tests {
 
         // 3. Valid single-use handover token -> 200 with exact bytes
         let r_ok = client
-            .get(format!("http://{}/api/tasks/ho-1/file?token={}", addr, ho_token))
+            .get(format!(
+                "http://{}/api/tasks/ho-1/file?token={}",
+                addr, ho_token
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(r_ok.status(), StatusCode::OK);
-        assert_eq!(r_ok.bytes().await.unwrap().as_ref(), b"hello-secure-handover");
+        assert_eq!(
+            r_ok.bytes().await.unwrap().as_ref(),
+            b"hello-secure-handover"
+        );
 
         // 4. Replaying the same single-use token -> 401
         let r_replay = client
-            .get(format!("http://{}/api/tasks/ho-1/file?token={}", addr, ho_token))
+            .get(format!(
+                "http://{}/api/tasks/ho-1/file?token={}",
+                addr, ho_token
+            ))
             .send()
             .await
             .unwrap();
@@ -1204,13 +1336,27 @@ mod tests {
 
     #[test]
     fn test_dangerous_executable_detection() {
-        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\payload.exe")));
-        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\script.BAT")));
-        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\run.ps1")));
-        assert!(is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\evil.lnk")));
-        assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\archive.zip")));
-        assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\report.pdf")));
-        assert!(!is_dangerous_executable_path(std::path::Path::new("C:\\Downloads\\movie.mp4")));
+        assert!(is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\payload.exe"
+        )));
+        assert!(is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\script.BAT"
+        )));
+        assert!(is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\run.ps1"
+        )));
+        assert!(is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\evil.lnk"
+        )));
+        assert!(!is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\archive.zip"
+        )));
+        assert!(!is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\report.pdf"
+        )));
+        assert!(!is_dangerous_executable_path(std::path::Path::new(
+            "C:\\Downloads\\movie.mp4"
+        )));
     }
 
     #[tokio::test]

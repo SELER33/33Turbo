@@ -8,8 +8,8 @@ use super::storage::{
     sanitize_filename, unique_target_path, weighted_speed,
 };
 use super::types::{
-    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint, SegmentState,
-    SegmentView, SpeedLimiter, TaskStatus,
+    ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
+    SegmentState, SegmentView, SpeedLimiter, TaskStatus,
 };
 use crate::config::{resolve_proxy_url, AppConfig};
 use crate::security::{
@@ -144,7 +144,11 @@ fn parse_attribute_list(raw: &str) -> HashMap<String, String> {
     map
 }
 
-fn resolve_hls_url(manifest_anchor_url: &str, base_url: &str, relative: &str) -> Result<String, String> {
+fn resolve_hls_url(
+    manifest_anchor_url: &str,
+    base_url: &str,
+    relative: &str,
+) -> Result<String, String> {
     let trimmed = relative.trim();
     let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
@@ -175,7 +179,11 @@ fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn parse_m3u8(manifest_anchor_url: &str, base_url: &str, text: &str) -> Result<ParsedPlaylist, String> {
+fn parse_m3u8(
+    manifest_anchor_url: &str,
+    base_url: &str,
+    text: &str,
+) -> Result<ParsedPlaylist, String> {
     let clean_text = text.trim_start_matches('\u{feff}');
     if !clean_text.lines().any(|l| l.trim() == "#EXTM3U") {
         return Err("目标内容不是有效的 M3U8 清单（缺少 #EXTM3U 头）".to_string());
@@ -205,7 +213,8 @@ fn parse_m3u8(manifest_anchor_url: &str, base_url: &str, text: &str) -> Result<P
                 let Some(uri_raw) = attrs.get("URI").filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if let Ok(resolved_audio) = resolve_hls_url(manifest_anchor_url, base_url, uri_raw) {
+                if let Ok(resolved_audio) = resolve_hls_url(manifest_anchor_url, base_url, uri_raw)
+                {
                     choices.entry(group_id.clone()).or_default().push(serde_json::json!({
                         "url": resolved_audio, "label": attrs.get("NAME").or_else(|| attrs.get("LANGUAGE")).unwrap_or(group_id)
                     }));
@@ -276,7 +285,11 @@ fn parse_m3u8(manifest_anchor_url: &str, base_url: &str, text: &str) -> Result<P
                     variants.push(HlsVariant {
                         url: resolved,
                         audio_url,
-                        audio_options: attrs.get("AUDIO").and_then(|g| choices.get(g)).cloned().unwrap_or_default(),
+                        audio_options: attrs
+                            .get("AUDIO")
+                            .and_then(|g| choices.get(g))
+                            .cloned()
+                            .unwrap_or_default(),
                         bandwidth,
                         resolution,
                         codecs,
@@ -503,10 +516,18 @@ fn resolve_hls_output_name(req_filename: Option<&str>, url: &str, is_fmp4: bool)
     let lower = safe.to_ascii_lowercase();
     if lower.ends_with(".m3u8") {
         let stem = &safe[..safe.len() - 5];
-        format!("{}.{}", if stem.is_empty() { "video" } else { stem }, target_ext)
+        format!(
+            "{}.{}",
+            if stem.is_empty() { "video" } else { stem },
+            target_ext
+        )
     } else if lower.ends_with(".m3u") {
         let stem = &safe[..safe.len() - 4];
-        format!("{}.{}", if stem.is_empty() { "video" } else { stem }, target_ext)
+        format!(
+            "{}.{}",
+            if stem.is_empty() { "video" } else { stem },
+            target_ext
+        )
     } else if lower.ends_with(".mp4") || lower.ends_with(".ts") || lower.ends_with(".mkv") {
         safe
     } else {
@@ -525,7 +546,10 @@ fn summarize_hls_segment_views(states: &[SegmentState]) -> Vec<SegmentView> {
         let lo = b * n / buckets;
         let hi = ((b + 1) * n / buckets).max(lo + 1).min(n);
         let slice = &states[lo..hi];
-        let done_cnt = slice.iter().filter(|s| **s == SegmentState::Finished).count();
+        let done_cnt = slice
+            .iter()
+            .filter(|s| **s == SegmentState::Finished)
+            .count();
         let state = if done_cnt == slice.len() {
             SegmentState::Finished
         } else if slice.iter().any(|s| *s == SegmentState::Downloading) {
@@ -588,7 +612,8 @@ pub async fn run_hls_download(
                         req.cookie.as_deref(),
                         &req.extra_headers,
                     );
-                    let (a_ck, a_extra) = scope_media_credentials(&req.url, sep_audio, v_ck, &v_extra);
+                    let (a_ck, a_extra) =
+                        scope_media_credentials(&req.url, sep_audio, v_ck, &v_extra);
                     let mut video_req = req.clone();
                     video_req.url = best.url.clone();
                     video_req.audio_url = None;
@@ -627,12 +652,8 @@ pub(super) async fn run_hls_single_track(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| cfg.default_user_agent.clone());
-    let concurrency = req.max_threads.clamp(1, 16);
-    let limiter = Arc::new(SpeedLimiter::new(if req.speed_limit_bps > 0 {
-        req.speed_limit_bps
-    } else {
-        cfg.speed_limit_bps
-    }));
+    let concurrency = req.max_threads.clamp(1, 16).min(super::budget::share());
+    let limiter = Arc::new(SpeedLimiter::new(req.speed_limit_bps, cfg.speed_limit_bps));
 
     {
         let mut snap = lock_or_recover(&snapshot_lock);
@@ -723,7 +744,10 @@ pub(super) async fn run_hls_single_track(
     };
 
     if let Some(drm) = drm_method {
-        let msg = format!("该视频使用 DRM 版权加密（{}），纯解密不支持绕过 DRM 保护", drm);
+        let msg = format!(
+            "该视频使用 DRM 版权加密（{}），纯解密不支持绕过 DRM 保护",
+            drm
+        );
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Failed;
         snap.error = Some(msg.clone());
@@ -883,6 +907,11 @@ pub(super) async fn run_hls_single_track(
                     return;
                 }
                 lock_or_recover(&states_c)[seg.index] = SegmentState::Connecting;
+                let mut cancelled = ctrl_c.clone();
+                let slot = tokio::select! {
+                    slot=super::budget::permit()=>slot,
+                    _=cancelled.changed()=>return,
+                };
                 let resp_res = send_media_request_safe(
                     &c_ref,
                     using_proxy,
@@ -900,7 +929,9 @@ pub(super) async fn run_hls_single_track(
                 let raw = match resp_res {
                     Ok((resp, _)) if resp.status().is_success() => {
                         lock_or_recover(&states_c)[seg.index] = SegmentState::Downloading;
-                        match read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "HLS 分片").await {
+                        match read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "HLS 分片")
+                            .await
+                        {
                             Ok(b) => b,
                             Err(e) => {
                                 last_err = e;
@@ -908,7 +939,10 @@ pub(super) async fn run_hls_single_track(
                                 if last_err.contains("超过安全上限") {
                                     break;
                                 }
-                                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                                tokio::time::sleep(Duration::from_millis(
+                                    300 * (attempt as u64 + 1),
+                                ))
+                                .await;
                                 continue;
                             }
                         }
@@ -916,7 +950,9 @@ pub(super) async fn run_hls_single_track(
                     Ok((resp, _)) => {
                         last_err = format!("分片 #{} 返回 HTTP {}", seg.index + 1, resp.status());
                         lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
-                        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::GONE {
+                        if resp.status() == StatusCode::NOT_FOUND
+                            || resp.status() == StatusCode::GONE
+                        {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
@@ -933,7 +969,11 @@ pub(super) async fn run_hls_single_track(
                     }
                 };
 
-                limiter_c.acquire(raw.len()).await;
+                drop(slot);
+                tokio::select! {
+                    _=limiter_c.acquire(raw.len())=>{},
+                    _=cancelled.changed()=>return,
+                }
 
                 let plain = match &seg.key {
                     HlsKeyMethod::None => raw,
@@ -1056,6 +1096,7 @@ pub(super) async fn run_hls_single_track(
             snap.resumable = true;
             // Re-running this task_id will automatically skip already-saved `.seg` files in `seg_dir`!
             return Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                sha256: None,
                 task_id: task_id.clone(),
                 url: req.url.clone(),
                 original_url: req.original_url.clone(),
@@ -1133,12 +1174,14 @@ pub(super) async fn run_hls_single_track(
     let temp_out = seg_dir.join(format!("output.{}.tmp", uuid::Uuid::new_v4()));
 
     {
-        let out_file = File::create(&temp_out).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
+        let out_file =
+            File::create(&temp_out).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
         let mut copy_buf = vec![0u8; 256 * 1024];
 
         let mut append_file = |src: &Path| -> Result<(), String> {
-            let f = File::open(src).map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
+            let f =
+                File::open(src).map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
             let mut reader = BufReader::with_capacity(256 * 1024, f);
             loop {
                 let n = reader
@@ -1161,7 +1204,9 @@ pub(super) async fn run_hls_single_track(
             let sp = seg_dir.join(format!("{:06}.seg", idx));
             append_file(&sp)?;
         }
-        writer.flush().map_err(|e| format!("刷新合并文件失败: {}", e))?;
+        writer
+            .flush()
+            .map_err(|e| format!("刷新合并文件失败: {}", e))?;
     }
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
@@ -1234,7 +1279,10 @@ mod tests {
             ParsedPlaylist::Master { variants } => {
                 assert_eq!(variants.len(), 2);
                 // Highest bandwidth sorted first!
-                assert_eq!(variants[0].url, "https://cdn.example.com/v/1080p/index.m3u8");
+                assert_eq!(
+                    variants[0].url,
+                    "https://cdn.example.com/v/1080p/index.m3u8"
+                );
                 assert_eq!(variants[0].resolution.as_deref(), Some("1920x1080"));
             }
             _ => panic!("expected Master playlist"),
@@ -1379,6 +1427,8 @@ mod tests {
             original_url: None,
             audio_url: None,
             variant_id: None,
+            sha256: None,
+            mirrors: Vec::new(),
             filename: Some("demo_video".to_string()),
             save_dir: tmp_dir.clone(),
             max_threads: 4,
@@ -1390,7 +1440,10 @@ mod tests {
             browser_handover: false,
             handover_max_bytes: 0,
         };
-        let snap = Arc::new(Mutex::new(ProgressSnapshot::new("hls-e2e".to_string(), &req)));
+        let snap = Arc::new(Mutex::new(ProgressSnapshot::new(
+            "hls-e2e".to_string(),
+            &req,
+        )));
         let (_tx, rx) = watch::channel(ControlSignal::Run);
         let outcome = run_hls_download("hls-e2e".to_string(), req, cfg, snap.clone(), rx)
             .await
@@ -1427,10 +1480,11 @@ mod tests {
         match p {
             ParsedPlaylist::Master { variants } => {
                 assert_eq!(variants.len(), 2);
-                assert_eq!(variants[0].url, "https://media.example.com/hls/video/1080p.m3u8");
                 assert_eq!(
-                    variants[0].audio_options.len(), 2
+                    variants[0].url,
+                    "https://media.example.com/hls/video/1080p.m3u8"
                 );
+                assert_eq!(variants[0].audio_options.len(), 2);
                 assert_eq!(variants[0].audio_options[0]["label"], "English");
                 assert_eq!(
                     variants[0].audio_url.as_deref(),
@@ -1463,6 +1517,10 @@ mod tests {
             &huge,
         )
         .unwrap_err();
-        assert!(lim_err.contains("超过安全上限"), "unexpected err: {}", lim_err);
+        assert!(
+            lim_err.contains("超过安全上限"),
+            "unexpected err: {}",
+            lim_err
+        );
     }
 }

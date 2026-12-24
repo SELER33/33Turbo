@@ -232,9 +232,9 @@
           key: `bili-pi:${location.pathname}:${v.id}`,
           url: vUrl,
           audioUrl,
-          groupTitle: cleanTitle,
+          groupTitle: cleanTitle + "|" + location.pathname,
           backups: v.backupUrl || v.backup_url,
-          audioOptions: dash.audio.filter(a => a.baseUrl || a.base_url).map(a => ({
+          audioOptions: dash.audio.slice().sort((a,b)=>(b.bandwidth||0)-(a.bandwidth||0)).filter(a => a.baseUrl || a.base_url).map(a => ({
             url: a.baseUrl || a.base_url, backups: a.backupUrl || a.backup_url,
             label: [a.bandwidth ? Math.round(a.bandwidth / 1000) + " kbps" : "音轨 " + a.id, a.codecs].filter(Boolean).join(" ")
           })),
@@ -254,6 +254,13 @@
     } catch {}
   }
 
+  if (/(^|\.)bilibili\.com$/i.test(location.hostname)) {
+    let scanTimer;
+    document.addEventListener("loadedmetadata",()=>{
+      clearTimeout(scanTimer);
+      scanTimer=setTimeout(scanBilibiliPlayinfo,350);
+    },true);
+  }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => setTimeout(scanBilibiliPlayinfo, 300), { once: true });
   } else {

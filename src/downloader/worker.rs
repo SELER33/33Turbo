@@ -1,22 +1,22 @@
 use super::client::{
-    apply_safe_extra_headers, format_error_chain, is_http2_fallback_error, is_presigned_url_expired,
-    parse_presigned_url_expiry, parse_total_from_content_range, refresh_redirected_url,
-    should_use_browser_handover, version_label,
+    apply_safe_extra_headers, format_error_chain, is_http2_fallback_error,
+    is_presigned_url_expired, parse_presigned_url_expiry, parse_total_from_content_range,
+    refresh_redirected_url, should_use_browser_handover, version_label,
 };
 use super::storage::{
-    append_log, check_disk_space, infer_filename_from_url, parse_content_disposition, sanitize_filename,
-    unique_target_path, write_all_at,
+    append_log, check_disk_space, infer_filename_from_url, parse_content_disposition,
+    sanitize_filename, unique_target_path, write_all_at,
 };
 use super::types::{ControlSignal, DownloadRequest, SegmentState, SharedTask, SpeedLimiter};
 use super::{
-    BASE_CONNECT_TIMEOUT_MS, CHUNK_READ_TIMEOUT_MS, LOCKED_CHUNK_READ_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS,
-    SLOW_CIRCUIT_MIN_MS,
+    BASE_CONNECT_TIMEOUT_MS, CHUNK_READ_TIMEOUT_MS, LOCKED_CHUNK_READ_TIMEOUT_MS,
+    MAX_CONNECT_TIMEOUT_MS, SLOW_CIRCUIT_MIN_MS,
 };
 use crate::security::lock_or_recover;
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE, REFERER,
-    USER_AGENT,
+    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE,
+    REFERER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use std::fs::{self, File, OpenOptions};
@@ -49,7 +49,18 @@ pub(super) fn spawn_worker(
         let _guard = WorkerGuard {
             shared: shared.clone(),
         };
-        let _ = worker_run(seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx).await;
+        let mut control = ctrl_rx.clone();
+        if *control.borrow() != ControlSignal::Run {
+            return;
+        }
+        let _slot = tokio::select! {
+            slot = super::budget::permit() => slot,
+            _ = control.changed() => return,
+        };
+        let _ = worker_run(
+            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx,
+        )
+        .await;
     });
 }
 
@@ -90,6 +101,9 @@ async fn worker_run(
         (st.effective_url.clone(), seg.start + seg.done, timeout)
     };
 
+    if *ctrl_rx.borrow() != ControlSignal::Run {
+        return Ok(());
+    }
     let mut headers = HeaderMap::new();
     apply_safe_extra_headers(&mut headers, &req.extra_headers);
     if let Ok(v) = HeaderValue::from_str(&ua) {
@@ -169,12 +183,30 @@ async fn worker_run(
         let mut st = lock_or_recover(&shared);
         st.dynamic_limit = (st.dynamic_limit / 2).max(1);
         let now = Instant::now();
-        let failures = st.segments.iter().find(|s| s.id == seg_id).map_or(0, |s| s.fail_count);
-        let delay = resp.headers().get("retry-after").and_then(|h| h.to_str().ok())
-            .and_then(|h| h.trim().parse::<u64>().ok().or_else(|| {
-                httpdate::parse_http_date(h).ok()?.duration_since(std::time::SystemTime::now()).ok().map(|d| d.as_secs() + 1)
-            })).unwrap_or(2u64 << failures.min(5)).clamp(1, 86400);
-        let until = st.retry_until.unwrap_or(now).max(now + Duration::from_secs(delay));
+        let failures = st
+            .segments
+            .iter()
+            .find(|s| s.id == seg_id)
+            .map_or(0, |s| s.fail_count);
+        let delay = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| {
+                h.trim().parse::<u64>().ok().or_else(|| {
+                    httpdate::parse_http_date(h)
+                        .ok()?
+                        .duration_since(std::time::SystemTime::now())
+                        .ok()
+                        .map(|d| d.as_secs() + 1)
+                })
+            })
+            .unwrap_or(2u64 << failures.min(5))
+            .clamp(1, 86400);
+        let until = st
+            .retry_until
+            .unwrap_or(now)
+            .max(now + Duration::from_secs(delay));
         st.retry_until = Some(until);
         st.throttled_until = Some(until + Duration::from_secs(10));
     }
@@ -286,7 +318,10 @@ async fn worker_run(
 
         let fatal = matches!(
             status,
-            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED | StatusCode::GONE
+            StatusCode::NOT_FOUND
+                | StatusCode::FORBIDDEN
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::GONE
         ) && is_first;
         mark_segment_error(&shared, seg_id, gen, msg.clone(), fatal);
         return Err(msg);
@@ -296,8 +331,11 @@ async fn worker_run(
     let resp_protocol = version_label(resp.version());
     let final_url = resp.url().to_string();
     let content_length = resp.content_length();
-    let content_range_total =
-        parse_total_from_content_range(resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()));
+    let content_range_total = parse_total_from_content_range(
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let resp_etag = resp
         .headers()
         .get(ETAG)
@@ -332,8 +370,11 @@ async fn worker_run(
             st.total_size = content_length;
             st.etag = resp_etag;
             st.last_modified = resp_last_mod;
-            let use_ho =
-                should_use_browser_handover(req.browser_handover, req.handover_max_bytes, content_length);
+            let use_ho = should_use_browser_handover(
+                req.browser_handover,
+                req.handover_max_bytes,
+                content_length,
+            );
             st.use_handover = use_ho;
             let resolved_name = req
                 .filename
@@ -494,13 +535,20 @@ async fn worker_run(
         } else {
             CHUNK_READ_TIMEOUT_MS
         };
-        let chunk_res = tokio::time::timeout(Duration::from_millis(read_timeout_ms), stream.next()).await;
+        let chunk_res =
+            tokio::time::timeout(Duration::from_millis(read_timeout_ms), stream.next()).await;
 
         let chunk = match chunk_res {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(Some(Err(e))) => {
                 let detail = format_error_chain(&e);
-                mark_segment_error(&shared, seg_id, gen, format!("流读取错误: {}", detail), false);
+                mark_segment_error(
+                    &shared,
+                    seg_id,
+                    gen,
+                    format!("流读取错误: {}", detail),
+                    false,
+                );
                 return Err(detail);
             }
             Ok(None) => {
@@ -543,10 +591,14 @@ async fn worker_run(
             continue;
         }
 
-        limiter.acquire(chunk.len()).await;
+        let elapsed_ms = last_recv.elapsed().as_millis() as u64;
+        let mut cancelled = ctrl_rx.clone();
+        tokio::select! {
+            _=limiter.acquire(chunk.len())=>{},
+            _=cancelled.changed()=>return Ok(()),
+        }
 
         // PCL2 slow-connection circuit breaker: >1500ms and throughput < 1 KB/s (elapsed_ms > bytes).
-        let elapsed_ms = last_recv.elapsed().as_millis() as u64;
         last_recv = Instant::now();
 
         let write_plan = {
@@ -607,7 +659,12 @@ async fn worker_run(
 /// If a speculative split (done == 0, idx > 0) fails connect/TLS handshake repeatedly (>= 2 times)
 /// while the preceding worker is still actively downloading, reclaim its range back to the live worker
 /// and apply a brief split cooldown instead of letting one bad TLS handshake abort the entire download.
-fn try_reclaim_failed_split(shared: &Arc<Mutex<SharedTask>>, seg_id: usize, gen: u64, reason: &str) -> bool {
+fn try_reclaim_failed_split(
+    shared: &Arc<Mutex<SharedTask>>,
+    seg_id: usize,
+    gen: u64,
+    reason: &str,
+) -> bool {
     let mut st = lock_or_recover(&shared);
     let idx = match st.find_segment_index(seg_id, gen) {
         Some(i) => i,
@@ -632,8 +689,17 @@ fn try_reclaim_failed_split(shared: &Arc<Mutex<SharedTask>>, seg_id: usize, gen:
     false
 }
 
-fn mark_segment_error(shared: &Arc<Mutex<SharedTask>>, seg_id: usize, gen: u64, reason: String, fatal: bool) {
-    append_log(&format!("[seg {}] error (fatal={}): {}", seg_id, fatal, reason));
+fn mark_segment_error(
+    shared: &Arc<Mutex<SharedTask>>,
+    seg_id: usize,
+    gen: u64,
+    reason: String,
+    fatal: bool,
+) {
+    append_log(&format!(
+        "[seg {}] error (fatal={}): {}",
+        seg_id, fatal, reason
+    ));
     let mut st = lock_or_recover(&shared);
     st.last_error = Some(reason.clone());
     if fatal {
@@ -647,7 +713,8 @@ fn mark_segment_error(shared: &Arc<Mutex<SharedTask>>, seg_id: usize, gen: u64, 
             st.segments[idx].fail_count += 1;
             let shift = st.segments[idx].fail_count.saturating_sub(1).min(4);
             let backoff_ms = (500u64 << shift).min(5_000);
-            st.segments[idx].next_retry_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
+            st.segments[idx].next_retry_at =
+                Some(Instant::now() + Duration::from_millis(backoff_ms));
         }
     }
 }

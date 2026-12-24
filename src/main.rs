@@ -322,6 +322,8 @@ fn main() {
                 original_url: None,
                 audio_url: None,
                 variant_id: None,
+                sha256: None,
+                mirrors: Vec::new(),
                 filename,
                 save_dir,
                 max_threads: threads.unwrap_or(cfg.default_threads).clamp(1, 64),

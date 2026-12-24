@@ -19,6 +19,10 @@ pub struct DownloadRequest {
     /// Optional DASH Representation ID selected by user in quality picker.
     #[serde(default)]
     pub variant_id: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     pub filename: Option<String>,
     pub save_dir: PathBuf,
     pub max_threads: usize,
@@ -56,6 +60,8 @@ pub enum ControlSignal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeCheckpoint {
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub task_id: String,
     pub url: String,
     #[serde(default)]
@@ -92,10 +98,7 @@ pub struct ResumeCheckpoint {
 
 #[derive(Debug, Clone)]
 pub enum DownloadOutcome {
-    Completed {
-        path: PathBuf,
-        used_handover: bool,
-    },
+    Completed { path: PathBuf, used_handover: bool },
     Paused(ResumeCheckpoint),
 }
 
@@ -120,6 +123,10 @@ pub struct SegmentView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub retry_seconds: u64,
     pub id: String,
     pub url: String,
     pub effective_url: String,
@@ -172,12 +179,14 @@ impl ProgressSnapshot {
             id,
             url: req.url.clone(),
             effective_url: req.url.clone(),
+            expected_sha256: req.sha256.clone(),
             filename: initial_name,
             save_path: String::new(),
             status: TaskStatus::Queued,
             total_size: None,
             downloaded: 0,
             speed_bps: 0,
+            retry_seconds: 0,
             active_threads: 0,
             max_threads: req.max_threads.clamp(1, 64),
             supports_range: None,
@@ -317,43 +326,84 @@ impl SharedTask {
 }
 
 pub(super) struct SpeedLimiter {
-    pub(super) limit_bps: u64,
-    pub(super) state: tokio::sync::Mutex<(f64, Instant)>,
+    local: Bucket,
+    global: Option<Arc<Bucket>>,
 }
-
-impl SpeedLimiter {
-    pub(super) fn new(limit_bps: u64) -> Self {
+struct Bucket {
+    rate: u64,
+    next: tokio::sync::Mutex<Instant>,
+}
+impl Bucket {
+    fn new(rate: u64) -> Self {
         Self {
-            limit_bps,
-            state: tokio::sync::Mutex::new((limit_bps as f64 * 0.1, Instant::now())),
+            rate,
+            next: tokio::sync::Mutex::new(Instant::now()),
         }
     }
-
-    pub(super) async fn acquire(&self, bytes: usize) {
-        if self.limit_bps == 0 || bytes == 0 {
+    async fn reserve(&self, n: usize) -> Instant {
+        if self.rate == 0 {
+            return Instant::now();
+        }
+        let mut next = self.next.lock().await;
+        *next = (*next).max(Instant::now()) + Duration::from_secs_f64(n as f64 / self.rate as f64);
+        *next
+    }
+}
+impl SpeedLimiter {
+    pub(super) fn new(local: u64, global: u64) -> Self {
+        static SHARED: std::sync::Mutex<std::sync::Weak<Bucket>> =
+            std::sync::Mutex::new(std::sync::Weak::new());
+        let global = if global == 0 {
+            None
+        } else {
+            let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let bucket = slot
+                .upgrade()
+                .filter(|b| b.rate == global)
+                .unwrap_or_else(|| Arc::new(Bucket::new(global)));
+            *slot = Arc::downgrade(&bucket);
+            Some(bucket)
+        };
+        Self {
+            local: Bucket::new(local),
+            global,
+        }
+    }
+    pub(super) async fn acquire(&self, mut bytes: usize) {
+        if self.global.is_none() && self.local.rate == 0 {
             return;
         }
-        loop {
-            let sleep_dur = {
-                let mut guard = self.state.lock().await;
-                let now = Instant::now();
-                let elapsed = now.duration_since(guard.1).as_secs_f64();
-                guard.1 = now;
-                let max_burst = (self.limit_bps as f64 * 0.25).max(32_768.0);
-                guard.0 = (guard.0 + elapsed * self.limit_bps as f64).min(max_burst);
-                if guard.0 >= bytes as f64 {
-                    guard.0 -= bytes as f64;
-                    None
-                } else {
-                    let deficit = bytes as f64 - guard.0;
-                    let wait_secs = (deficit / self.limit_bps as f64).clamp(0.005, 0.25);
-                    Some(Duration::from_secs_f64(wait_secs))
-                }
-            };
-            match sleep_dur {
-                Some(d) => tokio::time::sleep(d).await,
-                None => return,
+        // Bound reservations so an entire media fragment cannot block other tasks.
+        let rate = [self.local.rate, self.global.as_ref().map_or(0, |b| b.rate)]
+            .into_iter()
+            .filter(|v| *v > 0)
+            .min()
+            .unwrap();
+        let slice = (rate / 10).clamp(1, 262144) as usize;
+        while bytes > 0 {
+            let n = bytes.min(slice);
+            let mut until = self.local.reserve(n).await;
+            if let Some(global) = &self.global {
+                until = until.max(global.reserve(n).await);
             }
+            tokio::time::sleep_until(until.into()).await;
+            bytes -= n;
         }
     }
+}
+#[tokio::test]
+async fn large_fragment_with_shared_limit_finishes() {
+    let a = SpeedLimiter::new(0, 1048576);
+    let b = SpeedLimiter::new(0, 1048576);
+    assert!(Arc::ptr_eq(
+        a.global.as_ref().unwrap(),
+        b.global.as_ref().unwrap()
+    ));
+    let start = Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(a.acquire(524288), b.acquire(524288));
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(950));
 }

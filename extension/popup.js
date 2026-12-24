@@ -2,6 +2,7 @@ const SETTINGS_VERSION = 5;
 const ONE_GIB = 1024 * 1024 * 1024;
 
 const DEFAULTS = {
+  completion: true,
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
@@ -98,10 +99,118 @@ const safeInt = (val) => {
   return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
 };
 
+const byId = id => document.getElementById(id);
+let latestTasks = [], refreshDelay = 3000, verifiedDownloads = false;
+const checkedMedia = new Set();
+byId("recentDirs").onchange=e=>{if(e.target.value)byId("cfgDir").value=e.target.value;};
+byId("defaults").onclick=async()=>{
+  await chrome.storage.local.set({...DEFAULTS,qualityPref:""});
+  await loadExtensionSettings();showToast("已恢复扩展偏好，保留保存位置和引擎设置");
+};
+byId("qualityPref").onchange=()=>{
+  mediaChoices.clear();chrome.storage.local.set({qualityPref:byId("qualityPref").value});renderMediaList();
+};
+function preferred(items) {
+  const cap=Number(byId("qualityPref").value);
+  if(!cap)return 0;
+  const entries=items.map((x,i)=>{
+    const s=String(x.resolution||x.quality||x.filename||x.label||"");
+    const height=x.height||(/8k/i.test(s)?4320:/4k/i.test(s)?2160:Number(s.match(/(?:x|^|[^0-9])([0-9]{3,4})(?:p|$)/i)?.[1]));
+    return {i,height};
+  }).filter(v=>v.height).sort((a,b)=>b.height-a.height);
+  return (entries.find(v=>v.height<=cap)||entries.at(-1))?.i??0;
+}
+function friendlyError(raw) {
+  const s = String(raw);
+  if(/native messaging|host not found|offline/i.test(s))return "未连接下载服务，请在设置里点「修复连接」。";
+  for (const [pattern, tip] of [
+    [/429|503|限流/, "网站暂时限制下载，请稍后再试。"],
+    [/401|登录/, "请先登录原网站，再重新点击下载。"],
+    [/403|410|过期/, "网站拒绝了请求，链接可能已过期。请回原网页重新获取。"],
+    [/404/, "网站找不到这个文件，请检查链接。"],
+    [/SHA-256|校验失败/, "文件与预期不符，请核对校验值和下载地址。"],
+    [/空间不足|磁盘已满|os error 112/i, "保存位置空间不足，请清理磁盘或更换目录。"],
+    [/权限|denied|os error 5/i, "无法写入这个位置，请在设置中选择其他目录。"],
+    [/timeout|超时|connect|network|断开|reset/i, "网络连接中断，请检查网络后重试。"],
+    [/native messaging|host not found|offline/i, "未连接下载服务，请在设置里点「修复连接」。"],
+    [/DRM|Widevine/i, "网站保护了这段视频，无法下载。"]
+  ]) if (pattern.test(s)) return tip;
+  return /HTTP|error|failed|exception|os error|rust|panic|[a-z]{6,}/i.test(s) ?
+    "下载未完成，请重试。将鼠标停在这里可查看具体原因。" : s;
+}
+function diagnostic(s) {
+  return String(s).replace(/https?:\/\/[^\s]+/gi,"[链接]").replace(/(cookie|authorization|token)\s*[:=].*/gi,"$1=[已隐藏]");
+}
+function updateControls(tasks) {
+  latestTasks = tasks;
+  const active = tasks.some(t => ["running","queued"].includes(t.status));
+  refreshDelay = active || tasks.some(t => t.status === "handover") ? 850 : 4000;
+  const b = byId("allToggle");
+  b.textContent = active ? "Ⅱ 全部暂停" : "▶ 全部开始";
+  b.disabled = !active && !tasks.some(t => t.status === "paused" && !t.url_expired);
+  byId("retryAll").disabled = !tasks.some(t => t.status === "failed" && !t.url_expired);
+}
+async function bulk(retry) {
+  const tasks = latestTasks.slice();
+  const pause = tasks.some(t => ["running","queued"].includes(t.status));
+  const action = retry ? "retry" : pause ? "pause" : "resume";
+  const states = retry ? ["failed"] : pause ? ["queued","running"] : ["paused"];
+  let failed = 0;
+  for (const status of states) for (const t of tasks.filter(t => t.status === status && (pause && !retry || !t.url_expired))) {
+    try {
+      if (!(await apiFetch("/api/tasks/"+encodeURIComponent(t.id)+"/"+action,{method:"POST"})).ok) failed++;
+    } catch { failed++; }
+  }
+  if (failed) showToast(failed+" 个任务未能切换，请查看任务列表",true);
+  if (action !== "pause") sendBg({type:"WATCH_HANDOVER",port:currentPort}).catch(()=>{});
+  await refresh();
+}
+byId("allToggle").onclick = () => bulk(false);
+byId("retryAll").onclick = () => bulk(true);
+byId("sortTasks").onchange = () => refresh();
+byId("closePin").onclick = () => {byId("pinNote").hidden=true;chrome.storage.local.set({pinHidden:true});};
+chrome.action?.getUserSettings?.().then(async s => {
+  if (!s.isOnToolbar && !(await chrome.storage.local.get("pinHidden")).pinHidden) byId("pinNote").hidden=false;
+}).catch(()=>{});
+byId("importTxt").onchange = async e => {
+  const f=e.target.files[0]; if(!f)return;
+  if(f.size>1048576)return showToast("请选择小于 1 MB 的文本文件",true);
+  setBatchMode(true,await f.text());updateBatchCount();e.target.value="";
+};
+byId("exportTxt").onclick = () => {
+  const text=latestTasks.map(t=>t.url).filter(u=>/^https?:/.test(u)).map(u=>u.split(/[?#]/)[0]).join("\n");
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob([text],{type:"text/plain"}));link.download="33Turbo.txt";link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+byId("mediaList").addEventListener("change",e=>{
+  if(e.target.matches(".pickMedia")) {
+    const key=e.target.dataset.key;
+    if(e.target.checked)checkedMedia.add(key);else checkedMedia.delete(key);
+  }
+});
+function mediaBoxes(){return [...document.querySelectorAll("#mediaList .pickMedia")].filter(b=>!b.closest(".task").hidden);}
+for(const mode of ["all","invert","none"])byId("choose-"+mode).onclick=()=>{
+  for(const b of mediaBoxes())if(mode==="invert"||b.checked!==(mode==="all"))b.click();
+};
+byId("mediaFilter").onchange=byId("minSize").oninput=()=>renderMediaList();
+byId("downloadPicked").onclick=async()=>{
+  const boxes=mediaBoxes().filter(b=>b.checked);
+  if(!boxes.length)return showToast("请先勾选要下载的内容");
+  byId("downloadPicked").disabled=true;
+  let count=0;
+  try {
+    for(const b of boxes) if(await downloadMedia(b.closest(".task").querySelector('[data-mact="download"]'),true)) {
+      checkedMedia.delete(b.dataset.key);b.checked=false;count++;
+    }
+  } finally {byId("downloadPicked").disabled=false;showToast("已提交 "+count+" 项，未提交 "+(boxes.length-count)+" 项");}
+};
+
 let toastTimer = null;
 function showToast(msg, isErr = false) {
   const el = document.getElementById("toast");
-  el.textContent = msg;
+  el.title = isErr ? diagnostic(msg) : "";
+  el.textContent = isErr ? friendlyError(msg) : msg;
   el.className = isErr ? "toast err" : "toast";
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
@@ -271,7 +380,7 @@ function groupVideos(items) {
   items.forEach((m, i) => {
     const name = m.groupTitle || (m.filename || "").replace(/[._ -]?\d{3,4}p(?=\.\w+$)/i, "");
     const key = name && ["av-mp4", "video"].includes(m.kind)
-      ? JSON.stringify([m.kind, m.referer, name]) : i;
+      ? JSON.stringify([m.kind, m.referer, m.groupTitle ? "" : m.url.split("?")[0].split("/").slice(0,-1).join("/"), name]) : i;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(i);
   });
@@ -289,7 +398,7 @@ function picker(title, field, labels, chosen, idx) {
 function tracksFor(item) {
   const info = hlsInspectCache.get(item.url)?.info;
   const state = mediaChoices.get(item.url) || {};
-  const vi = info?.variants?.[state.video] ? state.video : 0;
+  const vi = info?.variants?.[state.video] ? state.video : preferred(info?.variants || []);
   const variant = info?.variants?.[vi];
   const audio = variant?.audio_options || info?.audio_options || item.audioOptions || [];
   const ai = audio[state.audio] ? state.audio :
@@ -320,7 +429,7 @@ function renderMediaList() {
   const listEl = document.getElementById("mediaList");
   const count = detectedMediaItems.length;
   tabBtn.textContent = count > 0 ? `🎬 本页媒体 (${count})` : "🎬 本页媒体";
-  summary.textContent = count > 0 ? `找到 ${count} 个音视频来源，有多种画质时可在下方选择` : "请先在网页上播放视频或音频";
+  summary.textContent = count > 0 ? `找到 ${count} 个资源，有多种画质时可在下方选择` : "请先在网页上播放视频或音频";
 
   if (!count) {
     listEl.innerHTML =
@@ -331,12 +440,12 @@ function renderMediaList() {
   listEl.innerHTML = groupVideos(detectedMediaItems)
     .map(indices => {
       const selected = mediaChoices.get("group:" + detectedMediaItems[indices[0]].url);
-      const idx = indices.find(i => detectedMediaItems[i].url === selected) ?? indices[0];
+      const idx = indices.find(i => detectedMediaItems[i].url === selected) ?? indices[preferred(indices.map(i=>detectedMediaItems[i]))];
       const m = detectedMediaItems[idx];
       const { vi, ai, audio } = tracksFor(m);
       const sourcePicker = picker("视频画质", "source", indices.map((i, n) => {
         const x = detectedMediaItems[i];
-        return x.quality || x.filename?.match(/\d{3,4}p/i)?.[0] || (x.size ? fmtBytes(x.size) : "视频 " + (n + 1));
+        return (x.quality ? x.quality+(x.size ? " · 约 "+fmtBytes(x.size):"") : "") || x.filename?.match(/\d{3,4}p/i)?.[0] || (x.size ? fmtBytes(x.size) : "视频 " + (n + 1));
       }), indices.indexOf(idx), idx);
       const audioPicker = picker("音质或音轨", "audio", audio.map(a => a.label), ai, idx);
       let host = "";
@@ -365,7 +474,7 @@ function renderMediaList() {
         if (insp.loading) {
           inspectHtml = `<div class="hls-variants"><span class="muted-small">正在解析 ${m.kind === "dash" ? "MPD" : "M3U8"} 清晰度列表...</span></div>`;
         } else if (insp.error) {
-          inspectHtml = `<div class="task-err">${esc(insp.error)}</div>`;
+          inspectHtml = `<div class="task-err" title="${esc(diagnostic(insp.error))}">${esc(friendlyError(insp.error))}</div>`;
         } else if (insp.info) {
           const info = insp.info;
           if (info.drm_protected) {
@@ -381,16 +490,21 @@ function renderMediaList() {
         }
       }
 
+      const category = ["image","doc","audio","dash-audio"].includes(m.kind) ? m.kind.replace("dash-","") : "video";
+      if ((byId("mediaFilter").value && byId("mediaFilter").value !== category) || (m.size||0)<Number(byId("minSize").value)*1048576) return "";
+      const key = String(indices[0]);
       const safeKind = safeClassToken(m.kind, ALLOWED_MEDIA_KINDS, "video");
       return `
         <div class="task">
           <div class="task-head">
             <div class="task-title">
+              <input type="checkbox" class="pickMedia" aria-label="选择资源" data-key="${key}" ${checkedMedia.has(key)?"checked":""}>
               <span class="m-tag m-${safeKind}">${esc(m.label)}</span>
-              <span class="task-name" title="${esc(m.url)}">${esc(displayName)}</span>
+              <span class="task-name" title="${esc(host)}">${esc(displayName)}</span>
             </div>
             <div class="actions">
               ${safeKind === "hls" || safeKind === "dash" ? `<button class="btn-mini" data-mact="inspect" data-idx="${safeInt(idx)}">选画质</button>` : ""}
+              ${m.kind==="av-mp4" && m.audioUrl ? '<button class="btn-mini" data-mact="audio" data-idx="'+idx+'">只下音频</button>' : ""}
               <button class="btn-mini primary" data-mact="download" data-idx="${safeInt(idx)}">${safeKind === "av-mp4" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
             </div>
           </div>
@@ -406,6 +520,7 @@ function renderMediaList() {
 }
 
 async function refreshTabMedia() {
+  checkedMedia.clear();
   if (activeTabId === null) {
     detectedMediaItems = [];
     renderMediaList();
@@ -424,7 +539,11 @@ async function loadExtensionSettings() {
   const s = { ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) };
   currentPort = Number(s.port) || 17890;
   currentBlacklist = Array.isArray(s.blacklistDomains) ? s.blacklistDomains : [];
+  byId("completion").checked=s.completion;
   document.getElementById("enabled").checked = !!s.enabled;
+  const prefs=await chrome.storage.local.get({dirs:[],qualityPref:""});
+  byId("qualityPref").value=prefs.qualityPref;
+  for(const d of prefs.dirs)byId("recentDirs").add(new Option(d,d));
   document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
   document.getElementById("preClickIntercept").checked = s.preClickIntercept !== false;
   document.getElementById("syncToBrowserDownloads").checked = s.syncToBrowserDownloads !== false;
@@ -444,6 +563,7 @@ async function loadEngineConfig() {
   try {
     const cfg = await apiFetch("/api/config").then((r) => (r.ok ? r.json() : Promise.reject()));
     cachedEngineConfig = cfg;
+    byId("classify").checked=!!cfg.classify;
     document.getElementById("cfgDir").value = cfg.download_dir || "";
     document.getElementById("cfgThreads").value = cfg.default_threads || 32;
     document.getElementById("cfgConcurrent").value = cfg.max_concurrent_tasks || 3;
@@ -575,6 +695,8 @@ async function refresh() {
     if (!healthRes.ok) throw new Error("offline");
 
     const health = await healthRes.json();
+    verifiedDownloads = !!health.connection_budget;
+    byId("taskSummary").title="本机共享连接上限 "+(health.connection_budget||64);
     const ext = chrome.runtime.getManifest().version;
     const mismatch = ext.split(".")[0] !== health.version.split(".")[0];
     document.getElementById("versions").textContent = "扩展 " + ext + " · 引擎 " + health.version +
@@ -592,6 +714,7 @@ async function refresh() {
       apiFetch("/api/tasks").then((r) => r.json()),
       apiFetch("/api/speedtest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
     ]);
+    updateControls(tasks);
     renderSpeedTest(stSnap);
     const running = tasks.filter((t) => t.status === "running");
     const queued = tasks.filter((t) => t.status === "queued");
@@ -630,6 +753,8 @@ async function refresh() {
       return true;
     });
 
+    const sort=byId("sortTasks").value;
+    if(sort)filteredTasks.sort((a,b)=>sort==="status"?a.status.localeCompare(b.status):(b[sort]||0)-(a[sort]||0));
     if (!filteredTasks.length) {
       listEl.innerHTML = '<div class="empty">当前筛选/搜索条件下没有匹配的任务。</div>';
       return;
@@ -641,6 +766,7 @@ async function refresh() {
     const wasFocused = activeInput && document.activeElement === activeInput;
 
     const stLabel = { queued: "排队", running: "下载中", paused: "已暂停", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
+    if(listEl.querySelector(".task-err:hover"))return;
     listEl.innerHTML = filteredTasks
       .map((t) => {
         const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
@@ -674,7 +800,7 @@ async function refresh() {
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
               <div class="actions">
-                ${safeStatus === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${safeId}" title="跳过排队限制立即下载">插队</button><button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
+                ${safeStatus === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${safeId}" title="现在开始，仍受共享连接上限限制">立即开始</button><button class="btn-mini" data-act="priority" data-id="${safeId}">排最前</button><button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
                 ${safeStatus === "running" ? `<button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
                 ${safeStatus === "paused" && !t.url_expired ? `<button class="btn-mini primary" data-act="resume" data-id="${safeId}">继续</button>` : ""}
                 ${canReplace && hasReferer ? `<button class="btn-mini primary" data-act="auto-refresh-url" data-id="${safeId}" data-name="${esc(t.filename)}" data-url="${esc(t.referer)}" title="打开原网页并自动捕获新链接从断点继续">🔄 换链续传</button>` : ""}
@@ -682,19 +808,20 @@ async function refresh() {
                 ${safeStatus === "paused" ? `<button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
                 ${(safeStatus === "failed" || safeStatus === "cancelled") && !canReplace && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
                 ${(safeStatus === "failed" || safeStatus === "cancelled") && !t.url_expired ? `<button class="btn-mini" data-act="retry" data-id="${safeId}">重试</button>` : ""}
-                ${safeStatus === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${safeId}">打开</button>` : ""}<button class="btn-mini" data-act="open" data-id="${safeId}">目录</button>` : ""}
+                ${safeStatus === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${safeId}">打开</button><button class="btn-mini" data-act="hash" data-id="${safeId}">校验</button>` : ""}<button class="btn-mini" data-act="open" data-id="${safeId}">目录</button>` : ""}
                 <button class="btn-mini" data-act="delete" data-id="${safeId}">删除</button>
               </div>
             </div>
+            ${t.expected_sha256 && safeStatus==="finished" ? '<span class="muted-small">文件校验通过</span>' : ""}
             <div class="bar-wrap">${renderSegments(t)}</div>
             <div class="task-meta">
               <span>${esc(fmtBytes(t.downloaded))} / ${t.total_size ? esc(fmtBytes(t.total_size)) : "?"} (${esc(pct)})</span>
-              <span>${safeStatus === "running" ? `${esc(fmtBytes(t.speed_bps))}/s · ${activeT}/${maxT}T · ${segCount}片` : safeStatus === "queued" ? "等待并发槽位..." : t.resumable ? `已保留断点缓存 · ${segCount}片` : `${esc(avgTxt)}${esc(rangeTxt)} · ${segCount}片`}</span>
+              <span>${safeStatus === "running" && t.retry_seconds ? "网站限流，"+safeInt(t.retry_seconds)+" 秒后重试" : safeStatus === "running" ? `${esc(fmtBytes(t.speed_bps))}/s · ${activeT} 个连接${t.speed_bps && t.total_size > t.downloaded ? " · 约剩 " + fmtDuration((t.total_size-t.downloaded)/t.speed_bps) : ""}` : safeStatus === "queued" ? "等待其他任务完成" : t.resumable ? `已保留断点缓存 · ${segCount}片` : `${esc(avgTxt)}${esc(rangeTxt)} · ${segCount}片`}</span>
             </div>
-            ${t.error ? `<div class="task-err" title="${esc(t.error)}">${esc(t.error)}</div>` : ""}
+            ${t.error ? `<div class="task-err" title="${esc(diagnostic(t.error))}">${esc(friendlyError(t.error))}<button class="link-btn" data-act="diagnose" data-id="${safeId}">复制诊断</button></div>` : ""}
             ${showReplaceBox ? `
               <div class="replace-box">
-                <input class="replace-url-input" data-id="${safeId}" placeholder="粘贴新的有效直链，按回车或点确认续传..." value="${esc(preservedDraft)}" />
+                <input class="replace-url-input" data-id="${safeId}" placeholder="粘贴新的有效直链，点击续传..." value="${esc(preservedDraft)}" />
                 <button class="btn-mini primary" data-act="submit-replace" data-id="${safeId}">续传</button>
               </div>
             ` : ""}
@@ -840,6 +967,9 @@ document.getElementById("clearMediaBtn").addEventListener("click", async () => {
 document.getElementById("mediaList").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-mact]");
   if (!btn) return;
+  await downloadMedia(btn,false);
+});
+async function downloadMedia(btn,batch){
   const idx = parseInt(btn.dataset.idx, 10);
   const item = detectedMediaItems[idx];
   if (!item) return;
@@ -892,12 +1022,18 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
     }
   }
 
+  const onlyAudio=act==="audio";
+  if(onlyAudio){
+    targetUrl=audio[ai]?.url||audioUrl;
+    suggestedName=(suggestedName||"audio").replace(/\.[^.]+$/,"")+".m4a";
+    audioUrl=null;
+  }
   try {
     await sendBg({
       type: "DOWNLOAD_MEDIA",
       url: targetUrl,
-      audioUrl: audio[ai]?.url || audioUrl,
-      backups: item.backups,
+      audioUrl: onlyAudio?null:audio[ai]?.url || audioUrl,
+      backups: onlyAudio?audio[ai]?.backups:item.backups,
       audioBackups: audio[ai]?.backups,
       variantId,
       filename: suggestedName,
@@ -905,6 +1041,7 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
       extraHeaders: item.extraHeaders,
       port: currentPort
     });
+    if(batch)return true;
     showToast(
       audioUrl || (item.kind === "dash" && audio.length)
         ? "已开始下载，完成后会自动把画面和声音合成一个视频"
@@ -917,7 +1054,7 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
   } catch (err) {
     showToast(`启动媒体下载失败：${err.message || err}`, true);
   }
-});
+}
 
 document.getElementById("toggleSiteBtn").addEventListener("click", async () => {
   if (!activeTabHost) return;
@@ -1032,9 +1169,7 @@ document.getElementById("batchGoBtn").addEventListener("click", async () => {
       return;
     }
     const data = await res.json();
-    if (syncBrowser) {
-      sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
-    }
+    sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
     document.getElementById("batchUrls").value = "";
     setBatchMode(false);
     showToast(`已批量入队 ${data.count || urls.length} 个任务（按最大并发数排队）`);
@@ -1072,6 +1207,10 @@ document.getElementById("goBtn").addEventListener("click", async () => {
     }
     const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
     const directOver1GB = document.getElementById("directWriteOver1GB").checked;
+    const hash=byId("expectedHash").value.trim();
+    const sources=byId("sources").value.trim();
+    if((hash || sources) && !verifiedDownloads) return showToast("请先在设置中更新下载引擎，再使用校验功能",true);
+    if((hash || sources) && !/^[0-9a-f]{64}$/i.test(hash))return showToast("请填入发布者提供的 64 位文件校验值",true);
     const res = await apiFetch("/api/tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1079,6 +1218,9 @@ document.getElementById("goBtn").addEventListener("click", async () => {
         url,
         filename,
         threads,
+        sha256: byId("expectedHash").value.trim() || null,
+        mirrors: byId("sources").value.split(/\s+/).filter(Boolean),
+        speed_limit_bps: Math.round(Number(byId("taskCap").value)*1048576)||undefined,
         user_agent: navigator.userAgent,
         browser_handover: syncBrowser,
         handover_max_bytes: directOver1GB ? ONE_GIB : 0
@@ -1089,9 +1231,8 @@ document.getElementById("goBtn").addEventListener("click", async () => {
       showToast(e.error || "创建任务失败", true);
       return;
     }
-    if (syncBrowser) {
-      sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
-    }
+    sendBg({ type: "WATCH_HANDOVER", port: currentPort }).catch(() => {});
+    byId("expectedHash").value = byId("sources").value = byId("taskCap").value = "";
     urlInput.value = "";
     nameInput.value = "";
     showToast("已开始多线程高速下载");
@@ -1142,6 +1283,30 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
   const { id, act, url, name } = btn.dataset;
+  if(act==="diagnose"){
+    const t=latestTasks.find(t=>t.id===id);
+    const codes=String(t?.error||"").match(/HTTP(?: 错误)? *[0-9]{3}|SHA-256|DNS|TLS|os error [0-9]+|timeout|403|429|503/gi)||[];
+    const msg="33Turbo "+chrome.runtime.getManifest().version+" · "+(codes.join(" ")||"下载失败")+" · "+(t?.downloaded||0)+" B";
+    try{await navigator.clipboard.writeText(msg);showToast("已复制诊断信息，不含链接和文件名");}catch{showToast("请允许浏览器复制内容");}
+    return;
+  }
+  if(act==="priority"){
+    const r=await apiFetch("/api/tasks/"+encodeURIComponent(id)+"/priority",{method:"POST"});
+    showToast(r.ok?"已排到等待队列最前面":"任务已离开队列");return;
+  }
+  if(act==="hash"){
+    btn.disabled=true;
+    showToast("正在读取本地文件…");
+    try {
+      const r=await apiFetch("/api/tasks/"+encodeURIComponent(id)+"/hash",{method:"POST"});
+      if(!r.ok)throw Error();
+      byId("hashResult").value=(await r.json()).sha256;
+      byId("hashPanel").hidden=false;
+      byId("closeHash").onclick=()=>byId("hashPanel").hidden=true;
+      byId("copyHash").onclick=()=>navigator.clipboard.writeText(byId("hashResult").value).then(()=>showToast("已复制")).catch(()=>byId("hashResult").select());
+    } catch {showToast("无法读取文件，请检查它是否已移动",true);}
+    return;
+  }
   if (act === "open-referer" && url) {
     chrome.tabs.create({ url });
     return;
@@ -1217,13 +1382,7 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   refresh();
 });
 
-document.getElementById("taskList").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && e.target.classList.contains("replace-url-input")) {
-    const id = e.target.dataset.id;
-    const submitBtn = document.querySelector(`button[data-act="submit-replace"][data-id="${id}"]`);
-    if (submitBtn) submitBtn.click();
-  }
-});
+
 
 document.getElementById("saveAllBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("enabled").checked;
@@ -1257,6 +1416,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
   document.getElementById("manualThreads").value = threads;
   await chrome.storage.local.set({
     settingsVersion: SETTINGS_VERSION,
+    completion:byId("completion").checked,
     enabled,
     autoStartOnDownload,
     preClickIntercept,
@@ -1274,6 +1434,7 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
   if (engineOnline && cachedEngineConfig) {
     const nextCfg = {
       ...cachedEngineConfig,
+      classify:byId("classify").checked,
       port,
       download_dir: document.getElementById("cfgDir").value.trim(),
       default_threads: threads,
@@ -1293,12 +1454,14 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
       return;
     }
     cachedEngineConfig = await res.json();
+    const {dirs=[]}=await chrome.storage.local.get("dirs");
+    await chrome.storage.local.set({dirs:[...new Set([cachedEngineConfig.download_dir,...dirs])].slice(0,6)});
   }
   showToast("全部设置已保存");
   refresh();
 });
 
 loadExtensionSettings().then(() => {
-  refresh();
-  setInterval(refresh, 600);
+  async function tick(){ if(!document.hidden)await refresh();setTimeout(tick,refreshDelay); }
+  tick();
 });

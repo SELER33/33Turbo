@@ -1,6 +1,7 @@
 use super::client::{
     build_media_http_client, fetch_media_bytes_safe, read_bounded_bytes, send_media_request_safe,
-    should_use_browser_handover, MAX_MEDIA_MANIFEST_BYTES, MAX_MEDIA_SEGMENTS, MAX_MEDIA_SEGMENT_BYTES,
+    should_use_browser_handover, MAX_MEDIA_MANIFEST_BYTES, MAX_MEDIA_SEGMENTS,
+    MAX_MEDIA_SEGMENT_BYTES,
 };
 use super::dual::run_dual_av_download;
 use super::mp4mux::mux_av_to_mp4;
@@ -402,7 +403,11 @@ fn resolve_dash_url(manifest_anchor_url: &str, base: &str, rel: &str) -> Result<
     Ok(candidate)
 }
 
-fn apply_base_url(manifest_anchor_url: &str, parent_base: &str, node: &XmlNode) -> Result<String, String> {
+fn apply_base_url(
+    manifest_anchor_url: &str,
+    parent_base: &str,
+    node: &XmlNode,
+) -> Result<String, String> {
     if let Some(b) = node.child("BaseURL") {
         let t = b.text.trim();
         if !t.is_empty() {
@@ -428,7 +433,13 @@ fn has_drm_protection(node: &XmlNode) -> bool {
 }
 
 /// Expand MPEG-DASH template tokens: `$RepresentationID$`, `$Bandwidth$`, `$Number$`, `$Number%05d$`, `$Time$`, `$$`.
-fn expand_dash_template(template: &str, rep_id: &str, bandwidth: u64, number: u64, time: u64) -> String {
+fn expand_dash_template(
+    template: &str,
+    rep_id: &str,
+    bandwidth: u64,
+    number: u64,
+    time: u64,
+) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let chars: Vec<char> = template.chars().collect();
     let mut i = 0usize;
@@ -473,7 +484,10 @@ fn format_dash_numeric_token(token: &str, prefix: &str, value: u64) -> Option<St
     // Handle `%05d`, `%5d`, `%d`, `%04x`
     let width_str = fmt.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let zero_pad = width_str.starts_with('0');
-    let width = width_str.trim_start_matches('0').parse::<usize>().unwrap_or(0);
+    let width = width_str
+        .trim_start_matches('0')
+        .parse::<usize>()
+        .unwrap_or(0);
     let is_hex = fmt.ends_with('x') || fmt.ends_with('X');
     let raw = if fmt.ends_with('X') {
         format!("{:X}", value)
@@ -539,11 +553,17 @@ fn build_track_source_from_template(
             if let Some(t) = s_node.attr("t").and_then(|v| v.parse::<u64>().ok()) {
                 cur_time = t;
             }
-            let d = s_node.attr("d").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let d = s_node
+                .attr("d")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
             if d == 0 {
                 continue;
             }
-            let r_raw = s_node.attr("r").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            let r_raw = s_node
+                .attr("r")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
             let repeat_count: u64 = if r_raw < 0 {
                 if total_ticks > cur_time {
                     ((total_ticks - cur_time) + d - 1) / d
@@ -562,7 +582,8 @@ fn build_track_source_from_template(
                 ));
             }
             for _ in 0..repeat_count {
-                let expanded = expand_dash_template(media_tmpl, rep_id, bandwidth, cur_num, cur_time);
+                let expanded =
+                    expand_dash_template(media_tmpl, rep_id, bandwidth, cur_num, cur_time);
                 let url = resolve_dash_url(manifest_anchor_url, base_url, &expanded)?;
                 segments.push(DashSegment {
                     url,
@@ -588,7 +609,9 @@ fn build_track_source_from_template(
             }
             raw_count.max(1.0) as u64
         } else {
-            return Err("DASH 清单缺少总时长 (mediaPresentationDuration)，无法计算分片数量".to_string());
+            return Err(
+                "DASH 清单缺少总时长 (mediaPresentationDuration)，无法计算分片数量".to_string(),
+            );
         };
         for idx in 0..count {
             let num = start_number.saturating_add(idx);
@@ -638,7 +661,11 @@ fn build_track_source_from_list(
     Ok(DashTrackSource::Segmented { init_url, segments })
 }
 
-fn parse_mpd(manifest_anchor_url: &str, manifest_url: &str, xml_text: &str) -> Result<ParsedMpd, String> {
+fn parse_mpd(
+    manifest_anchor_url: &str,
+    manifest_url: &str,
+    xml_text: &str,
+) -> Result<ParsedMpd, String> {
     let mpd = parse_xml_document(xml_text)?;
     if mpd.name != "MPD" {
         return Err(format!("根元素不是 <MPD>（实际为 <{}>）", mpd.name));
@@ -681,12 +708,17 @@ fn parse_mpd(manifest_anchor_url: &str, manifest_url: &str, xml_text: &str) -> R
                     drm_protected = true;
                 }
                 let rep_base = apply_base_url(manifest_anchor_url, &aset_base, rep)?;
-                let rep_id = rep
-                    .attr("id")
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("rep{}", video_tracks.len() + audio_tracks.len() + 1));
-                let mime = rep.attr("mimeType").unwrap_or(aset_mime).to_ascii_lowercase();
-                let ctype = rep.attr("contentType").unwrap_or(aset_ctype).to_ascii_lowercase();
+                let rep_id = rep.attr("id").map(|s| s.to_string()).unwrap_or_else(|| {
+                    format!("rep{}", video_tracks.len() + audio_tracks.len() + 1)
+                });
+                let mime = rep
+                    .attr("mimeType")
+                    .unwrap_or(aset_mime)
+                    .to_ascii_lowercase();
+                let ctype = rep
+                    .attr("contentType")
+                    .unwrap_or(aset_ctype)
+                    .to_ascii_lowercase();
                 let codecs = rep.attr("codecs").or(aset_codecs).map(|s| s.to_string());
                 let bandwidth = rep.attr("bandwidth").and_then(|s| s.parse::<u64>().ok());
                 let width = rep
@@ -730,7 +762,8 @@ fn parse_mpd(manifest_anchor_url: &str, manifest_url: &str, xml_text: &str) -> R
                         period_dur.max(mpd_duration),
                     ) {
                         Ok(src) => src,
-                        Err(e) if e.starts_with("安全拦截") || e.contains("超过安全上限") => {
+                        Err(e) if e.starts_with("安全拦截") || e.contains("超过安全上限") =>
+                        {
                             return Err(e);
                         }
                         Err(_) => continue,
@@ -738,7 +771,8 @@ fn parse_mpd(manifest_anchor_url: &str, manifest_url: &str, xml_text: &str) -> R
                 } else if let Some(list) = rep.child("SegmentList").or(aset_list) {
                     match build_track_source_from_list(manifest_anchor_url, list, &rep_base) {
                         Ok(src) => src,
-                        Err(e) if e.starts_with("安全拦截") || e.contains("超过安全上限") => {
+                        Err(e) if e.starts_with("安全拦截") || e.contains("超过安全上限") =>
+                        {
                             return Err(e);
                         }
                         Err(_) => continue,
@@ -989,6 +1023,7 @@ async fn download_segmented_dash_track(
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<(), String> {
     let init_path = if let Some(ref iu) = init_url {
+        let _slot = super::budget::permit().await;
         let (resp, _) = send_media_request_safe(
             &client,
             using_proxy,
@@ -1015,7 +1050,8 @@ async fn download_segmented_dash_track(
         None
     };
 
-    let track_key = super::media::manifest_key(manifest_key.as_bytes(), init_path.as_deref(), true)?;
+    let track_key =
+        super::media::manifest_key(manifest_key.as_bytes(), init_path.as_deref(), true)?;
     let seg_count = segments.len();
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1032,7 +1068,11 @@ async fn download_segmented_dash_track(
         }
         let seg_path = work_dir.join(format!("{}_{:06}.seg", prefix, idx));
         let cache_key = super::media::hash(
-            format!("{track_key} {prefix} {idx} {} {:?}", seg.url, seg.byte_range).as_bytes(),
+            format!(
+                "{track_key} {prefix} {idx} {} {:?}",
+                seg.url, seg.byte_range
+            )
+            .as_bytes(),
         );
         if let Some(len) = super::media::valid(&seg_path, &cache_key) {
             downloaded_bytes.fetch_add(len, Ordering::Relaxed);
@@ -1066,6 +1106,11 @@ async fn download_segmented_dash_track(
                 if *ctrl_c.borrow() != ControlSignal::Run || lock_or_recover(&err_c).is_some() {
                     return;
                 }
+                let mut cancelled = ctrl_c.clone();
+                let slot = tokio::select! {
+                    slot=super::budget::permit()=>slot,
+                    _=cancelled.changed()=>return,
+                };
                 let resp_res = send_media_request_safe(
                     &c_ref,
                     using_proxy,
@@ -1081,14 +1126,18 @@ async fn download_segmented_dash_track(
                 .await;
                 let data = match resp_res {
                     Ok((r, _)) if r.status().is_success() => {
-                        match read_bounded_bytes(r, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 分片").await {
+                        match read_bounded_bytes(r, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 分片").await
+                        {
                             Ok(b) => b,
                             Err(e) => {
                                 last_err = e;
                                 if last_err.contains("超过安全上限") {
                                     break;
                                 }
-                                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                                tokio::time::sleep(Duration::from_millis(
+                                    300 * (attempt as u64 + 1),
+                                ))
+                                .await;
                                 continue;
                             }
                         }
@@ -1110,7 +1159,11 @@ async fn download_segmented_dash_track(
                         continue;
                     }
                 };
-                lim_c.acquire(data.len()).await;
+                drop(slot);
+                tokio::select! {
+                    _=lim_c.acquire(data.len())=>{},
+                    _=cancelled.changed()=>return,
+                }
                 if let Err(e) = super::media::store(&seg_path, &cache_key, &data) {
                     last_err = format!("写入 DASH 缓存分片失败: {}", e);
                     break;
@@ -1152,7 +1205,9 @@ async fn download_segmented_dash_track(
         let f = File::open(src).map_err(|e| format!("打开分片失败: {}", e))?;
         let mut r = BufReader::with_capacity(256 * 1024, f);
         loop {
-            let n = r.read(&mut buf).map_err(|e| format!("读取分片失败: {}", e))?;
+            let n = r
+                .read(&mut buf)
+                .map_err(|e| format!("读取分片失败: {}", e))?;
             if n == 0 {
                 break;
             }
@@ -1169,7 +1224,9 @@ async fn download_segmented_dash_track(
         let sp = work_dir.join(format!("{}_{:06}.seg", prefix, idx));
         append(&sp)?;
     }
-    writer.flush().map_err(|e| format!("刷新轨道文件失败: {}", e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("刷新轨道文件失败: {}", e))?;
     Ok(())
 }
 
@@ -1229,7 +1286,8 @@ pub async fn run_dash_download(
     })?;
 
     if parsed.drm_protected {
-        let msg = "该 DASH 视频受 DRM 版权保护（Widevine/PlayReady/CENC），不支持绕过 DRM 下载".to_string();
+        let msg = "该 DASH 视频受 DRM 版权保护（Widevine/PlayReady/CENC），不支持绕过 DRM 下载"
+            .to_string();
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Failed;
         snap.error = Some(msg.clone());
@@ -1237,7 +1295,10 @@ pub async fn run_dash_download(
     }
 
     // Pick requested variant_id or default highest quality video + best audio
-    let pair = req.variant_id.as_deref().and_then(|v| v.strip_prefix("tracks:"))
+    let pair = req
+        .variant_id
+        .as_deref()
+        .and_then(|v| v.strip_prefix("tracks:"))
         .and_then(|v| serde_json::from_str::<[String; 2]>(v).ok());
     let video_id = pair.as_ref().map(|p| &p[0]).or(req.variant_id.as_ref());
     let chosen_video = if let Some(vid) = video_id {
@@ -1245,13 +1306,24 @@ pub async fn run_dash_download(
             .video_tracks
             .iter()
             .find(|t| t.id == *vid)
-            .cloned().ok_or("所选画质已失效，请刷新页面重新选择")?.into()
+            .cloned()
+            .ok_or("所选画质已失效，请刷新页面重新选择")?
+            .into()
     } else {
         parsed.video_tracks.first().cloned()
     };
     let chosen_audio = if let Some([_, audio]) = pair {
-        Some(parsed.audio_tracks.iter().find(|t| t.id == audio).cloned().ok_or("所选音轨已失效，请刷新页面重新选择")?)
-    } else { parsed.audio_tracks.first().cloned() };
+        Some(
+            parsed
+                .audio_tracks
+                .iter()
+                .find(|t| t.id == audio)
+                .cloned()
+                .ok_or("所选音轨已失效，请刷新页面重新选择")?,
+        )
+    } else {
+        parsed.audio_tracks.first().cloned()
+    };
 
     // Fast path: SingleFile DASH (SegmentBase / direct BaseURL .m4s/.mp4) -> reuse full Range engine!
     match (&chosen_video, &chosen_audio) {
@@ -1273,7 +1345,8 @@ pub async fn run_dash_download(
                 req.cookie.as_deref(),
                 &req.extra_headers,
             );
-            let (a_ck, a_extra) = scope_media_credentials(&manifest_anchor_url, a_url, v_ck, &v_extra);
+            let (a_ck, a_extra) =
+                scope_media_credentials(&manifest_anchor_url, a_url, v_ck, &v_extra);
             append_log(&format!(
                 "[{}] DASH SingleFile dual-track ({} + {}) -> run_dual_av_download",
                 task_id, v_url, a_url
@@ -1283,8 +1356,20 @@ pub async fn run_dash_download(
             sub_req.audio_url = None;
             sub_req.cookie = a_ck.map(|s| s.to_string());
             sub_req.extra_headers = a_extra;
-            sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, false));
-            return run_dual_av_download(task_id, sub_req, a_url.clone(), cfg, snapshot_lock, ctrl_rx).await;
+            sub_req.filename = Some(resolve_dash_output_name(
+                req.filename.as_deref(),
+                &req.url,
+                false,
+            ));
+            return run_dual_av_download(
+                task_id,
+                sub_req,
+                a_url.clone(),
+                cfg,
+                snapshot_lock,
+                ctrl_rx,
+            )
+            .await;
         }
         (
             Some(DashTrack {
@@ -1304,7 +1389,11 @@ pub async fn run_dash_download(
             sub_req.url = v_url.clone();
             sub_req.cookie = ck.map(|s| s.to_string());
             sub_req.extra_headers = extra;
-            sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, false));
+            sub_req.filename = Some(resolve_dash_output_name(
+                req.filename.as_deref(),
+                &req.url,
+                false,
+            ));
             let cp = super::media::http_checkpoint(&task_id, &sub_req);
             return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, cp).await;
         }
@@ -1326,7 +1415,11 @@ pub async fn run_dash_download(
             sub_req.url = a_url.clone();
             sub_req.cookie = ck.map(|s| s.to_string());
             sub_req.extra_headers = extra;
-            sub_req.filename = Some(resolve_dash_output_name(req.filename.as_deref(), &req.url, true));
+            sub_req.filename = Some(resolve_dash_output_name(
+                req.filename.as_deref(),
+                &req.url,
+                true,
+            ));
             let cp = super::media::http_checkpoint(&task_id, &sub_req);
             return run_http_download(task_id, sub_req, cfg, snapshot_lock, ctrl_rx, cp).await;
         }
@@ -1363,12 +1456,8 @@ pub async fn run_dash_download(
         snap.protocol = Some(format!("DASH · {}", proto_label));
     }
 
-    let concurrency = req.max_threads.clamp(2, 16);
-    let limiter = Arc::new(SpeedLimiter::new(if req.speed_limit_bps > 0 {
-        req.speed_limit_bps
-    } else {
-        cfg.speed_limit_bps
-    }));
+    let concurrency = req.max_threads.clamp(1, 16).min(super::budget::share());
+    let limiter = Arc::new(SpeedLimiter::new(req.speed_limit_bps, cfg.speed_limit_bps));
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_segs = Arc::new(AtomicUsize::new(0));
     let active_workers = Arc::new(AtomicUsize::new(0));
@@ -1600,8 +1689,11 @@ pub async fn run_dash_download(
             .map(|m| m.len())
             .unwrap_or(0);
 
-    let use_handover =
-        should_use_browser_handover(req.browser_handover, req.handover_max_bytes, Some(combined_bytes));
+    let use_handover = should_use_browser_handover(
+        req.browser_handover,
+        req.handover_max_bytes,
+        Some(combined_bytes),
+    );
     if let Err(space_err) = check_disk_space(&req.save_dir, combined_bytes, 0, use_handover) {
         let mut snap = lock_or_recover(&snapshot_lock);
         snap.status = TaskStatus::Failed;
@@ -1919,6 +2011,8 @@ mod tests {
             original_url: None,
             audio_url: None,
             variant_id: Some(r#"tracks:["v1080","a128"]"#.to_string()),
+            sha256: None,
+            mirrors: Vec::new(),
             filename: Some("dash_movie".to_string()),
             save_dir: tmp.clone(),
             max_threads: 4,
@@ -1930,7 +2024,10 @@ mod tests {
             browser_handover: false,
             handover_max_bytes: 0,
         };
-        let snap = Arc::new(Mutex::new(ProgressSnapshot::new("dash-e2e".to_string(), &req)));
+        let snap = Arc::new(Mutex::new(ProgressSnapshot::new(
+            "dash-e2e".to_string(),
+            &req,
+        )));
         let (_tx, rx) = watch::channel(ControlSignal::Run);
         let outcome = run_dash_download("dash-e2e".to_string(), req, cfg, snap.clone(), rx)
             .await
@@ -1970,7 +2067,11 @@ mod tests {
             bomb_mpd,
         )
         .unwrap_err();
-        assert!(bomb_err.contains("超过安全上限"), "unexpected err: {}", bomb_err);
+        assert!(
+            bomb_err.contains("超过安全上限"),
+            "unexpected err: {}",
+            bomb_err
+        );
 
         // 3. Deeply nested XML (> 64 levels) -> rejected
         let mut deep_xml = String::new();

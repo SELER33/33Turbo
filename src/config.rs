@@ -7,6 +7,7 @@ pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub classify: bool,
     pub port: u16,
     pub download_dir: String,
     pub default_threads: usize,
@@ -25,6 +26,7 @@ impl Default for AppConfig {
             .to_string_lossy()
             .to_string();
         Self {
+            classify: false,
             port: 17890,
             download_dir,
             default_threads: 32,

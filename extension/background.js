@@ -26,6 +26,22 @@ async function removeProbe(port, id) {
   return false;
 }
 
+async function recoverProbe(port,taskId,id) {
+  // Retain the paused browser copy until the engine has stopped or completed.
+  try {
+    const path="/api/tasks/"+encodeURIComponent(taskId);
+    const stopped=await authFetch(port,path+"/pause",{method:"POST",signal:AbortSignal.timeout(2000)});
+    if(stopped.status===404) { await resumeOriginal(id); return; }
+    if(stopped.ok) for(let round=0;round<8;round++){
+      await new Promise(resolve=>setTimeout(resolve,150));
+      const check=await authFetch(port,path,{signal:AbortSignal.timeout(1500)});
+      if(check.status===404 || (check.ok && ["paused","cancelled","failed"].includes((await check.json()).status))){
+        await resumeOriginal(id);return;
+      }
+    }
+  } catch {}
+  notify("请检查下载进度","浏览器已保留原任务。若扩展没有继续下载，请在浏览器下载列表点继续。");
+}
 const HANDOVER_ALARM = "turbodl-handover-check";
 const ONE_GIB = 1024 * 1024 * 1024;
 // Record when this Service Worker booted to filter out historical downloads replayed on startup/reinstall.
@@ -42,6 +58,7 @@ let enginePort = 0;
 const SETTINGS_VERSION = 5;
 
 const DEFAULT_SETTINGS = {
+  completion: true,
   settingsVersion: SETTINGS_VERSION,
   enabled: true,
   autoStartOnDownload: true,
@@ -182,6 +199,8 @@ function detectMediaKind(urlStr, contentType, contentLength, totalRangeSize = 0)
   const host = u.hostname.toLowerCase();
   const ct = String(contentType || "").toLowerCase().split(";")[0].trim();
   const effectiveSize = totalRangeSize > 0 ? totalRangeSize : contentLength;
+  if (/\.(pdf|docx?|xlsx?|pptx?|epub)$/i.test(lowPath)) return {kind:"doc",label:"文档",size:effectiveSize};
+  if (effectiveSize >= 131072 && /\.(png|jpe?g|webp|avif)$/i.test(lowPath)) return {kind:"image",label:"图片",size:effectiveSize};
 
   // HLS playlist (.m3u8 / mpegurl)
   if (
@@ -310,7 +329,7 @@ function buildDisplayMediaList(rawItems) {
   }
 
   for (const item of rawItems) {
-    if (item.kind === "dash" || item.kind === "hls" || item.kind === "video" || item.kind === "audio") {
+    if (item.kind === "image" || item.kind === "doc" || item.kind === "dash" || item.kind === "hls" || item.kind === "video" || item.kind === "audio") {
       paired.push(item);
     }
   }
@@ -330,7 +349,7 @@ function updateTabMediaBadge(tabId) {
   const display = bucket ? buildDisplayMediaList(Array.from(bucket.values())) : [];
   const count = display.length;
   try {
-    chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : "" });
+    chrome.action.setTitle?.({tabId,title:count ? "33Turbo · 本页 "+count+" 个资源" : "33Turbo"});
     if (count > 0) {
       chrome.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" });
     }
@@ -711,9 +730,7 @@ async function dispatchToEngine({
   }
   const task = await res.json();
   task.reused = res.status === 200;
-  if (browserHandover) {
-    startHandoverWatcher(port);
-  }
+  startHandoverWatcher(port);
   return task;
 }
 
@@ -766,7 +783,11 @@ async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, extra
   return task;
 }
 
+let lastNotice = "";
+let lastNoticeAt = 0;
 function notify(title, message) {
+  if (lastNotice===title && Date.now()-lastNoticeAt<2200)return;
+  lastNotice=title;lastNoticeAt=Date.now();
   chrome.notifications.create({
     type: "basic",
     iconUrl: "icons/icon-128.png",
@@ -854,6 +875,19 @@ async function checkPendingHandovers(portOverride) {
         await chrome.storage.session.remove("delivery:" + meta.taskId);
       }
     }
+    const {activeIds=[]}=await chrome.storage.session.get({activeIds:[]});
+    const previous={activeIds};
+    const completed=tasks.filter(t=>t.status==="finished" && previous.activeIds.includes(t.id));
+    if(settings.completion && completed.length)notify("下载完成",completed.length===1?completed[0].filename:completed.length+" 个文件已保存");
+    const live = tasks.filter(t=>["running","queued","handover"].includes(t.status));
+    const ids=live.map(t=>t.id);
+    if(ids.join()!==previous.activeIds.join())await chrome.storage.session.set({activeIds:ids});
+    const total = live.reduce((n,t)=>n+(t.total_size||0),0);
+    const done = live.reduce((n,t)=>n+(t.downloaded||0),0);
+    const text = live.length ? (total && live.every(t=>t.total_size) ? Math.min(99,Math.floor(done*100/total))+"%" : "↓"+live.length)
+      : tasks.some(t=>t.status==="failed") ? "!" : tasks.some(t=>t.status==="paused") ? "Ⅱ" : tasks.some(t=>t.status==="finished") ? "✓" : "";
+    chrome.action?.setBadgeText({text});
+    chrome.action?.setBadgeBackgroundColor({color:text==="!"?"#bc4242":"#137669"});
     let hasActiveOrHandover = false;
     for (const t of tasks) {
       if (t.status === "queued" || t.status === "running" || t.status === "handover") {
@@ -1209,7 +1243,12 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           });
           const verdict = await verifyEngineTakeover(port, task.id, 1800);
           if (verdict !== "ok") {
-            if (!task.reused) await removeProbe(port, task.id);
+            if (!task.reused && !await removeProbe(port, task.id)) {
+              const outcome=await verifyEngineTakeover(port,task.id,1500);
+              if(outcome==="ok"||outcome==="waiting"){sendResponse({ok:true,handled:true,taskId:task.id});return;}
+              nativeFallback.set(url,Date.now()+5000);
+              sendResponse({ok:true,handled:false});return;
+            }
             nativeFallback.set(url, Date.now() + 5000);
             sendResponse({ ok: true, handled: false });
             return;
@@ -1375,7 +1414,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
 
       const verdict = await verifyEngineTakeover(settings.port, task.id, 1800);
       if (verdict !== "ok") {
-        if (!task.reused) await removeProbe(settings.port, task.id);
+        if (!task.reused && !await removeProbe(settings.port, task.id)) {
+          await recoverProbe(settings.port,task.id,item.id); return;
+        }
         await resumeOriginal(item.id);
         return;
       }
@@ -1383,7 +1424,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       try {
         await chrome.downloads.cancel(item.id);
       } catch {
-        if (!task.reused) await removeProbe(settings.port, task.id);
+        if (!task.reused && !await removeProbe(settings.port, task.id)) {
+          await recoverProbe(settings.port,task.id,item.id); return;
+        }
         await resumeOriginal(item.id);
         return;
       }

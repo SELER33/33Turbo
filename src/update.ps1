@@ -16,7 +16,8 @@ function Invoke-Local($route, $method) {
     Invoke-RestMethod -Uri "$base/$route" -Headers @{Authorization="Bearer $token"} -Method $method -MaximumRedirection 0 -TimeoutSec 3
 }
 function Install-Engine {
-    $process = Start-Process -FilePath $target -ArgumentList @('install','--silent','--port',"$port") -WindowStyle Hidden -PassThru -Wait
+    $process = Start-Process -FilePath $target -ArgumentList @('install','--silent','--port',"$port") -WindowStyle Hidden -PassThru
+    if (!$process.WaitForExit(15000)) { throw "Install timed out" }
     if ($process.ExitCode -ne 0) { throw 'Installation failed' }
 }
 function Verify-Package($file, $signature, $keyXml) {

@@ -71,6 +71,8 @@ pub async fn run_dual_av_download(
         original_url: req.original_url.clone(),
         audio_url: None,
         variant_id: None,
+        sha256: None,
+        mirrors: Vec::new(),
         filename: Some(if video_is_hls {
             "video_track".to_string()
         } else {
@@ -98,6 +100,8 @@ pub async fn run_dual_av_download(
         original_url: None,
         audio_url: None,
         variant_id: None,
+        sha256: None,
+        mirrors: Vec::new(),
         filename: Some(if audio_is_hls {
             "audio_track".to_string()
         } else {

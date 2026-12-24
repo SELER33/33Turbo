@@ -46,3 +46,7 @@ Last Updated / 更新日期: 2026-12-23
 
 - Repository: https://github.com/SELER33/33Turbo
 - Issues / Contact: https://github.com/SELER33/33Turbo/issues
+
+## v1.5.0
+
+近期保存目录和画质偏好保存在本机。下载普通文件时，用户提供的备用地址会收到不带原网站 Cookie 的试读请求。校验在本机完成。导出地址会去掉查询参数和片段，链接路径仍可能包含私人信息，分享前请检查。
