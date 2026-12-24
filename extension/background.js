@@ -259,7 +259,10 @@ function buildDisplayMediaList(rawItems) {
   const paired = [];
   const videos = rawItems.filter((x) => x.kind === "dash-video");
   const audios = rawItems.filter((x) => x.kind === "dash-audio");
-  const bestAudio = audios.slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+  function streamGroup(item) {
+    try { return new URL(item.url).pathname.match(/^(.*)-1-\d+\.m4s$/i)?.[1]; }
+    catch { return null; }
+  }
 
   // Already-paired av-mp4 items (e.g. from Bilibili playinfo)
   const seenKeys = new Set();
@@ -271,8 +274,14 @@ function buildDisplayMediaList(rawItems) {
   }
 
   // Auto-pair sniffed DASH video.m4s + best audio.m4s into one-click 有声 MP4!
-  if (videos.length > 0 && bestAudio) {
+  if (videos.length > 0 && audios.length) {
     for (const v of videos) {
+      if (paired.some(item => item.url === v.url)) continue;
+      const group = streamGroup(v);
+      const matches = audios.filter(a => group ? streamGroup(a) === group : audios.length === 1)
+        .sort((a,b) => (b.size || 0) - (a.size || 0));
+      const bestAudio = matches[0];
+      if (!bestAudio) { paired.push(v); continue; }
       const k = `paired:${v.key}`;
       if (seenKeys.has(k)) continue;
       seenKeys.add(k);
@@ -280,6 +289,11 @@ function buildDisplayMediaList(rawItems) {
         key: k,
         url: v.url,
         audioUrl: bestAudio.url,
+        groupTitle: group,
+        quality: v.quality,
+        audioOptions: matches.map((a, i) => ({
+          url: a.url, label: "音轨 " + (i + 1) + (a.size ? " · " + (a.size / 1048576).toFixed(1) + " MB" : "")
+        })),
         kind: "av-mp4",
         label: v.quality ? `有声 MP4 · ${v.quality}` : "有声 MP4",
         filename: v.filename,
@@ -1135,9 +1149,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         const useHandover = settings.syncToBrowserDownloads !== false;
         const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
         const task = await dispatchToEngine({
-          url: msg.url,
+          url: await chooseMediaSource(msg.url, msg.backups),
           originalUrl: msg.url,
-          audioUrl: msg.audioUrl || null,
+          audioUrl: await chooseMediaSource(msg.audioUrl || null, msg.audioBackups),
           variantId: msg.variantId || null,
           filename: msg.filename || null,
           referer: msg.referer || null,
@@ -1402,4 +1416,31 @@ if (typeof module !== "undefined" && module.exports) {
     buildDisplayMediaList,
     parseTotalFromContentRange
   };
+}
+
+// Only race site-provided HTTPS CDN alternatives. Never forward cookies or follow redirects.
+async function chooseMediaSource(primary, backups) {
+  if (!Array.isArray(backups) || !backups.length) return primary;
+  const allowed = raw => {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" && !u.username && !u.password && !u.port &&
+        /(^|\.)bilivideo\.(com|cn)$/i.test(u.hostname);
+    } catch { return false; }
+  };
+  if (!allowed(primary)) return primary;
+  const urls = [...new Set([primary, ...backups.filter(allowed)])].slice(0, 4);
+  if (urls.length < 2) return primary;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    return await Promise.any(urls.map(async url => {
+      const r = await fetch(url, { headers: { Range: "bytes=0-1023" }, credentials: "omit",
+        redirect: "error", signal: controller.signal, cache: "no-store" });
+      if (![200, 206].includes(r.status) || /text\/|json/i.test(r.headers.get("content-type") || "") ||
+          !(await r.body.getReader().read()).value?.length) throw Error("unavailable");
+      return url;
+    }));
+  } catch { return primary; }
+  finally { clearTimeout(timer); controller.abort(); }
 }

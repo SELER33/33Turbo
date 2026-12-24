@@ -46,6 +46,7 @@ pub struct DashInspectResult {
     pub drm_protected: bool,
     pub total_duration_secs: f64,
     pub has_audio: bool,
+    pub audio_options: Vec<serde_json::Value>,
     pub variants: Vec<DashVariant>,
 }
 
@@ -941,6 +942,9 @@ pub async fn inspect_dash_mpd(
         drm_protected: parsed.drm_protected,
         total_duration_secs: parsed.total_duration_secs,
         has_audio,
+        audio_options: parsed.audio_tracks.iter().map(|t| serde_json::json!({
+            "id": t.id, "label": format!("{} {} {}", t.bandwidth.map(|b| format!("{} kbps", b / 1000)).unwrap_or_default(), t.codecs.as_deref().unwrap_or(""), t.id)
+        })).collect(),
         variants,
     })
 }
@@ -1233,17 +1237,21 @@ pub async fn run_dash_download(
     }
 
     // Pick requested variant_id or default highest quality video + best audio
-    let chosen_video = if let Some(ref vid) = req.variant_id {
+    let pair = req.variant_id.as_deref().and_then(|v| v.strip_prefix("tracks:"))
+        .and_then(|v| serde_json::from_str::<[String; 2]>(v).ok());
+    let video_id = pair.as_ref().map(|p| &p[0]).or(req.variant_id.as_ref());
+    let chosen_video = if let Some(vid) = video_id {
         parsed
             .video_tracks
             .iter()
             .find(|t| t.id == *vid)
-            .or_else(|| parsed.video_tracks.first())
-            .cloned()
+            .cloned().ok_or("所选画质已失效，请刷新页面重新选择")?.into()
     } else {
         parsed.video_tracks.first().cloned()
     };
-    let chosen_audio = parsed.audio_tracks.first().cloned();
+    let chosen_audio = if let Some([_, audio]) = pair {
+        Some(parsed.audio_tracks.iter().find(|t| t.id == audio).cloned().ok_or("所选音轨已失效，请刷新页面重新选择")?)
+    } else { parsed.audio_tracks.first().cloned() };
 
     // Fast path: SingleFile DASH (SegmentBase / direct BaseURL .m4s/.mp4) -> reuse full Range engine!
     match (&chosen_video, &chosen_audio) {
@@ -1865,6 +1873,7 @@ mod tests {
                         </AdaptationSet>
                         <AdaptationSet mimeType="audio/mp4">
                           <SegmentTemplate timescale="48000" duration="192000" initialization="/init_$RepresentationID$.mp4" media="/seg_$RepresentationID$_$Number$.m4s" startNumber="1"/>
+                          <Representation id="a256" bandwidth="256000" codecs="mp4a.40.2"/>
                           <Representation id="a128" bandwidth="128000" codecs="mp4a.40.2"/>
                         </AdaptationSet>
                       </Period>
@@ -1902,13 +1911,14 @@ mod tests {
         assert!(inspect.has_audio);
         assert_eq!(inspect.variants.len(), 1);
         assert_eq!(inspect.variants[0].id, "v1080");
+        assert_eq!(inspect.audio_options.len(), 2);
 
         // 2. Download & mux into playable dual-track MP4
         let req = DownloadRequest {
             url: format!("http://{}/manifest.mpd", addr),
             original_url: None,
             audio_url: None,
-            variant_id: Some("v1080".to_string()),
+            variant_id: Some(r#"tracks:["v1080","a128"]"#.to_string()),
             filename: Some("dash_movie".to_string()),
             save_dir: tmp.clone(),
             max_threads: 4,

@@ -43,6 +43,11 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.4.0
+
+- **Quality selection** — Pick a same-name video source or inspect HLS/DASH for available resolutions and audio tracks. Audio labels depend on site metadata.
+- **Fallback** — Race up to four eligible Bilibili HTTPS CDN sources without cookies before downloading, keeping the original URL if all probes fail. Ordinary HTTP transfers reduce concurrency on sustained throughput drops or HTTP 429/503, respect Retry-After (seconds or HTTP date, capped at one day), and recover gradually.
+
 ## ⚡ Quick Start (30 Seconds)
 
 ### 1. Install the Browser Extension

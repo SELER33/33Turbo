@@ -37,7 +37,7 @@ async function fixture(t){
  if(key==='/v.m4s')return setTimeout(()=>res.end(track(1000,17)),1300);
  if(key==='/bad'){res.writeHead(404);return res.end();}
  if(key.startsWith('/s')){return setTimeout(()=>res.end(Buffer.alloc(2048,Number(key[2]))),250);}
- if(key==='/throttle'&&hits[key]===1){res.writeHead(429);return res.end();}
+ if(key==='/throttle'&&hits[key]===1){res.writeHead(429,{'Retry-After':'2'});return res.end();}
  const bytes=Buffer.alloc(131072,77);
  res.writeHead(200,{'Content-Length':bytes.length});res.end(bytes);
  });
@@ -121,8 +121,10 @@ test('CLI mirror selection, SHA-256, throttled retry and log privacy',{timeout:3
  const dest=path.join(f.out,'ok.bin');
  await f.cli(['get',f.url+'/bad','--mirror',f.url+'/good','--sha256',sum,'--no-proxy','-o',dest]);
  assert.equal(fs.statSync(dest).size,131072);
+ const started=Date.now();
  const {id}=await f.api('tasks',{url:f.url+'/throttle?signature=DO_NOT_RECORD',cookie:'private=DO_NOT_RECORD'});
  await until(async()=> (await f.api('tasks/'+id)).status==='finished');
+ assert.ok(Date.now()-started>=1950);
  assert.ok(f.hits['/throttle']>=2);
  for(const name of ['history.json','engine.log'])if(fs.existsSync(path.join(f.root,name)))assert.ok(!fs.readFileSync(path.join(f.root,name),'utf8').includes('DO_NOT_RECORD'));
 });

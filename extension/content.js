@@ -232,6 +232,12 @@
           key: `bili-pi:${location.pathname}:${v.id}`,
           url: vUrl,
           audioUrl,
+          groupTitle: cleanTitle,
+          backups: v.backupUrl || v.backup_url,
+          audioOptions: dash.audio.filter(a => a.baseUrl || a.base_url).map(a => ({
+            url: a.baseUrl || a.base_url, backups: a.backupUrl || a.backup_url,
+            label: [a.bandwidth ? Math.round(a.bandwidth / 1000) + " kbps" : "音轨 " + a.id, a.codecs].filter(Boolean).join(" ")
+          })),
           kind: "av-mp4",
           label: codec ? `有声 MP4 · ${qName} (${codec})` : `有声 MP4 · ${qName}`,
           quality: qName,

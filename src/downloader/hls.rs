@@ -36,6 +36,7 @@ pub struct HlsVariant {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_url: Option<String>,
+    pub audio_options: Vec<serde_json::Value>,
     pub bandwidth: Option<u64>,
     pub resolution: Option<String>,
     pub codecs: Option<String>,
@@ -186,6 +187,7 @@ fn parse_m3u8(manifest_anchor_url: &str, base_url: &str, text: &str) -> Result<P
     if lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF:")) {
         // First collect separate audio groups from `#EXT-X-MEDIA:TYPE=AUDIO,...`
         // Priority per group: DEFAULT=YES (2) > AUTOSELECT=YES (1) > first listed (0)
+        let mut choices: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
         let mut audio_groups: HashMap<String, (u8, String)> = HashMap::new();
         for line in &lines {
             if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
@@ -204,6 +206,9 @@ fn parse_m3u8(manifest_anchor_url: &str, base_url: &str, text: &str) -> Result<P
                     continue;
                 };
                 if let Ok(resolved_audio) = resolve_hls_url(manifest_anchor_url, base_url, uri_raw) {
+                    choices.entry(group_id.clone()).or_default().push(serde_json::json!({
+                        "url": resolved_audio, "label": attrs.get("NAME").or_else(|| attrs.get("LANGUAGE")).unwrap_or(group_id)
+                    }));
                     let is_default = attrs
                         .get("DEFAULT")
                         .map(|s| s.eq_ignore_ascii_case("YES"))
@@ -271,6 +276,7 @@ fn parse_m3u8(manifest_anchor_url: &str, base_url: &str, text: &str) -> Result<P
                     variants.push(HlsVariant {
                         url: resolved,
                         audio_url,
+                        audio_options: attrs.get("AUDIO").and_then(|g| choices.get(g)).cloned().unwrap_or_default(),
                         bandwidth,
                         resolution,
                         codecs,
@@ -1422,6 +1428,10 @@ mod tests {
             ParsedPlaylist::Master { variants } => {
                 assert_eq!(variants.len(), 2);
                 assert_eq!(variants[0].url, "https://media.example.com/hls/video/1080p.m3u8");
+                assert_eq!(
+                    variants[0].audio_options.len(), 2
+                );
+                assert_eq!(variants[0].audio_options[0]["label"], "English");
                 assert_eq!(
                     variants[0].audio_url.as_deref(),
                     Some("https://media.example.com/hls/audio/zh.m3u8")

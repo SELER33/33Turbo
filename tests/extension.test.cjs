@@ -176,3 +176,19 @@ test('Show the installer only before a completed download or successful host det
   for(const id of ['downloadEngineBtn','installHint'])assert.equal(hidden[id],!['new','failed'].includes(state));
  }
 });
+
+test('CDN selection ignores unrelated hosts and falls back when all probes fail', async () => {
+  const source = read('extension/background.js');
+  const seen = [];
+  const choose = vm.runInNewContext(source.slice(source.indexOf('async function chooseMediaSource')) + '\nchooseMediaSource', {
+    URL, AbortController, setTimeout, clearTimeout, fetch: async (url, options) => {
+      seen.push(url);
+      assert.equal(options.credentials, 'omit');
+      return new Response(new Uint8Array([1]), {status: url.includes('good.') ? 206 : 503});
+    }
+  });
+  const main='https://main.bilivideo.com/v', good='https://good.bilivideo.com/v';
+  assert.equal(await choose(main,['https://evilbilivideo.com/v',good]),good);
+  assert.deepEqual(seen,[main,good]);
+  assert.equal(await choose(main,['https://bad.bilivideo.cn/v']),main);
+});

@@ -215,6 +215,7 @@ pub(super) struct SharedTask {
     pub(super) url_expires_at: Option<Instant>,
     pub(super) split_locked: bool,
     pub(super) dynamic_limit: usize,
+    pub(super) retry_until: Option<Instant>,
     pub(super) throttled_until: Option<Instant>,
     pub(super) split_cooldown_until: Option<Instant>,
     pub(super) last_url_refresh_at: Option<Instant>,

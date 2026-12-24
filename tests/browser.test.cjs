@@ -28,7 +28,12 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  const urls=parseBatchUrls("https://example.org/[01-03].zip");
  document.getElementById('batchModeBtn').click();
  const base="https://github.com/SELER33/33Turbo/releases/latest";
- if(calls.length===3&&calls[0]===base+"/download/33Turbo.exe"&&calls[2]===base&&urls.length===3&&urls[2].endsWith("03.zip")&&document.getElementById('batchUrls').getClientRects().length)document.body.dataset.smoke="passed";
+ detectedMediaItems=[1080,720].map(p=>({kind:"av-mp4",url:"https://example.org/"+p,filename:"film_"+p+"p.mp4",label:"MP4",audioOptions:[{label:"128 kbps",url:"a"},{label:"64 kbps",url:"b"}]}));
+ renderMediaList();
+ const choose=field=>{const el=document.querySelector('[data-choice="'+field+'"]');el.value="1";el.dispatchEvent(new Event("change",{bubbles:true}));};
+ choose("source");choose("audio");
+ const ok=document.querySelectorAll("#mediaList .task").length===1&&document.querySelector("#mediaList button").dataset.idx==="1"&&tracksFor(detectedMediaItems[1]).ai===1;
+ if(ok&&calls.length===3&&calls[0]===base+"/download/33Turbo.exe"&&calls[2]===base&&urls.length===3&&urls[2].endsWith("03.zip")&&document.getElementById('batchUrls').getClientRects().length)document.body.dataset.smoke="passed";
  </script>`);
  const file=path.join(dir,'test.html');fs.writeFileSync(file,html);
  const r=spawnSync(exe,['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','--disable-extensions','--user-data-dir='+path.join(dir,'profile'),'--dump-dom',pathToFileURL(file).href],{encoding:'utf8',timeout:35000,windowsHide:true,maxBuffer:4*1024*1024});

@@ -265,22 +265,80 @@ function fmtDuration(sec) {
   return m >= 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}分${r}秒`;
 }
 
+const mediaChoices = new Map();
+function groupVideos(items) {
+  const groups = new Map();
+  items.forEach((m, i) => {
+    const name = m.groupTitle || (m.filename || "").replace(/[._ -]?\d{3,4}p(?=\.\w+$)/i, "");
+    const key = name && ["av-mp4", "video"].includes(m.kind)
+      ? JSON.stringify([m.kind, m.referer, name]) : i;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
+  });
+  return [...groups.values()];
+}
+
+function picker(title, field, labels, chosen, idx) {
+  if (labels.length < 2) return "";
+  return '<label style="display:block;margin:6px 0">' + title +
+    ' <select style="max-width:75%" data-choice="' + field + '" data-idx="' + idx + '">' +
+    labels.map((label, i) => '<option value="' + i + '"' + (i === chosen ? ' selected' : '') +
+      '>' + esc(label) + '</option>').join("") + '</select></label>';
+}
+
+function tracksFor(item) {
+  const info = hlsInspectCache.get(item.url)?.info;
+  const state = mediaChoices.get(item.url) || {};
+  const vi = info?.variants?.[state.video] ? state.video : 0;
+  const variant = info?.variants?.[vi];
+  const audio = variant?.audio_options || info?.audio_options || item.audioOptions || [];
+  const ai = audio[state.audio] ? state.audio :
+    Math.max(0, audio.findIndex(a => a.url && a.url === (variant?.audio_url || item.audioUrl)));
+  return { vi, ai, audio, variant };
+}
+
+document.getElementById("mediaList").addEventListener("change", e => {
+  const { choice, idx } = e.target.dataset;
+  if (!choice) return;
+  const value = Number(e.target.value);
+  if (choice === "source") {
+    const indices = groupVideos(detectedMediaItems).find(g => g.includes(Number(idx)));
+    if (!indices) return;
+    for (const i of indices) mediaChoices.set("group:" + detectedMediaItems[i].url, detectedMediaItems[indices[value]].url);
+  } else {
+    const url = detectedMediaItems[idx].url;
+    const state = choice === "video" ? {} : mediaChoices.get(url) || {};
+    state[choice] = value;
+    mediaChoices.set(url, state);
+  }
+  renderMediaList();
+});
+
 function renderMediaList() {
   const tabBtn = document.getElementById("mediaTabBtn");
   const summary = document.getElementById("mediaSummary");
   const listEl = document.getElementById("mediaList");
   const count = detectedMediaItems.length;
   tabBtn.textContent = count > 0 ? `🎬 本页媒体 (${count})` : "🎬 本页媒体";
-  summary.textContent = count > 0 ? `当前页面已嗅探到 ${count} 个音视频流` : "当前页面暂未嗅探到音视频";
+  summary.textContent = count > 0 ? `找到 ${count} 个音视频来源，有多种画质时可在下方选择` : "请先在网页上播放视频或音频";
 
   if (!count) {
     listEl.innerHTML =
-      '<div class="empty">播放网页视频或音频后，这里会自动捕获 HLS (M3U8) 视频流与直链音视频，点一下即可用 Rust 多线程高速下载并自动无损合成。</div>';
+      '<div class="empty">播放后重新打开此面板，选择画质，再点「下载」。</div>';
     return;
   }
 
-  listEl.innerHTML = detectedMediaItems
-    .map((m, idx) => {
+  listEl.innerHTML = groupVideos(detectedMediaItems)
+    .map(indices => {
+      const selected = mediaChoices.get("group:" + detectedMediaItems[indices[0]].url);
+      const idx = indices.find(i => detectedMediaItems[i].url === selected) ?? indices[0];
+      const m = detectedMediaItems[idx];
+      const { vi, ai, audio } = tracksFor(m);
+      const sourcePicker = picker("视频画质", "source", indices.map((i, n) => {
+        const x = detectedMediaItems[i];
+        return x.quality || x.filename?.match(/\d{3,4}p/i)?.[0] || (x.size ? fmtBytes(x.size) : "视频 " + (n + 1));
+      }), indices.indexOf(idx), idx);
+      const audioPicker = picker("音质或音轨", "audio", audio.map(a => a.label), ai, idx);
       let host = "";
       try {
         host = new URL(m.url).hostname;
@@ -312,22 +370,9 @@ function renderMediaList() {
           const info = insp.info;
           if (info.drm_protected) {
             inspectHtml = `<div class="task-err">检测到 DRM 版权加密（Widevine/PlayReady），不支持绕过下载</div>`;
-          } else if (m.kind === "dash" && info.variants && info.variants.length) {
-            const dur = fmtDuration(info.total_duration_secs);
-            const audioTxt = info.has_audio ? " · 含音轨自动合流 MP4" : "";
-            inspectHtml = `<div class="hls-variants"><div class="muted-small" style="width:100%">${dur ? "时长 " + esc(dur) : "MPEG-DASH"}${audioTxt}</div>${info.variants
-              .map(
-                (v, vi) =>
-                  `<button class="variant-chip" data-mact="dl-dash-variant" data-idx="${safeInt(idx)}" data-vidx="${safeInt(vi)}">⬇ ${esc(v.label)}</button>`
-              )
-              .join("")}</div>`;
-          } else if (info.is_master && info.variants && info.variants.length) {
-            inspectHtml = `<div class="hls-variants">${info.variants
-              .map(
-                (v, vi) =>
-                  `<button class="variant-chip" data-mact="dl-variant" data-idx="${safeInt(idx)}" data-vidx="${safeInt(vi)}">⬇ ${esc(v.label)}</button>`
-              )
-              .join("")}</div>`;
+          } else if (info.variants?.length) {
+            inspectHtml = picker("视频画质", "video", info.variants.map(v => v.label), vi, idx)
+              || '<div class="muted-small">' + esc(info.variants[0].label) + '</div>';
           } else {
             const dur = fmtDuration(info.total_duration_secs);
             const enc = info.encrypted ? " · AES-128 自动解密" : "";
@@ -346,14 +391,14 @@ function renderMediaList() {
             </div>
             <div class="actions">
               ${safeKind === "hls" || safeKind === "dash" ? `<button class="btn-mini" data-mact="inspect" data-idx="${safeInt(idx)}">选画质</button>` : ""}
-              <button class="btn-mini primary" data-mact="download" data-idx="${safeInt(idx)}">${safeKind === "av-mp4" || safeKind === "dash" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
+              <button class="btn-mini primary" data-mact="download" data-idx="${safeInt(idx)}">${safeKind === "av-mp4" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
             </div>
           </div>
           <div class="task-meta" style="margin-top:5px">
             <span>${esc(sizeTxt)}</span>
             <span>${esc(host)}</span>
           </div>
-          ${inspectHtml}
+          ${sourcePicker}${inspectHtml}${audioPicker}
         </div>
       `;
     })
@@ -799,7 +844,9 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
   const item = detectedMediaItems[idx];
   if (!item) return;
 
-  const act = btn.dataset.mact;
+  const { variant: selectedTrack, audio, ai } = tracksFor(item);
+  const act = btn.dataset.mact === "download" && selectedTrack
+    ? (item.kind === "dash" ? "dl-dash-variant" : "dl-variant") : btn.dataset.mact;
   if (act === "inspect") {
     hlsInspectCache.set(item.url, { loading: true });
     renderMediaList();
@@ -825,7 +872,7 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
   let suggestedName =
     (item.kind === "hls" || item.kind === "dash") && activeTabTitle ? activeTabTitle : item.filename;
   if (act === "dl-variant") {
-    const vidx = parseInt(btn.dataset.vidx, 10);
+    const vidx = tracksFor(item).vi;
     const insp = hlsInspectCache.get(item.url);
     const variant = insp?.info?.variants?.[vidx];
     if (!variant) return;
@@ -835,11 +882,11 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
       suggestedName = `${activeTabTitle}_${variant.resolution}`;
     }
   } else if (act === "dl-dash-variant") {
-    const vidx = parseInt(btn.dataset.vidx, 10);
+    const vidx = tracksFor(item).vi;
     const insp = hlsInspectCache.get(item.url);
     const variant = insp?.info?.variants?.[vidx];
     if (!variant) return;
-    variantId = variant.id;
+    variantId = audio[ai] ? "tracks:" + JSON.stringify([variant.id, audio[ai].id]) : variant.id;
     if (variant.height && activeTabTitle) {
       suggestedName = `${activeTabTitle}_${variant.height}P.mp4`;
     }
@@ -849,7 +896,9 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
     await sendBg({
       type: "DOWNLOAD_MEDIA",
       url: targetUrl,
-      audioUrl,
+      audioUrl: audio[ai]?.url || audioUrl,
+      backups: item.backups,
+      audioBackups: audio[ai]?.backups,
       variantId,
       filename: suggestedName,
       referer: item.referer,
@@ -857,9 +906,9 @@ document.getElementById("mediaList").addEventListener("click", async (e) => {
       port: currentPort
     });
     showToast(
-      audioUrl || item.kind === "dash"
-        ? "已开始高速下载视频+音频轨，完成后将自动无损合成为有声 MP4"
-        : "已开始高速下载媒体流，可在「下载任务」查看进度"
+      audioUrl || (item.kind === "dash" && audio.length)
+        ? "已开始下载，完成后会自动把画面和声音合成一个视频"
+        : "已开始下载，可在「下载任务」查看进度"
     );
     // Switch to Tasks tab automatically so user sees live progress immediately!
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === "tasks"));

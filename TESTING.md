@@ -1,9 +1,9 @@
-# 33Turbo v1.3.3 回归验证
+# 33Turbo v1.4.0 回归验证
 
 Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录运行 `.\test-local.ps1`，依赖已缓存时可附加 `-Offline`。构建使用 Cargo.lock，无需额外 npm 包。
 
 - 38 项 Rust 测试覆盖下载调度、安全、音视频解析、缓存完整性和 AI 配置备份还原。
-- 16 项扩展模拟测试覆盖安装按钮显示条件、浏览器接管、超时回退、真实点击要求、媒体识别和批量解析。
+- 17 项扩展模拟测试覆盖备用线路筛选、安装按钮显示条件、浏览器接管、超时回退、真实点击要求、媒体识别和批量解析。
 - 3 项 MCP 子进程测试覆盖初始化、工具发现、格式错误及非法输入。
 - 10 项端到端测试执行 Debug 引擎和本地 HTTP 服务，覆盖跨端口引擎复用、忙时关闭保护、HLS、DASH、音视频双轨跨进程恢复、换链、取消清理、CLI 镜像、AI 配置及六个 MCP 工具。测试用的 TURBO_TEST_HOME 仅在 Debug 构建生效，勿将测试目录指向日常配置。
 - `node --test tests/browser.test.cjs` 在已安装的 Chrome 和 Edge 中分别运行真实弹窗页面，使用全新临时配置及模拟扩展 API。设置 REQUIRE_BROWSERS=1 可要求两者均在场。实际商店安装、Native Messaging 和真实站点权限仍需独立验收。
@@ -13,4 +13,4 @@ Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录�
 
 运行 `./tests/update.test.ps1` 验证签名、版本绑定、篡改和错误密钥。运行 `./package-stores.ps1` 构建商店包。Chrome 商店正式分配的 ID 必须与受信列表匹配，提交前核验。
 
-标签构建结束后，在持有 Windows 发布密钥的受信电脑上核对 GitHub 构建来源及 SHA-256，然后运行 `./sign-update.ps1 -Binary ./33Turbo.exe -Version 1.3.3` 并把 33Turbo.exe.sig 附加到对应发行版。密钥仅在发布账户的 Windows CNG 中。更换密钥前需要先通过当前密钥发布信任新公钥的过渡版。
+标签构建结束后，在持有 Windows 发布密钥的受信电脑上核对 GitHub 构建来源及 SHA-256，然后运行 `./sign-update.ps1 -Binary ./33Turbo.exe -Version 1.4.0` 并把 33Turbo.exe.sig 附加到对应发行版。密钥仅在发布账户的 Windows CNG 中。更换密钥前需要先通过当前密钥发布信任新公钥的过渡版。

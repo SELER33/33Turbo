@@ -1,6 +1,6 @@
 [package]
 name = "turbo-dl"
-version = "1.3.3"
+version = "1.4.0"
 edition = "2021"
 description = "PCL2 ModNet-inspired high-speed multi-connection HTTP/1.1 downloader with Chrome/Edge MV3 extension"
 
@@ -9,6 +9,7 @@ name = "Turbo-DL"
 path = "src/main.rs"
 
 [dependencies]
+httpdate = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn", "http2", "stream", "gzip", "deflate"] }
 axum = "0.7"

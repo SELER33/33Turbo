@@ -155,6 +155,7 @@ pub(super) async fn run_http_download(
             url_expires_at: exp,
             split_locked: false,
             dynamic_limit: max_threads,
+            retry_until: None,
             throttled_until: None,
             split_cooldown_until: None,
             last_url_refresh_at: None,
@@ -196,6 +197,7 @@ pub(super) async fn run_http_download(
             url_expires_at: initial_expiry,
             split_locked: false,
             dynamic_limit: max_threads,
+            retry_until: None,
             throttled_until: None,
             split_cooldown_until: None,
             last_url_refresh_at: None,
@@ -488,6 +490,19 @@ pub(super) async fn run_http_download(
                     detail
                 )))
             } else {
+                // A sustained drop with several connections can signal a server-side bandwidth cap.
+                // Let existing ranges finish, but stop adding connections during recovery.
+                if st.throttled_until.is_none() && st.active_workers >= 3
+                    && req.speed_limit_bps == 0 && speed_samples.len() >= 20
+                {
+                    let recent: u64 = speed_samples.iter().take(10).sum();
+                    let prior: u64 = speed_samples.iter().skip(10).take(10).sum();
+                    if recent > 0 && recent < prior / 2 {
+                        st.dynamic_limit = st.active_workers.div_ceil(2).max(1);
+                        st.throttled_until = Some(now + Duration::from_secs(10));
+                        speed_limit_low = recent / 10;
+                    }
+                }
                 if st.throttled_until.is_some_and(|t| Instant::now() >= t) {
                     st.dynamic_limit = (st.dynamic_limit + 1).min(max_threads);
                     st.throttled_until = if st.dynamic_limit < max_threads {
@@ -496,13 +511,14 @@ pub(super) async fn run_http_download(
                         None
                     };
                 }
-                let max_threads = st.dynamic_limit;
+                let cooling = st.retry_until.is_some_and(|t| now < t);
+                let max_threads = if cooling { 0 } else { st.dynamic_limit };
                 // Only schedule extra/recovery workers after initial metadata (file + total_size or retry of seg 0) is ready.
                 let has_metadata = st.file.is_some();
 
                 if !has_metadata {
                     // Initial probe failed — retry segment 0 after backoff if no worker is running
-                    if st.active_workers == 0 {
+                    if !cooling && st.active_workers == 0 {
                         if let Some(seg0) = st.segments.get_mut(0) {
                             let ready = seg0.next_retry_at.map(|t| now >= t).unwrap_or(true);
                             if seg0.state == SegmentState::Error

@@ -168,7 +168,15 @@ async fn worker_run(
     if matches!(status.as_u16(), 429 | 503) {
         let mut st = lock_or_recover(&shared);
         st.dynamic_limit = (st.dynamic_limit / 2).max(1);
-        st.throttled_until = Some(Instant::now() + Duration::from_secs(10));
+        let now = Instant::now();
+        let failures = st.segments.iter().find(|s| s.id == seg_id).map_or(0, |s| s.fail_count);
+        let delay = resp.headers().get("retry-after").and_then(|h| h.to_str().ok())
+            .and_then(|h| h.trim().parse::<u64>().ok().or_else(|| {
+                httpdate::parse_http_date(h).ok()?.duration_since(std::time::SystemTime::now()).ok().map(|d| d.as_secs() + 1)
+            })).unwrap_or(2u64 << failures.min(5)).clamp(1, 86400);
+        let until = st.retry_until.unwrap_or(now).max(now + Duration::from_secs(delay));
+        st.retry_until = Some(until);
+        st.throttled_until = Some(until + Duration::from_secs(10));
     }
     if !status.is_success() {
         // Automatic HTTP/2 fallback when an HTTP/1.1 initial probe is rejected with 426/505/400 or non-expired 403.
