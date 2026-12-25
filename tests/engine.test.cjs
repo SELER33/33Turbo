@@ -31,6 +31,9 @@ async function fixture(t){
  }
  const source=http.createServer((req,res)=>{
  const key=req.url.split('?')[0];hits[key]=(hits[key]||0)+1;
+ if(key==='/jump.m3u8'){res.writeHead(302,{Location:'http://127.0.0.1:'+hits.blockedPort+'/blocked'});return res.end();}
+ if(key==='/jump'){hits.sourceCredentials=!!req.headers.cookie && !!req.headers.authorization && !req.headers.referer?.includes('private');res.writeHead(302,{Location:'/land'});return res.end();}
+ if(key==='/land' && (req.headers.cookie||req.headers.authorization||req.headers.referer))hits.leak=true;
  if(key==='/h.m3u8')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
  if(key==='/d.mpd')return res.end('<MPD type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="2" media="s$Number$.ts" startNumber="1"/><Representation id="v1" bandwidth="30000" width="640" height="480"/></AdaptationSet></Period></MPD>');
  if(key==='/a.m4s')return res.end(track(48000,34));
@@ -43,7 +46,7 @@ async function fixture(t){
  res.writeHead(200,{'Content-Length':bytes.length});res.end(bytes);
  });
  source.listen(0,'127.0.0.1');await once(source,'listening');
- const url='http://127.0.0.1:'+source.address().port;
+ const url='http://127.0.0.1:'+source.address().port;env.TURBO_TEST_PUBLIC_ORIGIN=url;
  const temp=http.createServer();temp.listen(0,'127.0.0.1');await once(temp,'listening');
  const port=temp.address().port;await new Promise(r=>temp.close(r));
  fs.writeFileSync(path.join(root,'config.json'),JSON.stringify({download_dir:out,port,proxy_mode:'none'}));
@@ -107,11 +110,12 @@ test('MCP real engine download, progress, list, batch, control and directory res
  const batch=await rpc('download_batch',{urls:[f.url+'/a',f.url+'/b']});
  const summary=JSON.parse(batch.result.content[0].text);assert.equal(summary.count,2);
  const controlled=await rpc('control_task',{task_ids:summary.tasks.map(x=>x.task_id),action:'delete'});
- assert.ok(JSON.parse(controlled.result.content[0].text).tasks.every(x=>x.ok));
+ assert.ok(JSON.parse(controlled.result.content[0].text).tasks.every(x=>!x.ok));
  const speed=await rpc('speedtest',{wait:false},{TURBO_TEST_SPEED_URL:f.url+'/benchmark'});
  assert.equal(speed.result.isError,false);await until(()=>f.hits['/benchmark']>0);
  await f.api('speedtest/stop',{});
- assert.equal((await rpc('control_task',{task_id:info.task_id,action:'delete'})).result.isError,false);
+ assert.equal((await rpc('control_task',{task_id:info.task_id,action:'delete'})).result.isError,true);
+ for(const url of ['http://127.0.0.1:1','http://[::1]','http://169.254.169.254','http://192.168.1.1'])assert.equal((await rpc('download_file',{url})).result.isError,true);
  assert.equal((await rpc('download_file',{url:f.url+'/denied',save_dir:'../unsafe'})).result.isError,true);
  assert.equal((await rpc('download_file',{url:f.url+'/denied'},{TURBO_MCP_READONLY:'1'})).result.isError,true);
  assert.equal(f.hits['/denied'],undefined);
@@ -203,7 +207,7 @@ test('one owner across ports, shared native and MCP clients, busy shutdown prote
  await assert.rejects(f.api('shutdown',{}),/409/);
  const rpc={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_tasks',arguments:{}}};
  const response=await f.cli(['mcp','--port',other],JSON.stringify(rpc)+'\n');
- assert.ok(response.includes(task.id));
+ assert.equal(JSON.parse(response).result.isError,false);assert.ok(!response.includes(task.id));
  assert.equal(token(),original);
  await f.stop();
  await f.start();
@@ -278,4 +282,59 @@ test('Queue moves alter actual start order and reject stale targets', {timeout:2
  await f.api('tasks/'+hold+'/cancel', {});
  await until(async()=> (await f.api('tasks/'+a)).status==='finished');
  assert.deepEqual(Object.keys(f.hits).filter(k=>/^\/order-[abc]$/.test(k)),['/order-c','/order-b','/order-a']);
+});
+
+test('MCP owner can list and delete only own tasks, browser sees both', {timeout:20000},async t=>{
+ const f=await fixture(t),url=f.url+'/owner';
+ const blocked=http.createServer((req,res)=>{f.hits.privateHit=true;res.end('unexpected');});
+ blocked.listen(0,'127.0.0.1');await once(blocked,'listening');f.hits.blockedPort=blocked.address().port;
+ t.after(()=>{blocked.closeAllConnections();blocked.close();});
+ const browser=await f.api('tasks',{url});
+ const child=f.startProc(['mcp','--port',String(f.port)]);
+ try {
+ const lines=require('node:readline').createInterface({input:child.stdout})[Symbol.asyncIterator]();
+ let id=0;
+ async function call(name,args={}){
+  child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++id,method:'tools/call',params:{name,arguments:args}})+'\n');
+  return JSON.parse((await lines.next()).value).result;
+ }
+ const own=JSON.parse((await call('download_file',{url,wait:true})).content[0].text).task_id;
+ assert.ok(own&&own!==browser.id);
+ assert.deepEqual(JSON.parse((await call('list_tasks')).content[0].text).tasks.map(x=>x.task_id),[own]);
+ assert.ok((await f.api('tasks')).some(x=>x.id===own));
+ assert.equal((await call('control_task',{task_id:browser.id,action:'delete'})).isError,true);
+ assert.equal((await call('control_task',{task_id:own,action:'delete'})).isError,false);
+ assert.equal((await call('download_batch',{urls:[url,'http://localhost/private']})).isError,true);
+ assert.equal((await call('inspect_media',{url:'http://127.0.0.1:1/no.m3u8'})).isError,true);
+ assert.equal((await call('inspect_media',{url:f.url+'/jump.m3u8'})).isError,true);
+ assert.ok(f.hits['/jump.m3u8']);assert.equal(f.hits.privateHit,undefined);
+ }finally{const exited=once(child,'exit');child.stdin.end();await exited;}
+});
+
+test('redirect removes login headers and private referrer, file reaches disk',async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/jump',cookie:'sid=DO_NOT_RECORD',referer:f.url+'/private?token=DO_NOT_RECORD',extra_headers:{authorization:'Bearer DO_NOT_RECORD'}});
+ await until(async()=> (await f.api('tasks/'+id)).status==='finished');
+ assert.ok(f.hits.sourceCredentials);
+ assert.ok(f.hits['/land']);
+ assert.equal(f.hits.leak,undefined);
+ assert.equal(fs.statSync((await f.api('tasks/'+id)).save_path).size,131072);
+});
+
+test('legacy signed checkpoint migrates to DPAPI and survives a second startup',async t=>{
+ const f=await fixture(t);
+ await f.stop();
+ const id=crypto.randomUUID(),temp=path.join(f.out,'legacy.bin.turbodl'),url=f.url+'/legacy?signature=DO_NOT_RECORD';
+ fs.writeFileSync(temp,Buffer.alloc(1024));
+ const file=path.join(f.root,'checkpoints',id+'.json');
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ fs.writeFileSync(file,JSON.stringify({task_id:id,url,effective_url:url,save_dir:f.out,total_size:131072,supports_range:true,downloaded:1024,max_threads:1,filename:'legacy.bin',temp_path:temp,final_path:path.join(f.out,'legacy.bin'),segments:[{id:0,start:0,end:131072,done:1024,state:'downloading'}]}));
+ for(let i=0;i<2;i++){
+  if(i)await f.stop();
+  await f.start();
+  assert.equal((await f.api('tasks/'+id)).status,'paused');
+  const blob=fs.readFileSync(file);
+  assert.ok(blob.toString('ascii',0,15).startsWith('33Turbo-DPAPI-1'));
+  assert.ok(!blob.includes('DO_NOT_RECORD'));
+ }
 });

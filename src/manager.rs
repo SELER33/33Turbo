@@ -109,6 +109,7 @@ impl DownloadManager {
             url: "http://127.0.0.1/mock".to_string(),
             original_url: None,
             audio_url: None,
+            mcp_owner: None,
             variant_id: None,
             sha256: None,
             mirrors: Vec::new(),
@@ -193,6 +194,7 @@ impl DownloadManager {
                 url: snap.url.clone(),
                 original_url: None,
                 audio_url: None,
+                mcp_owner: None,
                 variant_id: None,
                 sha256: snap.expected_sha256.clone(),
                 mirrors: Vec::new(),
@@ -237,16 +239,9 @@ impl DownloadManager {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let raw = match fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let mut cp: ResumeCheckpoint = match serde_json::from_str(&raw) {
-                Ok(c) => c,
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
+            let Ok(raw) = fs::read(&path) else { continue };
+            let Some(mut cp) = crate::vault::decode::<ResumeCheckpoint>(&raw) else {
+                continue;
             };
             if !media::safe_id(&cp.task_id) && cp.task_id != "cli" {
                 continue;
@@ -259,6 +254,9 @@ impl DownloadManager {
                 || cp.final_path.is_symlink()
             {
                 continue;
+            }
+            if crate::vault::legacy(&raw) {
+                save_checkpoint_disk(&cp);
             }
             if !cp.temp_path.is_file() || cp.total_size.is_none() {
                 let _ = fs::remove_file(&path);
@@ -313,6 +311,7 @@ impl DownloadManager {
                 url: cp.url.clone(),
                 original_url: cp.original_url.clone(),
                 audio_url: None,
+                mcp_owner: cp.mcp_owner.clone(),
                 variant_id: None,
                 sha256: cp.sha256.clone(),
                 mirrors: Vec::new(),
@@ -448,7 +447,8 @@ impl DownloadManager {
         {
             let mut map = lock_or_recover(&self.tasks);
             if let Some(existing) = map.values().find(|e| {
-                e.req.url == req.url
+                e.req.mcp_owner == req.mcp_owner
+                    && e.req.url == req.url
                     && e.req.audio_url == req.audio_url
                     && e.req.variant_id == req.variant_id
                     && e.req.sha256 == req.sha256
@@ -612,6 +612,10 @@ impl DownloadManager {
         resume_from: Option<ResumeCheckpoint>,
     ) {
         let mgr = self.clone();
+        let mut cfg = cfg;
+        if req.mcp_owner.is_some() {
+            cfg.restrict_network();
+        }
         let task_id_for_cb = id.clone();
         tokio::spawn(async move {
             let _transfer = crate::downloader::budget::Transfer::begin();
@@ -714,8 +718,8 @@ impl DownloadManager {
                 Err(_) => {
                     // If a partial checkpoint was saved on failure, keep it loaded in TaskEntry for resume/replace-url.
                     let cp_path = checkpoint_file_path(&task_id_for_cb);
-                    if let Ok(raw) = fs::read_to_string(&cp_path) {
-                        if let Ok(cp) = serde_json::from_str::<ResumeCheckpoint>(&raw) {
+                    if let Ok(raw) = fs::read(&cp_path) {
+                        if let Some(cp) = crate::vault::decode::<ResumeCheckpoint>(&raw) {
                             let mut map = lock_or_recover(&mgr.tasks);
                             if let Some(entry) = map.get_mut(&task_id_for_cb) {
                                 entry.checkpoint = Some(cp);
@@ -829,11 +833,17 @@ impl DownloadManager {
             return Err("仅支持 http:// 或 https:// 下载链接".to_string());
         }
 
-        let cfg = self.get_config();
+        let mut cfg = self.get_config();
 
         {
             let mut map = lock_or_recover(&self.tasks);
             if let Some(e) = map.get_mut(id) {
+                if e.req.mcp_owner.is_some() {
+                    cfg.restrict_network();
+                    if !crate::security::public_url(&trimmed) {
+                        return Err("仅允许访问公网下载地址".into());
+                    }
+                }
                 if media::is_media(&e.req) {
                     let mut s = lock_or_recover(&e.snapshot);
                     if e.running_spawned
@@ -879,7 +889,7 @@ impl DownloadManager {
                 }
             }
         }
-        let (expected_size, fallback_ua, fallback_ref, fallback_extra) = {
+        let (expected_size, fallback_ua) = {
             let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
             let snap = lock_or_recover(&entry.snapshot);
@@ -893,17 +903,12 @@ impl DownloadManager {
             if !cp.temp_path.is_file() {
                 return Err("断点缓存文件 .turbodl 已丢失，无法换链续传".to_string());
             }
-            (
-                cp.total_size,
-                entry.req.user_agent.clone(),
-                entry.req.referer.clone(),
-                entry.req.extra_headers.clone(),
-            )
+            (cp.total_size, entry.req.user_agent.clone())
         };
 
         let ua_to_use = new_ua.clone().or(fallback_ua);
-        let ref_to_use = new_referer.clone().or(fallback_ref);
-        let extra_to_use = new_extra_headers.unwrap_or(fallback_extra);
+        let ref_to_use = new_referer.clone();
+        let extra_to_use = new_extra_headers.unwrap_or_default();
 
         // Probe new URL & verify remote file size matches existing checkpoint before overwriting!
         let probed_final_url = probe_replacement_url(
@@ -926,32 +931,23 @@ impl DownloadManager {
                 .ok_or_else(|| "断点缓存已不可用".to_string())?;
 
             cp.url = trimmed.clone();
-            cp.original_url = new_original_url.clone().or_else(|| cp.original_url.clone());
+            cp.original_url = new_original_url.clone();
             cp.effective_url = probed_final_url.clone();
-            if let Some(ref r) = ref_to_use {
-                cp.referer = Some(r.clone());
-            }
+            cp.referer = ref_to_use.clone();
+            cp.extra_headers.clear();
             if let Some(ref u) = ua_to_use {
                 cp.user_agent = Some(u.clone());
             }
             save_checkpoint_disk(&cp);
 
             entry.req.url = trimmed.clone();
-            if let Some(o) = new_original_url {
-                entry.req.original_url = Some(o);
-            }
-            if let Some(r) = ref_to_use {
-                entry.req.referer = Some(r);
-            }
-            if let Some(c) = new_cookie {
-                entry.req.cookie = Some(c);
-            }
+            entry.req.original_url = new_original_url;
+            entry.req.referer = ref_to_use;
+            entry.req.cookie = new_cookie;
             if let Some(u) = ua_to_use {
                 entry.req.user_agent = Some(u);
             }
-            if !extra_to_use.is_empty() {
-                entry.req.extra_headers = extra_to_use;
-            }
+            entry.req.extra_headers = extra_to_use;
 
             {
                 let mut snap = lock_or_recover(&entry.snapshot);
@@ -1117,6 +1113,11 @@ impl DownloadManager {
         Ok(updated)
     }
 
+    pub fn owned_by(&self, id: &str, owner: &str) -> bool {
+        lock_or_recover(&self.tasks)
+            .get(id)
+            .is_some_and(|entry| entry.req.mcp_owner.as_deref() == Some(owner))
+    }
     pub fn list_tasks(&self) -> Vec<ProgressSnapshot> {
         let map = lock_or_recover(&self.tasks);
         let mut list: Vec<ProgressSnapshot> = map
@@ -1442,6 +1443,7 @@ mod tests {
                 url: format!("http://{}/item/{}", addr, i),
                 original_url: None,
                 audio_url: None,
+                mcp_owner: None,
                 variant_id: None,
                 sha256: None,
                 mirrors: Vec::new(),

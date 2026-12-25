@@ -116,7 +116,7 @@ pub(crate) async fn transfer(
     let partial = dir.join(format!("{name}.turbodl"));
     let mut resume = fs::read(checkpoint_file_path(&id))
         .ok()
-        .and_then(|data| serde_json::from_slice::<ResumeCheckpoint>(&data).ok())
+        .and_then(|data| crate::vault::decode::<ResumeCheckpoint>(&data))
         .filter(|cp| {
             cp.task_id == id
                 && cp.url == url
@@ -143,6 +143,7 @@ pub(crate) async fn transfer(
         url,
         original_url: None,
         audio_url: None,
+        mcp_owner: None,
         variant_id: None,
         sha256: None,
         mirrors: Vec::new(),

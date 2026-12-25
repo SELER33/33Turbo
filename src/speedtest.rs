@@ -156,6 +156,9 @@ async fn run_speedtest_inner(
     let mut chosen: Option<(String, String)> = None;
     let mut last_err = String::from("无法连接到测速节点");
     for (name, url) in &targets {
+        if cfg.public_only && !crate::security::public_url(url) {
+            continue;
+        }
         if *cancel_rx.borrow() {
             return;
         }
@@ -167,7 +170,10 @@ async fn run_speedtest_inner(
         if let Ok(v) = HeaderValue::from_str(&cfg.default_user_agent) {
             headers.insert(USER_AGENT, v);
         }
-        let Some(_slot) = crate::downloader::budget::spare() else { last_err="下载正在使用所有连接，请稍后测速".into();break; };
+        let Some(_slot) = crate::downloader::budget::spare() else {
+            last_err = "下载正在使用所有连接，请稍后测速".into();
+            break;
+        };
         let probe = tokio::time::timeout(
             Duration::from_secs(4),
             client.get(url).headers(headers).send(),
@@ -224,7 +230,9 @@ async fn run_speedtest_inner(
         let c_rx = cancel_rx.clone();
         let d_rx = done_rx.clone();
         handles.push(tokio::spawn(async move {
-            let Some(_slot) = crate::downloader::budget::spare() else {return;};
+            let Some(_slot) = crate::downloader::budget::spare() else {
+                return;
+            };
             active.fetch_add(1, Ordering::Relaxed);
             struct Dec(Arc<AtomicUsize>);
             impl Drop for Dec {

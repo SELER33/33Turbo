@@ -7,6 +7,8 @@ pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(skip)]
+    pub public_only: bool,
     pub classify: bool,
     pub port: u16,
     pub download_dir: String,
@@ -26,6 +28,7 @@ impl Default for AppConfig {
             .to_string_lossy()
             .to_string();
         Self {
+            public_only: false,
             classify: false,
             port: 17890,
             download_dir,
@@ -56,6 +59,12 @@ impl AppConfig {
             }
         }
         Self::default()
+    }
+
+    pub fn restrict_network(&mut self) {
+        self.public_only = true;
+        self.proxy_mode = "none".into();
+        self.custom_proxy.clear();
     }
 
     pub fn sanitize(&mut self) {
@@ -168,7 +177,7 @@ fn parse_windows_proxy_server(server: &str) -> Option<String> {
     https_val.or(http_val)
 }
 
+#[cfg(all(not(test), debug_assertions))]
+use crate::debug_dirs as dirs;
 #[cfg(test)]
 use crate::test_dirs as dirs;
-#[cfg(all(not(test),debug_assertions))]
-use crate::debug_dirs as dirs;

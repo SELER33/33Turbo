@@ -12,6 +12,7 @@ mod server;
 mod setup_ai;
 mod speedtest;
 mod update;
+mod vault;
 
 use clap::{Parser, Subcommand};
 use config::AppConfig;
@@ -135,7 +136,9 @@ fn main() {
     // Chrome/Edge passes `chrome-extension://<id>/` (and on Windows `--parent-window=<hwnd>`) as args.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let is_native_host = raw_args.iter().any(|a| {
-        a.starts_with("chrome-extension://") || a.starts_with("extension://") || a == "--native-host"
+        a.starts_with("chrome-extension://")
+            || a.starts_with("extension://")
+            || a == "--native-host"
     });
     if is_native_host {
         native_host::run_native_host();
@@ -181,41 +184,43 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Some(Commands::Install { port, silent }) => match portable::perform_portable_install(port) {
-            Ok(outcome) => {
-                println!("33Turbo 安装完成！");
-                println!("  扩展目录   : {}", outcome.extension_dir.display());
-                println!("  宿主机清单 : {}", outcome.manifest_path.display());
-                println!(
-                    "  引擎状态   : {} (127.0.0.1:{})",
-                    if outcome.engine_running {
-                        "运行中"
-                    } else {
-                        "未就绪"
-                    },
-                    outcome.port
-                );
-                if outcome.already_installed_here {
-                    println!("  说明       : 已同步更新扩展文件与当前路径注册表。");
+        Some(Commands::Install { port, silent }) => {
+            match portable::perform_portable_install(port) {
+                Ok(outcome) => {
+                    println!("33Turbo 安装完成！");
+                    println!("  扩展目录   : {}", outcome.extension_dir.display());
+                    println!("  宿主机清单 : {}", outcome.manifest_path.display());
+                    println!(
+                        "  引擎状态   : {} (127.0.0.1:{})",
+                        if outcome.engine_running {
+                            "运行中"
+                        } else {
+                            "未就绪"
+                        },
+                        outcome.port
+                    );
+                    if outcome.already_installed_here {
+                        println!("  说明       : 已同步更新扩展文件与当前路径注册表。");
+                    }
+                    if !silent {
+                        portable::show_portable_setup_guide(&outcome);
+                    }
                 }
-                if !silent {
-                    portable::show_portable_setup_guide(&outcome);
+                Err(e) => {
+                    eprintln!("{}", downloader::media::redact(&format!("安装失败: {}", e)));
+                    if !silent {
+                        portable::show_error_dialog("33Turbo 安装失败", &e);
+                    }
+                    std::process::exit(1);
                 }
             }
-            Err(e) => {
-                eprintln!("安装失败: {}", e);
-                if !silent {
-                    portable::show_error_dialog("33Turbo 安装失败", &e);
-                }
-                std::process::exit(1);
-            }
-        },
+        }
         Some(Commands::Uninstall) => match portable::perform_uninstall() {
             Ok(()) => {
                 println!("33Turbo 已卸载：已停止后台引擎并清理 Chrome / Edge Native Messaging 注册表项。");
             }
             Err(e) => {
-                eprintln!("卸载失败: {}", e);
+                eprintln!("{}", downloader::media::redact(&format!("卸载失败: {}", e)));
                 std::process::exit(1);
             }
         },
@@ -232,7 +237,7 @@ fn main() {
                     println!("  允许扩展 : {}", extension_id.join(", "));
                 }
                 Err(e) => {
-                    eprintln!("注册失败: {}", e);
+                    eprintln!("{}", downloader::media::redact(&format!("注册失败: {}", e)));
                     std::process::exit(1);
                 }
             }
@@ -257,18 +262,22 @@ fn main() {
                 Ok(Some(file)) => file,
                 Ok(None) => return,
                 Err(e) => {
-                    eprintln!("Cannot acquire engine lock: {e}");
+                    eprintln!(
+                        "{}",
+                        downloader::media::redact(&format!("Cannot acquire engine lock: {e}"))
+                    );
                     std::process::exit(1);
                 }
             };
-            let _ = std::fs::remove_file(security::session_token_path().with_file_name("engine.port"));
+            let _ =
+                std::fs::remove_file(security::session_token_path().with_file_name("engine.port"));
             let mgr = DownloadManager::new(cfg);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("failed to build tokio runtime");
             if let Err(e) = rt.block_on(server::run_server(mgr, port, session_token)) {
-                eprintln!("[Error] {}", e);
+                eprintln!("{}", downloader::media::redact(&format!("[Error] {}", e)));
                 std::process::exit(1);
             }
             security::remove_session_token();
@@ -288,7 +297,7 @@ fn main() {
                     "install"
                 },
             ) {
-                eprintln!("{e}");
+                eprintln!("{}", downloader::media::redact(&format!("{e}")));
                 std::process::exit(1);
             }
         }
@@ -321,6 +330,7 @@ fn main() {
                 url,
                 original_url: None,
                 audio_url: None,
+                mcp_owner: None,
                 variant_id: None,
                 sha256: None,
                 mirrors: Vec::new(),
@@ -345,7 +355,12 @@ fn main() {
     }
 }
 
-async fn run_cli_get(req: DownloadRequest, cfg: AppConfig, mirror: Vec<String>, sha256: Option<String>) {
+async fn run_cli_get(
+    req: DownloadRequest,
+    cfg: AppConfig,
+    mirror: Vec<String>,
+    sha256: Option<String>,
+) {
     let snapshot = Arc::new(Mutex::new(ProgressSnapshot::new("cli".to_string(), &req)));
     let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
     let started = Instant::now();
@@ -370,7 +385,9 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig, mirror: Vec<String>, 
                 "\r[{}] {} / {} | {}/s | 线程 {}/{} | 分片 {}   ",
                 pct,
                 fmt_bytes(s.downloaded),
-                s.total_size.map(fmt_bytes).unwrap_or_else(|| "?".to_string()),
+                s.total_size
+                    .map(fmt_bytes)
+                    .unwrap_or_else(|| "?".to_string()),
                 fmt_bytes(s.speed_bps),
                 s.active_threads,
                 s.max_threads,
@@ -401,7 +418,10 @@ async fn run_cli_get(req: DownloadRequest, cfg: AppConfig, mirror: Vec<String>, 
         }
         Err(e) => {
             printer.abort();
-            eprintln!("\n下载失败: {}", e);
+            eprintln!(
+                "{}",
+                downloader::media::redact(&format!("\n下载失败: {}", e))
+            );
             std::process::exit(1);
         }
     }

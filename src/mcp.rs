@@ -1,6 +1,8 @@
 use crate::config::AppConfig;
 use crate::downloader::is_dash_url;
-use crate::native_host::{is_port_listening, spawn_detached_engine, wait_for_port, wait_for_session_token};
+use crate::native_host::{
+    is_port_listening, spawn_detached_engine, wait_for_port, wait_for_session_token,
+};
 use crate::security;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Method, StatusCode};
@@ -19,22 +21,34 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
     let cfg = AppConfig::load();
     let port = port_override.unwrap_or(cfg.port);
 
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "[33Turbo MCP] Tokio runtime init failed: {}", e);
+            let _ = writeln!(
+                io::stderr(),
+                "[33Turbo MCP] Tokio runtime init failed: {}",
+                crate::downloader::media::redact(&e.to_string())
+            );
             std::process::exit(1);
         }
     };
 
     let client = match Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .build()
     {
         Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "[33Turbo MCP] HTTP client init failed: {}", e);
+            let _ = writeln!(
+                io::stderr(),
+                "[33Turbo MCP] HTTP client init failed: {}",
+                crate::downloader::media::redact(&e.to_string())
+            );
             std::process::exit(1);
         }
     };
@@ -75,8 +89,12 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
         let maybe_resp = rt.block_on(handle_jsonrpc_message(&client, port, req));
         if let Some(resp) = maybe_resp {
             if let Some(token) = progress {
-                if let Some(text) = resp.pointer("/result/content/0/text").and_then(Value::as_str) {
-                    if serde_json::from_str::<Value>(text).is_ok_and(|v| v["status"] == "finished") {
+                if let Some(text) = resp
+                    .pointer("/result/content/0/text")
+                    .and_then(Value::as_str)
+                {
+                    if serde_json::from_str::<Value>(text).is_ok_and(|v| v["status"] == "finished")
+                    {
                         let _ = write_json_line(
                             &mut writer,
                             &json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":1,"total":1,"message":"33Turbo 下载完成"}}),
@@ -92,7 +110,8 @@ pub fn run_mcp_stdio(port_override: Option<u16>) {
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
-    let encoded = serde_json::to_string(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let encoded =
+        serde_json::to_string(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writer.write_all(encoded.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
@@ -132,7 +151,7 @@ fn tool_err(message: &str) -> Value {
     json!({
         "content": [{
             "type": "text",
-            "text": message
+            "text": crate::downloader::media::redact(message)
         }],
         "isError": true
     })
@@ -172,7 +191,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "list_tasks",
-            "description": "List 33Turbo tasks.",
+            "description": "List only tasks created by this MCP connection. Use the browser extension for earlier tasks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -219,7 +238,11 @@ pub(crate) fn mcp_tools_schema() -> Value {
     ])
 }
 
-pub(crate) async fn handle_jsonrpc_message(client: &Client, port: u16, req: Value) -> Option<Value> {
+pub(crate) async fn handle_jsonrpc_message(
+    client: &Client,
+    port: u16,
+    req: Value,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -260,10 +283,16 @@ pub(crate) async fn handle_jsonrpc_message(client: &Client, port: u16, req: Valu
             ))
         }
         "ping" => Some(json_rpc_result(req_id, json!({}))),
-        "tools/list" => Some(json_rpc_result(req_id, json!({ "tools": mcp_tools_schema() }))),
+        "tools/list" => Some(json_rpc_result(
+            req_id,
+            json!({ "tools": mcp_tools_schema() }),
+        )),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let res = dispatch_tool_call(client, port, name, args).await;
             Some(json_rpc_result(req_id, res))
         }
@@ -279,11 +308,15 @@ fn ensure_engine_and_token(port: u16) -> Result<String, String> {
     if !is_port_listening(port) {
         spawn_detached_engine(port)?;
         if !wait_for_port(port, Duration::from_secs(5)) {
-            return Err(format!("无法自动启动本地 33Turbo 引擎 (127.0.0.1:{})", port));
+            return Err(format!(
+                "无法自动启动本地 33Turbo 引擎 (127.0.0.1:{})",
+                port
+            ));
         }
     }
-    wait_for_session_token(Duration::from_secs(3))
-        .ok_or_else(|| "无法读取 ~/.turbo-dl/session.token，请确认本地 33Turbo 引擎已运行".to_string())
+    wait_for_session_token(Duration::from_secs(3)).ok_or_else(|| {
+        "无法读取 ~/.turbo-dl/session.token，请确认本地 33Turbo 引擎已运行".to_string()
+    })
 }
 
 async fn api_request(
@@ -298,9 +331,30 @@ async fn api_request(
     let port = security::active_port().unwrap_or(port);
     let url = format!("http://127.0.0.1:{}{}", port, path);
 
+    static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let owner = OWNER.get_or_init(|| uuid::Uuid::new_v4().to_string());
+    if method != Method::GET {
+        let check = client
+            .get(format!("http://127.0.0.1:{port}/api/health"))
+            .bearer_auth(&token)
+            .header("x-33turbo-mcp", owner)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|_| "无法确认本机引擎版本")?;
+        if check
+            .headers()
+            .get("x-33turbo-isolation")
+            .and_then(|v| v.to_str().ok())
+            != Some("1")
+        {
+            return Err("请将下载引擎升级至 1.5.2 或更新版本".into());
+        }
+    }
     for attempt in 0..2u8 {
         let mut req = client
             .request(method.clone(), &url)
+            .header("x-33turbo-mcp", owner)
             .header(AUTHORIZATION, format!("Bearer {}", token));
         if let Some(ref b) = body {
             let text = serde_json::to_string(b).map_err(|e| format!("序列化请求失败: {}", e))?;
@@ -312,6 +366,15 @@ async fn api_request(
             .map_err(|e| format!("请求本地 33Turbo 引擎失败: {}", e))?;
 
         let status = resp.status();
+        if status.is_success()
+            && resp
+                .headers()
+                .get("x-33turbo-isolation")
+                .and_then(|v| v.to_str().ok())
+                != Some("1")
+        {
+            return Err("引擎未启用任务隔离，请更新引擎".into());
+        }
         if status == StatusCode::UNAUTHORIZED && attempt == 0 {
             if let Some(fresh) = security::read_session_token() {
                 token = fresh;
@@ -388,8 +451,12 @@ async fn dispatch_tool_call(client: &Client, port: u16, name: &str, args: Value)
                     if !seen.insert(id) {
                         continue;
                     }
-                    let r = handle_control_task(client, port, json!({"task_id":id,"action":args["action"]}))
-                        .await;
+                    let r = handle_control_task(
+                        client,
+                        port,
+                        json!({"task_id":id,"action":args["action"]}),
+                    )
+                    .await;
                     if r["isError"] == true {
                         results.push(json!({"task_id":id,"error":r["content"][0]["text"]}));
                     } else {
@@ -414,7 +481,7 @@ async fn handle_download_file(client: &Client, port: u16, args: Value) -> Value 
         .map(|s| s.trim())
         .unwrap_or("");
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        return tool_err("参数 url 必须是有效的 http:// 或 https:// 链接");
+        return tool_err("参数 url 必须是有效的 HTTP 或 HTTPS 链接");
     }
 
     let threads = args
@@ -459,10 +526,11 @@ async fn handle_download_file(client: &Client, port: u16, args: Value) -> Value 
         }
     }
 
-    let (status, created) = match api_request(client, port, Method::POST, "/api/tasks", Some(payload)).await {
-        Ok(v) => v,
-        Err(e) => return tool_err(&e),
-    };
+    let (status, created) =
+        match api_request(client, port, Method::POST, "/api/tasks", Some(payload)).await {
+            Ok(v) => v,
+            Err(e) => return tool_err(&e),
+        };
     if !status.is_success() {
         return tool_err(&extract_api_error(status, &created));
     }
@@ -513,8 +581,14 @@ async fn handle_download_file(client: &Client, port: u16, args: Value) -> Value 
                         }));
                     }
                     "failed" | "cancelled" => {
-                        let err_msg = task.get("error").and_then(|v| v.as_str()).unwrap_or("下载未完成");
-                        return tool_err(&format!("任务 {} 状态 {}: {}", task_id, cur_status, err_msg));
+                        let err_msg = task
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("下载未完成");
+                        return tool_err(&format!(
+                            "任务 {} 状态 {}: {}",
+                            task_id, cur_status, err_msg
+                        ));
                     }
                     "paused" => {
                         return tool_ok(json!({
@@ -587,11 +661,18 @@ async fn handle_download_batch(client: &Client, port: u16, args: Value) -> Value
         }
     }
 
-    let (status, resp) =
-        match api_request(client, port, Method::POST, "/api/tasks/batch", Some(payload)).await {
-            Ok(v) => v,
-            Err(e) => return tool_err(&e),
-        };
+    let (status, resp) = match api_request(
+        client,
+        port,
+        Method::POST,
+        "/api/tasks/batch",
+        Some(payload),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return tool_err(&e),
+    };
     if !status.is_success() {
         return tool_err(&extract_api_error(status, &resp));
     }
@@ -661,7 +742,7 @@ async fn handle_list_tasks(client: &Client, port: u16, args: Value) -> Value {
                         "speed_bps": t.get("speed_bps").cloned().unwrap_or(Value::Null),
                         "avg_speed_bps": t.get("avg_speed_bps").cloned().unwrap_or(Value::Null),
                         "active_threads": t.get("active_threads").cloned().unwrap_or(Value::Null),
-                        "error": t.get("error").cloned().unwrap_or(Value::Null)
+                        "error": t.get("error").and_then(Value::as_str).map(|e|json!(crate::downloader::media::redact(e))).unwrap_or(Value::Null)
                     })
                 })
                 .collect()
@@ -701,7 +782,11 @@ async fn handle_control_task(client: &Client, port: u16, args: Value) -> Value {
         "retry" => (Method::POST, format!("/api/tasks/{}/retry", task_id)),
         "start_now" => (Method::POST, format!("/api/tasks/{}/start-now", task_id)),
         "delete" => (Method::DELETE, format!("/api/tasks/{}", task_id)),
-        _ => return tool_err("不支持的 action（允许: pause, resume, cancel, retry, start_now, delete）"),
+        _ => {
+            return tool_err(
+                "不支持的 action（允许: pause, resume, cancel, retry, start_now, delete）",
+            )
+        }
     };
 
     let (status, resp) = match api_request(client, port, method, &path, None).await {
@@ -727,7 +812,7 @@ async fn handle_inspect_media(client: &Client, port: u16, args: Value) -> Value 
         .map(|s| s.trim())
         .unwrap_or("");
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        return tool_err("参数 url 必须是有效的 http:// 或 https:// 媒体清单链接");
+        return tool_err("参数 url 必须是有效的 HTTP 或 HTTPS 媒体清单链接");
     }
     let endpoint = if is_dash_url(url) {
         "/api/dash/inspect"
@@ -745,10 +830,11 @@ async fn handle_inspect_media(client: &Client, port: u16, args: Value) -> Value 
         }
     }
 
-    let (status, resp) = match api_request(client, port, Method::POST, endpoint, Some(payload)).await {
-        Ok(v) => v,
-        Err(e) => return tool_err(&e),
-    };
+    let (status, resp) =
+        match api_request(client, port, Method::POST, endpoint, Some(payload)).await {
+            Ok(v) => v,
+            Err(e) => return tool_err(&e),
+        };
     if !status.is_success() {
         return tool_err(&extract_api_error(status, &resp));
     }
@@ -790,7 +876,8 @@ async fn handle_speedtest(client: &Client, port: u16, args: Value) -> Value {
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(15) {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let (st, snap) = match api_request(client, port, Method::GET, "/api/speedtest", None).await {
+        let (st, snap) = match api_request(client, port, Method::GET, "/api/speedtest", None).await
+        {
             Ok(v) => v,
             Err(e) => return tool_err(&e),
         };

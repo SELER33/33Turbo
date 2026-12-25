@@ -914,7 +914,7 @@ pub(super) async fn run_hls_single_track(
                 };
                 let resp_res = send_media_request_safe(
                     &c_ref,
-                    using_proxy,
+                    using_proxy,req_c.mcp_owner.is_some(),
                     &anchor_c,
                     &seg.url,
                     &ua_c,
@@ -1096,6 +1096,7 @@ pub(super) async fn run_hls_single_track(
             snap.resumable = true;
             // Re-running this task_id will automatically skip already-saved `.seg` files in `seg_dir`!
             return Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                mcp_owner: req.mcp_owner.clone(),
                 sha256: None,
                 task_id: task_id.clone(),
                 url: req.url.clone(),
@@ -1426,6 +1427,7 @@ mod tests {
             url: format!("http://{}/master.m3u8", addr),
             original_url: None,
             audio_url: None,
+            mcp_owner: None,
             variant_id: None,
             sha256: None,
             mirrors: Vec::new(),

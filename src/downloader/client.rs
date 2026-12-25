@@ -62,7 +62,9 @@ pub(crate) fn strip_sensitive_headers(extra: &HashMap<String, String>) -> HashMa
         .iter()
         .filter(|(k, _)| {
             let low = k.trim().to_ascii_lowercase();
-            low != "authorization" && low != "cookie" && ALLOWED_EXTRA_HEADERS.contains(&low.as_str())
+            low != "authorization"
+                && low != "cookie"
+                && ALLOWED_EXTRA_HEADERS.contains(&low.as_str())
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
@@ -72,11 +74,6 @@ pub(crate) fn strip_sensitive_headers(extra: &HashMap<String, String>) -> HashMa
 /// Using HTTP/2 would multiplex all range requests onto a single TCP stream, defeating mainland China speedup.
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client, String> {
     build_http_client_inner(cfg, true, true)
-}
-
-/// Build an ALPN-capable HTTP/2 + HTTP/1.1 fallback client for servers that explicitly reject HTTP/1.1.
-pub fn build_http2_client(cfg: &AppConfig) -> Result<Client, String> {
-    build_http_client_inner(cfg, false, true)
 }
 
 /// Build an HTTP/1.1 client with automatic redirects disabled so HLS/DASH sub-resources validate
@@ -90,6 +87,58 @@ pub(super) fn build_media_http2_client(cfg: &AppConfig) -> Result<Client, String
     build_http_client_inner(cfg, false, false)
 }
 
+fn origin_ref(raw: &str, target: &str) -> Option<String> {
+    let r = Url::parse(raw).ok()?;
+    if !matches!(r.scheme(), "http" | "https")
+        || (r.scheme() == "https" && !target.starts_with("https://"))
+    {
+        return None;
+    }
+    Some(format!("{}/", r.origin().ascii_serialization()))
+}
+
+// The caller validates the first URL. Never replay credentials after a redirect.
+pub(super) async fn send_file(
+    client: &Client,
+    raw: &str,
+    mut headers: HeaderMap,
+    public_only: bool,
+) -> Result<Response, reqwest::Error> {
+    let mut current = raw.to_owned();
+    for hop in 0.. {
+        let resp = client.get(&current).headers(headers.clone()).send().await?;
+        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) || hop >= 10 {
+            return Ok(resp);
+        }
+        let Some(next) = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| resp.url().join(v).ok())
+        else {
+            return Ok(resp);
+        };
+        if !matches!(next.scheme(), "http" | "https")
+            || !next.username().is_empty()
+            || next.password().is_some()
+            || (public_only && !crate::security::public_url(next.as_str()))
+        {
+            return Ok(resp);
+        }
+        for name in [
+            "cookie",
+            "authorization",
+            "proxy-authorization",
+            "referer",
+            "origin",
+        ] {
+            headers.remove(name);
+        }
+        current = next.into();
+    }
+    unreachable!()
+}
+
 fn build_http_client_inner(
     cfg: &AppConfig,
     http1_only: bool,
@@ -99,7 +148,16 @@ fn build_http_client_inner(
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)
-        .redirect(if follow_redirects {
+        .referer(false)
+        .redirect(if follow_redirects && cfg.public_only {
+            reqwest::redirect::Policy::custom(|a| {
+                if a.previous().len() < 10 && crate::security::public_url(a.url().as_str()) {
+                    a.follow()
+                } else {
+                    a.stop()
+                }
+            })
+        } else if follow_redirects {
             reqwest::redirect::Policy::limited(10)
         } else {
             reqwest::redirect::Policy::none()
@@ -111,9 +169,13 @@ fn build_http_client_inner(
         builder = builder.http2_adaptive_window(true);
     }
 
-    if let Some(proxy_url) = resolve_proxy_url(cfg) {
-        let proxy = Proxy::all(&proxy_url)
-            .map_err(|e| format!("无效代理地址 ({}): {}", proxy_url, e))?;
+    if cfg.public_only {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(crate::security::PublicDns));
+    } else if let Some(proxy_url) = resolve_proxy_url(cfg) {
+        let proxy =
+            Proxy::all(&proxy_url).map_err(|e| format!("无效代理地址 ({}): {}", proxy_url, e))?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -131,7 +193,7 @@ pub(super) const MAX_MEDIA_SEGMENTS: usize = 20_000;
 
 /// Build request headers for a media URL (`target_url`) scoped to `manifest_url`:
 /// - `Authorization` only sent on exact Same-Origin
-/// - `Cookie` only sent on Same-Origin / Same-Site (no HTTPS -> HTTP downgrade)
+/// - `Cookie` only sent on same origin and path (no HTTPS -> HTTP downgrade)
 /// - Anti-hotlink headers (`User-Agent`, `Referer`, whitelisted extra headers) preserved
 pub(super) fn build_scoped_media_headers(
     manifest_url: &str,
@@ -149,7 +211,7 @@ pub(super) fn build_scoped_media_headers(
     if let Ok(v) = HeaderValue::from_str(ua) {
         headers.insert(USER_AGENT, v);
     }
-    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+    if let Some(r) = referer.and_then(|v| origin_ref(v, target_url)) {
         if let Ok(v) = HeaderValue::from_str(r.trim()) {
             headers.insert(REFERER, v);
         }
@@ -211,6 +273,7 @@ pub(super) async fn read_bounded_bytes(
 pub(super) async fn send_media_request_safe(
     client: &Client,
     using_proxy: bool,
+    public_only: bool,
     manifest_url: &str,
     target_url: &str,
     ua: &str,
@@ -224,8 +287,11 @@ pub(super) async fn send_media_request_safe(
     let mut current_url = target_url.to_string();
 
     for hop in 0..=MAX_REDIRECTS {
+        if public_only && !crate::security::public_url(&current_url) {
+            return Err("仅允许访问公网下载地址".into());
+        }
         validate_media_subresource_url_async(manifest_url, &current_url, using_proxy).await?;
-        let headers = build_scoped_media_headers(
+        let mut headers = build_scoped_media_headers(
             manifest_url,
             &current_url,
             ua,
@@ -234,6 +300,11 @@ pub(super) async fn send_media_request_safe(
             extra,
             byte_range,
         );
+        if hop > 0 {
+            headers.remove(COOKIE);
+            headers.remove("authorization");
+            headers.remove(REFERER);
+        }
         let resp = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
             client.get(&current_url).headers(headers).send(),
@@ -296,6 +367,7 @@ pub(super) async fn fetch_media_bytes_safe(
             let (resp, final_url) = send_media_request_safe(
                 &c,
                 using_proxy,
+                cfg.public_only,
                 &m_url,
                 &t_url,
                 &ua_s,
@@ -363,7 +435,6 @@ pub(super) fn is_http2_fallback_error(detail: &str) -> bool {
         || low.contains("protocol error")
 }
 
-
 /// Probe a replacement URL (e.g. fresh itch.io R2 / GitHub signed URL) using `Range: bytes=0-0`
 /// to verify total file size matches `expected_size` before resuming an existing checkpoint.
 pub async fn probe_replacement_url(
@@ -375,7 +446,10 @@ pub async fn probe_replacement_url(
     extra_headers: &HashMap<String, String>,
     expected_size: Option<u64>,
 ) -> Result<String, String> {
-    let client = build_http_client(cfg)?;
+    if cfg.public_only && !crate::security::public_url(url) {
+        return Err("仅允许访问公网下载地址".into());
+    }
+    let client = build_media_http_client(cfg)?;
     let mut headers = HeaderMap::new();
     apply_safe_extra_headers(&mut headers, extra_headers);
     let effective_ua = ua
@@ -384,7 +458,7 @@ pub async fn probe_replacement_url(
     if let Ok(v) = HeaderValue::from_str(effective_ua) {
         headers.insert(USER_AGENT, v);
     }
-    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+    if let Some(r) = referer.and_then(|v| origin_ref(v, url)) {
         if let Ok(v) = HeaderValue::from_str(r.trim()) {
             headers.insert(REFERER, v);
         }
@@ -398,7 +472,7 @@ pub async fn probe_replacement_url(
 
     let mut resp = match tokio::time::timeout(
         Duration::from_secs(12),
-        client.get(url).headers(headers.clone()).send(),
+        send_file(&client, url, headers.clone(), cfg.public_only),
     )
     .await
     {
@@ -406,10 +480,10 @@ pub async fn probe_replacement_url(
         Ok(Err(e)) => {
             let detail = format_error_chain(&e);
             if is_http2_fallback_error(&detail) {
-                let h2_client = build_http2_client(cfg)?;
+                let h2_client = build_media_http2_client(cfg)?;
                 tokio::time::timeout(
                     Duration::from_secs(12),
-                    h2_client.get(url).headers(headers.clone()).send(),
+                    send_file(&h2_client, url, headers.clone(), cfg.public_only),
                 )
                 .await
                 .map_err(|_| "探测新链接超时 (12s)".to_string())?
@@ -428,10 +502,10 @@ pub async fn probe_replacement_url(
             | StatusCode::BAD_REQUEST
     ) || (resp.status() == StatusCode::FORBIDDEN && !is_presigned_url_expired(url))
     {
-        if let Ok(h2_client) = build_http2_client(cfg) {
+        if let Ok(h2_client) = build_media_http2_client(cfg) {
             if let Ok(Ok(r2)) = tokio::time::timeout(
                 Duration::from_secs(12),
-                h2_client.get(url).headers(headers).send(),
+                send_file(&h2_client, url, headers, cfg.public_only),
             )
             .await
             {
@@ -505,15 +579,19 @@ pub fn is_presigned_url_expired(url: &str) -> bool {
 pub(super) async fn refresh_redirected_url(
     client: &Client,
     original_url: &str,
+    public_only: bool,
     ua: &str,
     referer: Option<&str>,
     cookie: Option<&str>,
 ) -> Option<String> {
+    if public_only && !crate::security::public_url(original_url) {
+        return None;
+    }
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(ua) {
         headers.insert(USER_AGENT, v);
     }
-    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+    if let Some(r) = referer.and_then(|v| origin_ref(v, original_url)) {
         if let Ok(v) = HeaderValue::from_str(r.trim()) {
             headers.insert(REFERER, v);
         }
@@ -527,7 +605,7 @@ pub(super) async fn refresh_redirected_url(
 
     let resp = tokio::time::timeout(
         Duration::from_secs(10),
-        client.get(original_url).headers(headers).send(),
+        send_file(client, original_url, headers, public_only),
     )
     .await
     .ok()?

@@ -1026,7 +1026,7 @@ async fn download_segmented_dash_track(
         let _slot = super::budget::permit().await;
         let (resp, _) = send_media_request_safe(
             &client,
-            using_proxy,
+            using_proxy,req.mcp_owner.is_some(),
             manifest_anchor_url,
             iu,
             ua,
@@ -1113,7 +1113,7 @@ async fn download_segmented_dash_track(
                 };
                 let resp_res = send_media_request_safe(
                     &c_ref,
-                    using_proxy,
+                    using_proxy,req_c.mcp_owner.is_some(),
                     &anchor_c,
                     &seg.url,
                     &ua_c,
@@ -2010,6 +2010,7 @@ mod tests {
             url: format!("http://{}/manifest.mpd", addr),
             original_url: None,
             audio_url: None,
+            mcp_owner: None,
             variant_id: Some(r#"tracks:["v1080","a128"]"#.to_string()),
             sha256: None,
             mirrors: Vec::new(),

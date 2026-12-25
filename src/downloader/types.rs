@@ -10,6 +10,8 @@ use super::BASE_CONNECT_TIMEOUT_MS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
+    #[serde(default)]
+    pub mcp_owner: Option<String>,
     pub url: String,
     #[serde(default)]
     pub original_url: Option<String>,
@@ -60,6 +62,8 @@ pub enum ControlSignal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeCheckpoint {
+    #[serde(default)]
+    pub mcp_owner: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
     pub task_id: String,

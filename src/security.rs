@@ -11,19 +11,30 @@ use crate::native_host::TRUSTED_EXTENSION_IDS;
 
 /// Acquire a Mutex without panicking if a worker previously poisoned it.
 pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Generate a 256-bit cryptographically random hex token using UUID v4 (CSPRNG-backed).
 pub fn generate_random_hex_token() -> String {
-    format!("{:x}{:x}", uuid::Uuid::new_v4().as_simple(), uuid::Uuid::new_v4().as_simple())
+    format!(
+        "{:x}{:x}",
+        uuid::Uuid::new_v4().as_simple(),
+        uuid::Uuid::new_v4().as_simple()
+    )
 }
 
 // Windows releases this exclusive file lock even after abnormal termination.
 pub fn claim_engine() -> io::Result<Option<fs::File>> {
     let path = session_token_path().with_file_name("engine.lock");
     fs::create_dir_all(path.parent().unwrap())?;
-    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -106,9 +117,9 @@ pub fn is_valid_loopback_host(host: &str, port: u16) -> bool {
 /// Strictly validate browser `Origin` header via exact equality (no `starts_with` prefix bypass).
 pub fn is_allowed_extension_origin(origin: &str) -> bool {
     let o = origin.trim();
-    TRUSTED_EXTENSION_IDS.iter().any(|id| {
-        o == format!("chrome-extension://{}", id) || o == format!("extension://{}", id)
-    })
+    TRUSTED_EXTENSION_IDS
+        .iter()
+        .any(|id| o == format!("chrome-extension://{}", id) || o == format!("extension://{}", id))
 }
 
 /// Normalize a path lexically without requiring it to exist yet; rejects `..` traversal components.
@@ -195,13 +206,18 @@ fn is_forbidden_system_dir(resolved: &Path) -> bool {
 pub fn validate_download_dir_config(dir: &Path) -> Result<PathBuf, String> {
     let resolved = resolve_path_for_check(dir)?;
     if is_forbidden_system_dir(&resolved) {
-        return Err("为防止安全风险，禁止将下载目录设置为系统目录、程序目录或启动项目录".to_string());
+        return Err(
+            "为防止安全风险，禁止将下载目录设置为系统目录、程序目录或启动项目录".to_string(),
+        );
     }
     Ok(dir.to_path_buf())
 }
 
 /// Validate per-task `save_dir`: must stay inside configured `download_dir` (prevents arbitrary file write).
-pub fn validate_task_save_dir(requested: &Path, configured_download_dir: &Path) -> Result<PathBuf, String> {
+pub fn validate_task_save_dir(
+    requested: &Path,
+    configured_download_dir: &Path,
+) -> Result<PathBuf, String> {
     let resolved_req = resolve_path_for_check(requested)?;
     if is_forbidden_system_dir(&resolved_req) {
         return Err("拒绝写入受保护的系统或启动目录".to_string());
@@ -438,66 +454,83 @@ pub fn is_same_origin(a: &Url, b: &Url) -> bool {
         }
 }
 
-fn registrable_site_key(host: &str) -> String {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if h.parse::<IpAddr>().is_ok() {
-        return h;
+fn public_ip(ip: IpAddr) -> bool {
+    if is_private_or_local_ip(ip) {
+        return false;
     }
-    let labels: Vec<&str> = h.split('.').filter(|s| !s.is_empty()).collect();
-    if labels.len() <= 2 {
-        return labels.join(".");
-    }
-    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-        "com.hk", "com.tw", "edu.tw", "gov.tw", "co.jp", "ne.jp", "or.jp", "ac.jp", "com.au",
-        "net.au", "org.au", "com.br", "co.kr", "com.sg", "com.my", "com.mx", "co.in", "co.nz",
-        "co.za", "com.tr", "com.vn",
-    ];
-    if MULTI_PART_PUBLIC_SUFFIXES.contains(&last2.as_str()) {
-        format!("{}.{}", labels[labels.len() - 3], last2)
-    } else {
-        last2
+    match ip {
+        IpAddr::V4(a) => {
+            !a.is_documentation()
+                && !a.is_multicast()
+                && !matches!(
+                    a.octets(),
+                    [0 | 224..=255, ..]
+                        | [192, 0, 0 | 2, _]
+                        | [192, 88, 99, _]
+                        | [198, 18 | 19, ..]
+                        | [100, 64..=127, ..]
+                )
+        }
+        IpAddr::V6(a) => {
+            matches!(a.segments(), [0x2000..=0x3fff, ..])
+                && !matches!(
+                    a.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, ..]
+                )
+        }
     }
 }
 
-/// Same-Site check for scoping `Cookie` forwarding across subdomains of the same registrable domain.
-/// Also prevents HTTPS -> HTTP protocol downgrade cookie leaks.
-pub fn is_same_site(manifest: &Url, target: &Url) -> bool {
-    if is_same_origin(manifest, target) {
-        return true;
-    }
-    if manifest.scheme().eq_ignore_ascii_case("https")
-        && !target.scheme().eq_ignore_ascii_case("https")
+pub fn public_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else { return false };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
     {
         return false;
     }
-    match (manifest.host(), target.host()) {
-        (Some(Host::Domain(da)), Some(Host::Domain(db))) => {
-            registrable_site_key(da) == registrable_site_key(db)
+    #[cfg(debug_assertions)]
+    if u.host_str() == Some("127.0.0.1")
+        && std::env::var_os("TURBO_TEST_HOME").is_some()
+        && std::env::var("TURBO_TEST_PUBLIC_ORIGIN").ok() == Some(u.origin().ascii_serialization())
+    {
+        return true;
+    }
+    match u.host() {
+        Some(Host::Ipv4(a)) => public_ip(a.into()),
+        Some(Host::Ipv6(a)) => public_ip(a.into()),
+        Some(Host::Domain(d)) => {
+            d.trim_end_matches('.').contains('.') && !is_private_or_local_url(&u)
         }
-        (Some(Host::Ipv4(a)), Some(Host::Ipv4(b))) => a == b,
-        (Some(Host::Ipv6(a)), Some(Host::Ipv6(b))) => a == b,
-        _ => false,
+        None => false,
+    }
+}
+pub struct PublicDns;
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
+                return Err("Only public internet addresses are allowed".into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
-/// Filter `cookie` and `extra_headers` for a media sub-resource URL:
-/// - `Authorization` / `Proxy-Authorization`: ONLY forwarded on exact Same-Origin.
-/// - `Cookie`: ONLY forwarded on Same-Origin or Same-Site (same registrable domain, no HTTPS->HTTP downgrade).
-/// - Anti-hotlink headers (`Referer`, `Origin`, `User-Agent`, etc.) remain intact.
 pub fn scope_media_credentials<'a>(
     manifest_url: &str,
     target_url: &str,
     cookie: Option<&'a str>,
     extra_headers: &HashMap<String, String>,
 ) -> (Option<&'a str>, HashMap<String, String>) {
-    let (same_origin, same_site) = match (Url::parse(manifest_url), Url::parse(target_url)) {
-        (Ok(m), Ok(t)) => (is_same_origin(&m, &t), is_same_site(&m, &t)),
+    let (same_origin, same_path) = match (Url::parse(manifest_url), Url::parse(target_url)) {
+        (Ok(m), Ok(t)) => (
+            is_same_origin(&m, &t),
+            is_same_origin(&m, &t) && m.path() == t.path(),
+        ),
         _ => (false, false),
     };
 
-    let scoped_cookie = if same_site { cookie } else { None };
+    let scoped_cookie = if same_path { cookie } else { None };
     let scoped_extra = extra_headers
         .iter()
         .filter(|(k, _)| {
@@ -505,7 +538,7 @@ pub fn scope_media_credentials<'a>(
             if low == "authorization" || low == "proxy-authorization" {
                 same_origin
             } else if low == "cookie" {
-                same_site
+                same_path
             } else {
                 true
             }
@@ -536,7 +569,12 @@ mod tests {
         ] {
             let err = validate_media_subresource_url_sync(pub_manifest, bad)
                 .expect_err(&format!("should block {}", bad));
-            assert!(err.starts_with("安全拦截"), "unexpected err for {}: {}", bad, err);
+            assert!(
+                err.starts_with("安全拦截"),
+                "unexpected err for {}: {}",
+                bad,
+                err
+            );
         }
 
         // Public -> Public allowed
@@ -564,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn test_media_credential_scoping_same_origin_and_same_site() {
+    fn test_media_credential_scoping_same_origin_and_same_path() {
         let mut extra = HashMap::new();
         extra.insert("authorization".to_string(), "Bearer secret-jwt".to_string());
         extra.insert("origin".to_string(), "https://www.example.com".to_string());
@@ -574,23 +612,29 @@ mod tests {
         // 1. Exact Same-Origin: keeps Cookie + Authorization
         let (ck1, ex1) = scope_media_credentials(
             manifest,
-            "https://www.example.com/keys/aes.key",
+            "https://www.example.com/watch/master.m3u8",
             Some("sid=abc"),
             &extra,
         );
         assert_eq!(ck1, Some("sid=abc"));
-        assert_eq!(ex1.get("authorization").map(|s| s.as_str()), Some("Bearer secret-jwt"));
+        assert_eq!(
+            ex1.get("authorization").map(|s| s.as_str()),
+            Some("Bearer secret-jwt")
+        );
 
-        // 2. Same-Site subdomain: keeps Cookie, strips Authorization
+        // 2. Same-Site subdomain: strips Cookie and Authorization
         let (ck2, ex2) = scope_media_credentials(
             manifest,
             "https://cdn.example.com/seg0.ts",
             Some("sid=abc"),
             &extra,
         );
-        assert_eq!(ck2, Some("sid=abc"));
+        assert_eq!(ck2, None);
         assert!(!ex2.contains_key("authorization"));
-        assert_eq!(ex2.get("origin").map(|s| s.as_str()), Some("https://www.example.com"));
+        assert_eq!(
+            ex2.get("origin").map(|s| s.as_str()),
+            Some("https://www.example.com")
+        );
 
         // 3. HTTPS -> HTTP downgrade on Same-Site: strips BOTH Cookie and Authorization
         let (ck3, ex3) = scope_media_credentials(
@@ -624,7 +668,34 @@ mod tests {
     }
 }
 
+#[cfg(all(not(test), debug_assertions))]
+use crate::debug_dirs as dirs;
 #[cfg(test)]
 use crate::test_dirs as dirs;
-#[cfg(all(not(test),debug_assertions))]
-use crate::debug_dirs as dirs;
+
+#[test]
+fn mcp_public_destinations() {
+    for u in [
+        "http://127.1",
+        "http://[::ffff:127.0.0.1]",
+        "http://[fc00::1]",
+        "http://[2002:abcd::1]",
+        "http://localhost.",
+        "http://192.168.1.1",
+        "http://100.64.0.1",
+        "http://198.18.1.2",
+        "http://169.254.169.254",
+        "http://user@example.org",
+        "file:///x",
+    ] {
+        assert!(!public_url(u), "{u}");
+    }
+    assert!(public_url("https://example.org/path"));
+    assert!(public_url("https://8.8.8.8"));
+    let m = "https://www.example.org/a";
+    assert!(
+        scope_media_credentials(m, "https://www.example.org/b", Some("x"), &HashMap::new())
+            .0
+            .is_none()
+    );
+}

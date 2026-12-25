@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.5.2
+
+Windows encrypts resume records with user-scoped DPAPI. Redirects and replacement links drop previous credentials. Logs and diagnostics mask sensitive request data. MCP is limited to public destinations and tasks from the current connection. Use the browser extension for earlier tasks. Reload the extension and restart AI clients after upgrading.
+
 ### v1.5.1
 
 Popup actions use consistent buttons. With two or more waiting tasks in queue order, drag the grip to the blue line above or below another waiting item. This changes the shared engine’s scheduling order and leaves active transfers running.

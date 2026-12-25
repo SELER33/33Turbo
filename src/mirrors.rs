@@ -12,6 +12,9 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
     if urls.len() < 2 {
         return Ok(urls);
     }
+    if cfg.public_only && urls.iter().any(|u| !crate::security::public_url(u)) {
+        return Err("仅允许访问公网下载地址".into());
+    }
     let client = downloader::build_http_client(cfg)?;
     let mut probes = Vec::new();
     for url in urls {
@@ -20,7 +23,12 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
             let _slot = downloader::budget::permit().await;
             let t = Instant::now();
             let sample = tokio::time::timeout(Duration::from_secs(4), async {
-                let mut r = c.get(&url).header("Range", "bytes=0-65535").send().await.ok()?;
+                let mut r = c
+                    .get(&url)
+                    .header("Range", "bytes=0-65535")
+                    .send()
+                    .await
+                    .ok()?;
                 if !r.status().is_success() {
                     return None;
                 }
@@ -72,7 +80,9 @@ pub async fn transfer(
     let mut urls = vec![req.url.clone()];
     for u in mirrors {
         if !url::Url::parse(&u).is_ok_and(|x| {
-            matches!(x.scheme(), "http" | "https") && x.username().is_empty() && x.password().is_none()
+            matches!(x.scheme(), "http" | "https")
+                && x.username().is_empty()
+                && x.password().is_none()
         }) {
             return Err("无效镜像地址".into());
         }
@@ -88,7 +98,15 @@ pub async fn transfer(
         let mut r = req.clone();
         r.url = url;
         let id = uuid::Uuid::new_v4().to_string();
-        match downloader::run_download(id.clone(), r, cfg.clone(), snapshot.clone(), ctrl.clone(), None).await
+        match downloader::run_download(
+            id.clone(),
+            r,
+            cfg.clone(),
+            snapshot.clone(),
+            ctrl.clone(),
+            None,
+        )
+        .await
         {
             Ok(out @ DownloadOutcome::Completed { .. }) => {
                 if let (Some(want), DownloadOutcome::Completed { path, .. }) = (&expected, &out) {

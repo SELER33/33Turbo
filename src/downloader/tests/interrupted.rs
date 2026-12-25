@@ -73,6 +73,7 @@ async fn interrupted_transfer_resumes_with_range_and_exact_bytes() {
         url: format!("http://{addr}/data"),
         original_url: None,
         audio_url: None,
+        mcp_owner: None,
         variant_id: None,
         sha256: None,
         mirrors: Vec::new(),

@@ -221,10 +221,54 @@ pub async fn run_server(
         .map_err(|e| format!("HTTP 服务异常退出: {}", e))
 }
 
-/// Three-layer local API protection:
-/// 1. Exact `Host` check (`127.0.0.1:<port>` / `localhost:<port>`) -> blocks DNS Rebinding.
-/// 2. Exact `Origin` check (`chrome-extension://<FIXED_ID>`) -> blocks `localhost.evil.com` & all web origins.
-/// 3. Constant-time `Authorization: Bearer <session_token>` -> blocks CSRF and unauthenticated local calls.
+// Three-layer local API protection:
+// 1. Exact `Host` check (`127.0.0.1:<port>` / `localhost:<port>`) -> blocks DNS Rebinding.
+// 2. Exact `Origin` check (`chrome-extension://<FIXED_ID>`) -> blocks `localhost.evil.com` & all web origins.
+// 3. Constant-time `Authorization: Bearer <session_token>` -> blocks CSRF and unauthenticated local calls.
+tokio::task_local! {
+    static MCP_OWNER: Option<String>;
+}
+fn owner() -> Option<String> {
+    MCP_OWNER.try_with(Clone::clone).ok().flatten()
+}
+
+fn scoped_config(st: &ServerState) -> AppConfig {
+    let mut cfg = st.manager.get_config();
+    if owner().is_some() {
+        cfg.restrict_network();
+    }
+    cfg
+}
+
+fn permitted_mcp_route(st: &ServerState, method: &Method, path: &str, owner: &str) -> bool {
+    if *method == Method::GET {
+        return matches!(path, "/api/tasks" | "/api/health" | "/api/speedtest");
+    }
+    if *method == Method::POST
+        && matches!(
+            path,
+            "/api/tasks"
+                | "/api/tasks/batch"
+                | "/api/hls/inspect"
+                | "/api/dash/inspect"
+                | "/api/speedtest/start"
+        )
+    {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/tasks/") else {
+        return false;
+    };
+    let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+    let valid = (*method == Method::DELETE && action.is_empty())
+        || (*method == Method::POST
+            && matches!(
+                action,
+                "pause" | "resume" | "cancel" | "retry" | "start-now"
+            ));
+    valid && st.manager.owned_by(id, owner)
+}
+
 async fn security_middleware(
     State(st): State<ServerState>,
     req: Request<axum::body::Body>,
@@ -301,17 +345,33 @@ async fn security_middleware(
         }
     }
 
-    let mut resp =
-        if req.method() == Method::GET || matches!(path, "/api/update/idle" | "/api/shutdown") {
-            next.run(req).await
-        } else {
+    let scope = if let Some(value) = req.headers().get("x-33turbo-mcp") {
+        let Ok(id) = value.to_str() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if uuid::Uuid::parse_str(id).is_err() || !permitted_mcp_route(&st, req.method(), path, id) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Some(id.to_owned())
+    } else {
+        None
+    };
+    let read = req.method() == Method::GET || matches!(path, "/api/update/idle" | "/api/shutdown");
+    let mut resp = MCP_OWNER
+        .scope(scope, async move {
+            if read {
+                return next.run(req).await;
+            }
             let gate = UPDATE_GATE.read().await;
             if *gate {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             } else {
                 next.run(req).await
             }
-        };
+        })
+        .await;
+    resp.headers_mut()
+        .insert("x-33turbo-isolation", HeaderValue::from_static("1"));
     apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
     resp
 }
@@ -337,7 +397,7 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
 }
 
 async fn health_handler(State(st): State<ServerState>) -> Json<HealthResponse> {
-    let cfg = st.manager.get_config();
+    let cfg = scoped_config(&st);
     Json(HealthResponse {
         connection_budget: crate::downloader::budget::limit(),
         ok: true,
@@ -402,7 +462,11 @@ async fn shutdown_handler(State(st): State<ServerState>) -> impl IntoResponse {
 }
 
 async fn list_tasks_handler(State(st): State<ServerState>) -> impl IntoResponse {
-    Json(st.manager.list_tasks())
+    let mut tasks = st.manager.list_tasks();
+    if let Some(id) = owner() {
+        tasks.retain(|t| st.manager.owned_by(&t.id, &id));
+    }
+    Json(tasks)
 }
 
 async fn clear_inactive_handler(State(st): State<ServerState>) -> impl IntoResponse {
@@ -428,6 +492,17 @@ async fn create_task_handler(
     Json(payload): Json<CreateTaskPayload>,
 ) -> Response {
     let url = payload.url.trim().to_string();
+    if owner().is_some()
+        && (!crate::security::public_url(&url)
+            || payload
+                .audio_url
+                .iter()
+                .chain(payload.original_url.iter())
+                .chain(payload.mirrors.iter())
+                .any(|u| !crate::security::public_url(u)))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return (
             StatusCode::BAD_REQUEST,
@@ -438,7 +513,7 @@ async fn create_task_handler(
             .into_response();
     }
 
-    let cfg = st.manager.get_config();
+    let cfg = scoped_config(&st);
     let configured_dir = PathBuf::from(&cfg.download_dir);
     let save_dir = match payload.save_dir.filter(|s| !s.trim().is_empty()) {
         Some(custom) => match validate_task_save_dir(&PathBuf::from(custom), &configured_dir) {
@@ -485,6 +560,7 @@ async fn create_task_handler(
         url,
         original_url: payload.original_url.filter(|s| !s.trim().is_empty()),
         audio_url: payload.audio_url.filter(|s| !s.trim().is_empty()),
+        mcp_owner: owner(),
         variant_id: payload.variant_id.filter(|s| !s.trim().is_empty()),
         sha256: payload.sha256,
         mirrors: payload.mirrors,
@@ -530,7 +606,7 @@ async fn create_tasks_batch_handler(
         )
             .into_response();
     }
-    let cfg = st.manager.get_config();
+    let cfg = scoped_config(&st);
     let configured_dir = PathBuf::from(&cfg.download_dir);
     let save_dir = match payload.save_dir.filter(|s| !s.trim().is_empty()) {
         Some(custom) => match validate_task_save_dir(&PathBuf::from(custom), &configured_dir) {
@@ -549,6 +625,14 @@ async fn create_tasks_batch_handler(
 
     let mut seen = std::collections::HashSet::new();
     let mut reqs = Vec::new();
+    if owner().is_some()
+        && payload
+            .urls
+            .iter()
+            .any(|u| !crate::security::public_url(u.trim()))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     for raw in payload.urls {
         let u = raw.trim().to_string();
         if (u.starts_with("http://") || u.starts_with("https://")) && seen.insert(u.clone()) {
@@ -556,6 +640,7 @@ async fn create_tasks_batch_handler(
                 url: u,
                 original_url: None,
                 audio_url: None,
+                mcp_owner: owner(),
                 variant_id: None,
                 sha256: None,
                 mirrors: Vec::new(),
@@ -826,7 +911,7 @@ async fn speedtest_start_handler(
     State(st): State<ServerState>,
     payload: Option<Json<SpeedTestStartPayload>>,
 ) -> impl IntoResponse {
-    let cfg = st.manager.get_config();
+    let cfg = scoped_config(&st);
     let custom_url = payload.and_then(|p| p.0.url);
     Json(st.speedtest.start(cfg, custom_url))
 }
@@ -849,7 +934,7 @@ async fn hls_inspect_handler(
         )
             .into_response();
     }
-    let cfg = st.manager.get_config();
+    let cfg = scoped_config(&st);
     let extra = payload.extra_headers.unwrap_or_default();
     match inspect_hls_playlist(
         &cfg,
@@ -880,7 +965,7 @@ async fn dash_inspect_handler(
         )
             .into_response();
     }
-    let cfg = st.manager.get_config();
+    let cfg = scoped_config(&st);
     let extra = payload.extra_headers.unwrap_or_default();
     match inspect_dash_mpd(
         &cfg,

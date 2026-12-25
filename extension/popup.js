@@ -139,7 +139,11 @@ function friendlyError(raw) {
     "下载未完成，请重试。将鼠标停在这里可查看具体原因。" : s;
 }
 function diagnostic(s) {
-  return String(s).replace(/https?:\/\/[^\s]+/gi,"[链接]").replace(/(cookie|authorization|token)\s*[:=].*/gi,"$1=[已隐藏]");
+  const line = String(s).replace(/[\u0000-\u001f\u007f]/g, " ");
+  if (/:\/\/|[?]|cookie|authorization|bearer |token|signature|password|passwd|credential|api[-_]?key|secret|session|referer|[a-z]:\\|\\\\|\/(users|home)\/|(?:sid|auth|sig|key|pwd)=/i.test(line)) {
+    return (line.match(/HTTP(?: 错误)? *[0-9]{3}|SHA-256|DNS|TLS|os error [0-9]+|timeout/gi)||[]).join(" ") || "为保护隐私，已隐藏链接和登录信息";
+  }
+  return line.slice(0, 1024);
 }
 function updateControls(tasks) {
   latestTasks = tasks;
@@ -972,7 +976,7 @@ function renderSpeedTest(st) {
     titleEl.textContent = "测速失败";
     speedEl.textContent = "--";
     fillEl.style.width = "0%";
-    detailEl.textContent = st.error || "无法连接测速节点";
+    detailEl.textContent = st.error ? friendlyError(st.error) : "无法连接测速节点";
   }
 }
 

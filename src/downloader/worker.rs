@@ -1,7 +1,7 @@
 use super::client::{
-    apply_safe_extra_headers, format_error_chain, is_http2_fallback_error,
+    build_scoped_media_headers, format_error_chain, is_http2_fallback_error,
     is_presigned_url_expired, parse_presigned_url_expiry, parse_total_from_content_range,
-    refresh_redirected_url, should_use_browser_handover, version_label,
+    refresh_redirected_url, send_file, should_use_browser_handover, version_label,
 };
 use super::storage::{
     append_log, check_disk_space, infer_filename_from_url, parse_content_disposition,
@@ -15,8 +15,7 @@ use super::{
 use crate::security::lock_or_recover;
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE,
-    REFERER, USER_AGENT,
+    HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
 };
 use reqwest::{Client, StatusCode};
 use std::fs::{self, File, OpenOptions};
@@ -104,24 +103,22 @@ async fn worker_run(
     if *ctrl_rx.borrow() != ControlSignal::Run {
         return Ok(());
     }
-    let mut headers = HeaderMap::new();
-    apply_safe_extra_headers(&mut headers, &req.extra_headers);
-    if let Ok(v) = HeaderValue::from_str(&ua) {
-        headers.insert(USER_AGENT, v);
+    if req.mcp_owner.is_some() && !crate::security::public_url(&url) {
+        return Err("仅允许访问公网下载地址".into());
     }
-    if let Some(ref referer) = req.referer {
-        if !referer.trim().is_empty() {
-            if let Ok(v) = HeaderValue::from_str(referer.trim()) {
-                headers.insert(REFERER, v);
-            }
-        }
-    }
-    if let Some(ref cookie) = req.cookie {
-        if !cookie.trim().is_empty() {
-            if let Ok(v) = HeaderValue::from_str(cookie.trim()) {
-                headers.insert(COOKIE, v);
-            }
-        }
+    let mut headers = build_scoped_media_headers(
+        &req.url,
+        &url,
+        &ua,
+        req.referer.as_deref(),
+        req.cookie.as_deref(),
+        &req.extra_headers,
+        None,
+    );
+    if url != req.url {
+        headers.remove("authorization");
+        headers.remove("cookie");
+        headers.remove("referer");
     }
     if !is_first || start_offset > 0 {
         let range_val = format!("bytes={}-", start_offset);
@@ -133,7 +130,7 @@ async fn worker_run(
     let connect_started = Instant::now();
     let resp_res = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
-        client.get(&url).headers(headers).send(),
+        send_file(&client, &url, headers, req.mcp_owner.is_some()),
     )
     .await;
 
@@ -261,9 +258,10 @@ async fn worker_run(
                 if let Some(new_url) = refresh_redirected_url(
                     &client,
                     &orig_url,
+                    req.mcp_owner.is_some(),
                     &ua,
                     req.referer.as_deref(),
-                    req.cookie.as_deref(),
+                    req.cookie.as_deref().filter(|_| orig_url == req.url),
                 )
                 .await
                 {

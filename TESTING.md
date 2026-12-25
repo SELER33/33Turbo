@@ -16,3 +16,7 @@ Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录�
 标签构建结束后，在持有 Windows 发布密钥的受信电脑上核对 GitHub 构建来源及 SHA-256，然后运行 `./sign-update.ps1 -Binary ./33Turbo.exe -Version 1.5.1` 并把 33Turbo.exe.sig 附加到对应发行版。密钥仅在发布账户的 Windows CNG 中。更换密钥前需要先通过当前密钥发布信任新公钥的过渡版。
 
 可在本地运行 `node tests/installed.cjs`，对临时浏览器配置加载未打包的 MV3 扩展。部分浏览器发行渠道不接受命令行加载，未确认时脚本返回失败。扩展加载与商店审核是独立步骤。
+
+## v1.5.2 security regression coverage
+
+Run ./test-local.ps1 -Offline on Windows. The engine suite checks migration across restarts, credential stripping with real file output, separate MCP clients, browser visibility, private destinations and redirected media requests. Debug builds allow a single fixture loopback origin when TURBO_TEST_HOME and TURBO_TEST_PUBLIC_ORIGIN are both set. Release builds have no fixture exception.

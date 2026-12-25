@@ -132,6 +132,8 @@ pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
     }
     let dest = checkpoint_file_path(&cp.task_id);
     let mut safe = cp.clone();
+    safe.extra_headers=super::client::strip_sensitive_headers(&safe.extra_headers);
+    safe.referer=None;
     if safe.task_id.starts_with("update-") || safe.task_id.ends_with("-a") || safe.task_id.ends_with("-v") {
         safe.url = super::media::clean_url(&safe.url);
         safe.original_url = None;
@@ -141,7 +143,7 @@ pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
         safe.extra_headers.clear();
     }
     if let Ok(json) = serde_json::to_vec(&safe) {
-        if let Err(e) = super::media::atomic(&dest, &json) {
+        if let Err(e) = crate::vault::seal(&json).and_then(|encrypted| super::media::atomic(&dest, &encrypted)) {
             append_log(&format!("断点写入失败: {e}"));
         }
     }

@@ -12,7 +12,7 @@ mod types;
 mod worker;
 
 pub use client::{
-    build_http2_client, build_http_client, is_presigned_url_expired, probe_replacement_url,
+    build_http_client, is_presigned_url_expired, probe_replacement_url,
     should_use_browser_handover,
 };
 pub use dash::{inspect_dash_mpd, is_dash_url, run_dash_download};
@@ -132,7 +132,10 @@ pub(super) async fn run_http_download(
     ctrl_rx: watch::Receiver<ControlSignal>,
     resume_from: Option<ResumeCheckpoint>,
 ) -> Result<DownloadOutcome, String> {
-    let mut active_client = build_http_client(&cfg)?;
+    if cfg.public_only && !crate::security::public_url(&req.url) {
+        return Err("仅允许访问公网下载地址".into());
+    }
+    let mut active_client = client::build_media_http_client(&cfg)?;
     let download_started_at = Instant::now();
     let max_threads = req.max_threads.clamp(1, budget::limit());
     let ua = req
@@ -311,6 +314,7 @@ pub(super) async fn run_http_download(
             return None;
         }
         Some(ResumeCheckpoint {
+                mcp_owner: req.mcp_owner.clone(),
             sha256: req.sha256.clone(),
             task_id: task_id.clone(),
             url: req.url.clone(),
@@ -383,6 +387,7 @@ pub(super) async fn run_http_download(
             return match cp_opt {
                 Some(cp) => Ok(DownloadOutcome::Paused(cp)),
                 None => Ok(DownloadOutcome::Paused(ResumeCheckpoint {
+                mcp_owner: req.mcp_owner.clone(),
                     sha256: req.sha256.clone(),
                     task_id: task_id.clone(),
                     url: req.url.clone(),
@@ -463,7 +468,7 @@ pub(super) async fn run_http_download(
             }
         };
         if need_h2_switch {
-            if let Ok(h2c) = build_http2_client(&cfg) {
+            if let Ok(h2c) = client::build_media_http2_client(&cfg) {
                 active_client = h2c;
                 append_log(&format!(
                     "[{}] switched active client to ALPN HTTP/2 fallback",

@@ -18,7 +18,10 @@ pub fn file_hash(path: &Path) -> io::Result<String> {
 pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut f = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_data()?;
         drop(f);
@@ -76,7 +79,9 @@ pub fn is_media(req: &DownloadRequest) -> bool {
     req.audio_url.is_some() || is_hls_url(&req.url) || is_dash_url(&req.url)
 }
 fn index(id: &str) -> PathBuf {
-    checkpoints_dir().join("media-v1").join(format!("{id}.json"))
+    checkpoints_dir()
+        .join("media-v1")
+        .join(format!("{id}.json"))
 }
 pub fn safe_id(id: &str) -> bool {
     (8..=36).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -111,8 +116,12 @@ pub fn save(id: &str, req: &DownloadRequest) -> Result<(), String> {
     r.audio_url = r.audio_url.map(|s| clean_url(&s));
     let p = index(id);
     fs::create_dir_all(checkpoints_dir().join("media-v1")).map_err(|e| e.to_string())?;
-    atomic(&p, &serde_json::to_vec(&(r, refresh)).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("无法保存媒体断点: {e}"))
+    atomic(
+        &p,
+        &crate::vault::seal(&serde_json::to_vec(&(r, refresh)).map_err(|e| e.to_string())?)
+            .map_err(|_| "无法加密媒体断点")?,
+    )
+    .map_err(|e| format!("无法保存媒体断点: {e}"))
 }
 pub fn restore() -> Vec<(String, DownloadRequest, bool)> {
     let mut result = Vec::new();
@@ -128,11 +137,14 @@ pub fn restore() -> Vec<(String, DownloadRequest, bool)> {
             {
                 continue;
             }
-            if let Some((r, refresh)) = fs::read(&p)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<(DownloadRequest, bool)>(&b).ok())
-            {
+            let Ok(bytes) = fs::read(&p) else { continue };
+            if let Some((r, refresh)) = crate::vault::decode::<(DownloadRequest, bool)>(&bytes) {
                 if is_media(&r) && r.save_dir.is_absolute() && clean_url(&r.url) == r.url {
+                    if crate::vault::legacy(&bytes) {
+                        if let Ok(sealed) = crate::vault::seal(&bytes) {
+                            let _ = atomic(&p, &sealed);
+                        }
+                    }
                     result.push((id.into(), r, refresh));
                 }
             }
@@ -175,7 +187,11 @@ pub fn prepare(dir: &Path, id: &str) -> Result<(), String> {
         if fs::read_to_string(&owner).ok().as_deref() != Some(id) {
             return Err("缓存归属不匹配".into());
         }
-    } else if fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_some() {
+    } else if fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .next()
+        .is_some()
+    {
         return Err("缓存目录已存在且未通过归属校验".into());
     } else {
         atomic(&owner, id.as_bytes()).map_err(|e| e.to_string())?;
@@ -223,6 +239,28 @@ pub fn redact(line: &str) -> String {
         "token",
         "signature",
         "password",
+        "credential",
+        "api-key",
+        "api_key",
+        "apikey",
+        "secret",
+        "session",
+        "private",
+        "referer",
+        "set-cookie",
+        "://",
+        ":\\",
+        "/users/",
+        "/home/",
+        "passwd",
+        "pwd=",
+        "access-key",
+        "userprofile",
+        "\\\\",
+        "sid=",
+        "auth=",
+        "sig=",
+        "key=",
         "?",
         "http://",
         "https://",
@@ -232,13 +270,16 @@ pub fn redact(line: &str) -> String {
     {
         return "[敏感请求信息已隐藏]".into();
     }
-    line.replace(['\r', '\n'], " ")
+    line.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(1024)
+        .collect()
 }
 
 pub fn http_checkpoint(id: &str, req: &DownloadRequest) -> Option<super::ResumeCheckpoint> {
     let mut cp = fs::read(super::checkpoint_file_path(id))
         .ok()
-        .and_then(|b| serde_json::from_slice::<super::ResumeCheckpoint>(&b).ok())
+        .and_then(|b| crate::vault::decode::<super::ResumeCheckpoint>(&b))
         .filter(|c| {
             c.task_id == id
                 && c.url == req.url
@@ -251,4 +292,21 @@ pub fn http_checkpoint(id: &str, req: &DownloadRequest) -> Option<super::ResumeC
         super::apply_crash_rollback(c);
     }
     cp
+}
+
+#[test]
+fn diagnostic_privacy() {
+    for s in [
+        "Cookie: sid=SAMPLE",
+        "Authorization: Bearer SAMPLE",
+        "https://host/SAMPLE",
+        "X-API-Key: SAMPLE",
+        r"C:\Users\SAMPLE\file",
+        "signature=SAMPLE",
+        "password=SAMPLE",
+        "?q=SAMPLE",
+    ] {
+        assert!(!redact(s).contains("SAMPLE"));
+    }
+    assert_eq!(redact("HTTP 429\nretry"), "HTTP 429 retry");
 }

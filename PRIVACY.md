@@ -50,3 +50,9 @@ Last Updated / 更新日期: 2026-12-23
 ## v1.5.0
 
 近期保存目录和画质偏好保存在本机。下载普通文件时，用户提供的备用地址会收到不带原网站 Cookie 的试读请求。校验在本机完成。导出地址会去掉查询参数和片段，链接路径仍可能包含私人信息，分享前请检查。
+
+## v1.5.2
+
+普通文件断点和媒体任务索引由 Windows 当前用户 DPAPI 加密。断点可能包含恢复下载所需的临时链接。下载文件、分片和历史记录没有整体加密。旧日志及备份不会自动清理。仅在同源同路径发送原 Cookie，跳转不转发登录凭据。部分网站可能需要回到原网页重新开始。MCP 使用公网直连，每个新版 MCP 进程仅管理自己创建的任务。浏览器仍可管理全部任务。
+
+Windows user-scoped DPAPI protects file checkpoints and media task indexes. Resume data can contain temporary URLs. Downloaded files, fragments and history remain readable. Existing logs and backups are not retroactively sanitized. Original cookies require the same origin and path. Redirects lose credentials. Some sites may require a fresh download from the original page. Updated MCP clients connect directly to public destinations and only manage tasks from their own process. The browser manages all tasks. This boundary does not protect against software running with the same Windows user's privileges.
