@@ -1026,7 +1026,8 @@ async fn download_segmented_dash_track(
         let _slot = super::budget::permit().await;
         let (resp, _) = send_media_request_safe(
             &client,
-            using_proxy,req.mcp_owner.is_some(),
+            using_proxy,
+            req.mcp_owner.is_some(),
             manifest_anchor_url,
             iu,
             ua,
@@ -1107,13 +1108,17 @@ async fn download_segmented_dash_track(
                     return;
                 }
                 let mut cancelled = ctrl_c.clone();
+                tokio::select! {
+                    _ = super::flow::wait(&seg.url, req_c.mcp_owner.is_some()) => {},
+                    _ = cancelled.changed() => return,
+                }
                 let slot = tokio::select! {
                     slot=super::budget::permit()=>slot,
                     _=cancelled.changed()=>return,
                 };
-                let resp_res = send_media_request_safe(
+                let request = send_media_request_safe(
                     &c_ref,
-                    using_proxy,req_c.mcp_owner.is_some(),
+                    using_proxy, req_c.mcp_owner.is_some(),
                     &anchor_c,
                     &seg.url,
                     &ua_c,
@@ -1121,11 +1126,23 @@ async fn download_segmented_dash_track(
                     req_c.cookie.as_deref(),
                     &req_c.extra_headers,
                     seg.byte_range,
-                    12,
-                )
-                .await;
+                     12,
+                );
+                let resp_res = tokio::select! {
+                    _ = cancelled.changed() => return,
+                    result = request => result,
+                };
+                let _buffer;
                 let data = match resp_res {
                     Ok((r, _)) if r.status().is_success() => {
+                        if super::flow::html(&r) {
+                            last_err = "网站返回了网页，请回到原网页重新获取视频".into();
+                            break;
+                        }
+                        _buffer = tokio::select! {
+                            permit = super::flow::buffer(&r) => permit,
+                            _ = cancelled.changed() => return,
+                        };
                         match read_bounded_bytes(r, MAX_MEDIA_SEGMENT_BYTES, 20, "DASH 分片").await
                         {
                             Ok(b) => b,
@@ -1134,6 +1151,7 @@ async fn download_segmented_dash_track(
                                 if last_err.contains("超过安全上限") {
                                     break;
                                 }
+                                drop(slot);
                                 tokio::time::sleep(Duration::from_millis(
                                     300 * (attempt as u64 + 1),
                                 ))
@@ -1143,10 +1161,23 @@ async fn download_segmented_dash_track(
                         }
                     }
                     Ok((r, _)) => {
+                        if matches!(r.status().as_u16(), 429 | 503) {
+                            let until = super::flow::defer(&r, req_c.mcp_owner.is_some(), attempt);
+                            last_err = format!("网站限流 HTTP {}", r.status());
+                            drop(r);
+                            drop(slot);
+                            if attempt == 4 { break; }
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(until.into()) => {},
+                                _ = cancelled.changed() => return,
+                            }
+                            continue;
+                        }
                         last_err = format!("DASH 分片 #{} 返回 HTTP {}", idx + 1, r.status());
                         if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::GONE {
                             break;
                         }
+                        drop(slot);
                         tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -1155,6 +1186,7 @@ async fn download_segmented_dash_track(
                         if last_err.starts_with("安全拦截") {
                             break;
                         }
+                        drop(slot);
                         tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
                         continue;
                     }

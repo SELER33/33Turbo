@@ -8,6 +8,34 @@ use std::{
 };
 use tokio::sync::watch;
 
+// Short-lived throughput samples contain only the origin, never the path or query.
+fn sustained(url: &str, public: bool, sample: Option<f64>) -> Option<f64> {
+    type Rates = std::collections::HashMap<(bool, String), (Instant, f64)>;
+    static RATES: std::sync::OnceLock<Mutex<Rates>> = std::sync::OnceLock::new();
+    let key = (
+        public,
+        url::Url::parse(url).ok()?.origin().ascii_serialization(),
+    );
+    let mut map = crate::security::lock_or_recover(RATES.get_or_init(Default::default));
+    map.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(600));
+    let old = map.get(&key).map(|p| p.1);
+    if let Some(v) = sample {
+        if map.len() >= 128 {
+            map.clear()
+        }
+        map.insert(
+            key,
+            (Instant::now(), old.map_or(v, |prev| prev * 0.3 + v * 0.7)),
+        );
+    }
+    old
+}
+pub(crate) fn note_rate(url: &str, public: bool, bytes: u64, seconds: f64) {
+    if seconds >= 2. && bytes >= 512 * 1024 {
+        sustained(url, public, Some(bytes as f64 / seconds));
+    }
+}
+
 pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<String>, String> {
     if urls.len() < 2 {
         return Ok(urls);
@@ -29,7 +57,12 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
                     .send()
                     .await
                     .ok()?;
-                if !r.status().is_success() {
+                if r.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"))
+                    || !r.status().is_success()
+                {
                     return None;
                 }
                 let mut n = 0;
@@ -45,7 +78,13 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
             .ok()
             .flatten()
             .unwrap_or(0.0);
-            (sample, url)
+            let score = if sample > 0. {
+                sustained(&url, cfg.public_only, None)
+                    .map_or(sample, |avg| sample * 0.35 + avg * 0.65)
+            } else {
+                0.
+            };
+            (score, url)
         });
     }
     let mut results = futures_util::future::join_all(probes).await;

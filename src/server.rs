@@ -139,6 +139,13 @@ pub fn build_router(state: ServerState) -> Router {
             get(list_tasks_handler).post(create_task_handler),
         )
         .route(
+            "/api/tasks/pause-all",
+            post(|State(st): State<ServerState>| async move {
+                st.manager.pause_all();
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
             "/api/tasks/resume-all",
             post(|State(st): State<ServerState>| async move {
                 Json(serde_json::json!({"skipped":st.manager.resume_all()}))
@@ -394,7 +401,7 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, Authorization"),
+        HeaderValue::from_static("Content-Type, Authorization, X-33Turbo-Check-Files"),
     );
     headers.insert(
         HeaderName::from_static("access-control-allow-private-network"),
@@ -467,10 +474,39 @@ async fn shutdown_handler(State(st): State<ServerState>) -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "shutting_down": true }))
 }
 
-async fn list_tasks_handler(State(st): State<ServerState>) -> impl IntoResponse {
+async fn list_tasks_handler(
+    State(st): State<ServerState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     let mut tasks = st.manager.list_tasks();
     if let Some(id) = owner() {
         tasks.retain(|t| st.manager.owned_by(&t.id, &id));
+    }
+    // File checks can block on sleeping disks. Run them outside engine locks.
+    // Only the extension popup requests a disk refresh.
+    if owner().is_none() && headers.contains_key("x-33turbo-check-files") {
+        let paths: Vec<_> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.status == crate::downloader::TaskStatus::Finished && !t.save_path.is_empty()
+            })
+            .map(|(i, t)| (i, t.save_path.clone()))
+            .collect();
+        if !paths.is_empty() {
+            if let Ok(result) = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .map(|(i, p)| (i, std::path::Path::new(&p).is_file()))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            {
+                for (i, exists) in result {
+                    tasks[i].file_exists = Some(exists)
+                }
+            }
+        }
     }
     Json(tasks)
 }

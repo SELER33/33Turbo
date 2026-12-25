@@ -2,6 +2,7 @@ pub(crate) mod budget;
 mod client;
 mod dash;
 mod dual;
+mod flow;
 mod hls;
 pub(crate) mod media;
 mod mp4mux;
@@ -12,16 +13,15 @@ mod types;
 mod worker;
 
 pub use client::{
-    build_http_client, is_presigned_url_expired, probe_replacement_url,
-    should_use_browser_handover,
+    build_http_client, is_presigned_url_expired, probe_replacement_url, should_use_browser_handover,
 };
 pub use dash::{inspect_dash_mpd, is_dash_url, run_dash_download};
 pub use hls::{inspect_hls_playlist, is_hls_url, run_hls_download};
-pub(crate) use storage::unique_target_path;
 pub use storage::{
     apply_crash_rollback, check_disk_space, checkpoint_file_path, checkpoints_dir,
     delete_checkpoint_disk, infer_filename_from_url, sanitize_filename, save_checkpoint_disk,
 };
+pub(crate) use storage::{deliver_staged, unique_target_path};
 pub use types::{
     ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
     SegmentState, TaskStatus,
@@ -282,6 +282,8 @@ pub(super) async fn run_http_download(
         snap.url_expired = false;
     }
 
+    let (workers, worker_rx) = watch::channel(ControlSignal::Run);
+    let mut next_space_check = Instant::now() + Duration::from_secs(2);
     if spawn_initial_seg0 {
         // Spawn initial segment 0 worker (plain GET, no Range header — discovers Content-Length & 302 final URL).
         spawn_worker(
@@ -293,7 +295,7 @@ pub(super) async fn run_http_download(
             ua.clone(),
             shared.clone(),
             limiter.clone(),
-            ctrl_rx.clone(),
+            worker_rx.clone(),
         );
     }
 
@@ -302,6 +304,7 @@ pub(super) async fn run_http_download(
     let mut last_checkpoint_save = Instant::now();
     let mut last_saved_bytes = 0;
     let mut last_downloaded: u64 = lock_or_recover(&shared).downloaded;
+    let initial_bytes = last_downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
     let mut speed_limit_low: u64 = INITIAL_SPEED_LOW;
     let mut last_split_spawn_at: Option<Instant> = None;
@@ -314,7 +317,7 @@ pub(super) async fn run_http_download(
             return None;
         }
         Some(ResumeCheckpoint {
-                mcp_owner: req.mcp_owner.clone(),
+            mcp_owner: req.mcp_owner.clone(),
             sha256: req.sha256.clone(),
             task_id: task_id.clone(),
             url: req.url.clone(),
@@ -344,7 +347,23 @@ pub(super) async fn run_http_download(
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let ctrl = *ctrl_rx.borrow();
+        let mut ctrl = *ctrl_rx.borrow();
+        let mut low_space = lock_or_recover(&shared)
+            .fatal_error
+            .as_deref()
+            .is_some_and(|e| e.contains("空间不足"));
+        if Instant::now() >= next_space_check {
+            next_space_check = Instant::now() + Duration::from_secs(2);
+            low_space |= storage::available_disk_space(&req.save_dir)
+                .is_some_and(|v| v < 16 * 1024 * 1024)
+                && !lock_or_recover(&shared).is_complete();
+        }
+        if low_space && ctrl == ControlSignal::Run {
+            ctrl = ControlSignal::Pause;
+        }
+        if ctrl != ControlSignal::Run {
+            let _ = workers.send(ctrl);
+        }
         if ctrl == ControlSignal::Cancel {
             cleanup_temp_file(&shared);
             delete_checkpoint_disk(&task_id);
@@ -377,6 +396,9 @@ pub(super) async fn run_http_download(
                 let st = lock_or_recover(&shared);
                 let mut snap = lock_or_recover(&snapshot_lock);
                 snap.status = TaskStatus::Paused;
+                if low_space {
+                    snap.error = Some("磁盘空间不足，已暂停。请清理空间后点「继续」。".into());
+                }
                 snap.resumable = cp_opt.is_some();
                 snap.active_threads = 0;
                 snap.speed_bps = 0;
@@ -387,7 +409,7 @@ pub(super) async fn run_http_download(
             return match cp_opt {
                 Some(cp) => Ok(DownloadOutcome::Paused(cp)),
                 None => Ok(DownloadOutcome::Paused(ResumeCheckpoint {
-                mcp_owner: req.mcp_owner.clone(),
+                    mcp_owner: req.mcp_owner.clone(),
                     sha256: req.sha256.clone(),
                     task_id: task_id.clone(),
                     url: req.url.clone(),
@@ -504,12 +526,34 @@ pub(super) async fn run_http_download(
             }
 
             if let Some(err) = st.fatal_error.clone() {
+                let _ = workers.send(ControlSignal::Cancel);
                 Some(Err(err))
             } else if st.is_complete() {
                 if st.active_workers == 0 {
                     let final_path = st.final_path.clone();
                     let temp_path = st.temp_path.clone();
-                    let sync_result = st.file.take().map(|f| f.sync_data()).transpose();
+                    let covered = st.total_size.is_none_or(|total| {
+                        total == 0
+                            || (st.segments.first().is_some_and(|s| s.start == 0)
+                                && st.segments.iter().enumerate().all(|(i, s)| {
+                                    s.start.checked_add(s.done)
+                                        == Some(st.segments.get(i + 1).map_or(total, |n| n.start))
+                                })
+                                && st.downloaded == total)
+                    });
+                    let sync_result = st
+                        .file
+                        .take()
+                        .map(|f| {
+                            f.sync_data()?;
+                            if !covered || f.metadata()?.len() != st.downloaded {
+                                return Err(std::io::Error::other(
+                                    "文件长度或下载分段不完整，请重新下载",
+                                ));
+                            }
+                            Ok(())
+                        })
+                        .transpose();
                     if let Err(e) = sync_result {
                         Some(Err(format!("磁盘写入失败，保留断点: {e}")))
                     } else if let (Some(_tmp), Some(fin)) = (temp_path, final_path) {
@@ -658,11 +702,15 @@ pub(super) async fn run_http_download(
                         .map(|t| now.duration_since(t) >= Duration::from_millis(100))
                         .unwrap_or(true);
 
+                    // Avoid opening another connection for less than about two round trips of work.
+                    let split_floor =
+                        (current_speed.saturating_mul(st.avg_connect_ms().clamp(50, 1000)) / 500)
+                            .clamp(MIN_SPLIT_SIZE, 8 * 1024 * 1024);
                     let can_split = !st.split_locked
                         && cooled_from_split_err
                         && pace_ok
                         && st.supports_range != Some(false)
-                        && st.total_size.map(|t| t >= MIN_SPLIT_SIZE).unwrap_or(false)
+                        && st.total_size.map(|t| t >= 1024 * 1024).unwrap_or(false)
                         && (st.active_workers + to_spawn.len()) < max_threads;
 
                     if can_split {
@@ -703,7 +751,7 @@ pub(super) async fn run_http_download(
                                         | SegmentState::Pending
                                 ) {
                                     let undone = st.segment_undone(i);
-                                    if undone >= MIN_SPLIT_SIZE
+                                    if undone >= split_floor
                                         && best.map(|(_, b)| undone > b).unwrap_or(true)
                                     {
                                         best = Some((i, undone));
@@ -713,7 +761,8 @@ pub(super) async fn run_http_download(
 
                             if let Some((best_idx, undone)) = best {
                                 let end = st.segment_end(best_idx);
-                                let steal = ((undone as f64) * 0.4)
+                                let fraction = if undone < 2 * 1024 * 1024 { 0.5 } else { 0.4 };
+                                let steal = ((undone as f64) * fraction)
                                     .round()
                                     .clamp(1.0, (undone - 1) as f64)
                                     as u64;
@@ -752,6 +801,7 @@ pub(super) async fn run_http_download(
                     .temp_path
                     .clone()
                     .ok_or("缺少临时文件")?;
+                lock_or_recover(&snapshot_lock).active_threads = 0;
                 if let Some(expected) = &req.sha256 {
                     let path = tmp.clone();
                     let actual = tokio::task::spawn_blocking(move || media::file_hash(&path))
@@ -794,15 +844,28 @@ pub(super) async fn run_http_download(
                         .as_secs();
                     let elapsed_secs = download_started_at.elapsed().as_secs_f64().max(0.05);
                     snap.resumable = false;
+                    if let Some(name) = final_path.file_name() {
+                        snap.filename = name.to_string_lossy().into_owned();
+                    }
                     snap.save_path = path_str;
                     snap.active_threads = 0;
                     snap.speed_bps = 0;
                     let st = lock_or_recover(&shared);
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
+                    if req.sha256.is_some() {
+                        crate::mirrors::note_rate(
+                            &req.url,
+                            cfg.public_only,
+                            st.downloaded.saturating_sub(initial_bytes),
+                            elapsed_secs,
+                        );
+                    }
                     snap.finished_at = Some(finished_ts);
-                    snap.avg_speed_bps =
-                        Some(((st.downloaded as f64) / elapsed_secs).round() as u64);
+                    snap.avg_speed_bps = Some(
+                        ((st.downloaded.saturating_sub(initial_bytes) as f64) / elapsed_secs)
+                            .round() as u64,
+                    );
                     snap.file_exists = Some(!used_handover);
                     snap.protocol = st.negotiated_protocol.clone();
                     snap.segments = st.to_segment_views();
@@ -871,7 +934,7 @@ pub(super) async fn run_http_download(
                 ua.clone(),
                 shared.clone(),
                 limiter.clone(),
-                ctrl_rx.clone(),
+                worker_rx.clone(),
             );
         }
     }

@@ -366,6 +366,8 @@ test('Paused and waiting jobs share one persistent order, resume-all starts in o
  assert.ok(saved.toString('ascii',0,15).startsWith('33Turbo-DPAPI-1'));
  assert.ok(!saved.includes('PRIVATE_QUEUE_VALUE'));
  await f.stop();await f.start();
+ assert.deepEqual(await order(),[hold,a,c,b]);
+ await f.api("tasks/"+hold,null,"DELETE");
  assert.deepEqual(await order(),[a,c,b]);
  assert.ok((await queue()).every(t=>t.status==='paused'));
  await op(b,'move',{target:a,after:false});

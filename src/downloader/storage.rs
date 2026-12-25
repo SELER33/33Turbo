@@ -132,9 +132,12 @@ pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
     }
     let dest = checkpoint_file_path(&cp.task_id);
     let mut safe = cp.clone();
-    safe.extra_headers=super::client::strip_sensitive_headers(&safe.extra_headers);
-    safe.referer=None;
-    if safe.task_id.starts_with("update-") || safe.task_id.ends_with("-a") || safe.task_id.ends_with("-v") {
+    safe.extra_headers = super::client::strip_sensitive_headers(&safe.extra_headers);
+    safe.referer = None;
+    if safe.task_id.starts_with("update-")
+        || safe.task_id.ends_with("-a")
+        || safe.task_id.ends_with("-v")
+    {
         safe.url = super::media::clean_url(&safe.url);
         safe.original_url = None;
         safe.effective_url = safe.url.clone();
@@ -143,7 +146,9 @@ pub fn save_checkpoint_disk(cp: &ResumeCheckpoint) {
         safe.extra_headers.clear();
     }
     if let Ok(json) = serde_json::to_vec(&safe) {
-        if let Err(e) = crate::vault::seal(&json).and_then(|encrypted| super::media::atomic(&dest, &encrypted)) {
+        if let Err(e) =
+            crate::vault::seal(&json).and_then(|encrypted| super::media::atomic(&dest, &encrypted))
+        {
             append_log(&format!("断点写入失败: {e}"));
         }
     }
@@ -202,28 +207,81 @@ pub(super) fn cleanup_temp_file(shared: &Arc<Mutex<SharedTask>>) {
     }
 }
 
-pub(super) fn finalize_file(tmp: &Path, fin: &Path) -> Result<PathBuf, String> {
-    if fin.exists() {
-        return Err("目标文件已存在，已保留原文件".into());
+// Publish without replacing a file created between path selection and commit.
+#[cfg(windows)]
+fn publish(tmp: &Path, fin: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
     }
-    let mut last_err = None;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (a, b) = (wide(tmp), wide(fin));
+    // SAFETY: both NUL-terminated buffers live until MoveFileW returns.
+    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn publish(tmp: &Path, fin: &Path) -> std::io::Result<()> {
+    fs::hard_link(tmp, fin)?;
+    let _ = fs::remove_file(tmp);
+    Ok(())
+}
+
+pub(crate) fn finalize_file(tmp: &Path, fin: &Path) -> Result<PathBuf, String> {
+    let mut dest = fin.to_path_buf();
     for attempt in 0..8 {
-        match fs::rename(tmp, fin) {
-            Ok(()) => return Ok(fin.to_path_buf()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 7 {
-                    std::thread::sleep(Duration::from_millis(80));
-                }
+        match publish(tmp, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if attempt == 7 => {
+                return Err(format!("无法保存文件，请关闭占用它的程序后重试：{e}"))
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || dest.exists() => {
+                dest = unique_target_path(
+                    fin.parent().ok_or("保存目录无效")?,
+                    fin.file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or("文件名无效")?,
+                );
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(80)),
         }
     }
-    Err(format!(
-        "重命名最终文件失败: {}",
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown error".to_string())
-    ))
+    unreachable!()
+}
+
+pub(crate) fn deliver_staged(source: &Path, dest: &Path) -> Result<PathBuf, String> {
+    if let Ok(path) = finalize_file(source, dest) {
+        return Ok(path);
+    }
+    let tmp = dest.with_file_name(format!(".{}.partial", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let copy = (|| -> std::io::Result<()> {
+        let mut input = fs::File::open(source)?;
+        let expected = input.metadata()?.len();
+        let copied = std::io::copy(&mut input, &mut file)?;
+        file.sync_all()?;
+        if copied != expected || file.metadata()?.len() != expected {
+            return Err(std::io::Error::other("文件尚未完整保存"));
+        }
+        Ok(())
+    })();
+    drop(file);
+    let result = copy
+        .map_err(|e| e.to_string())
+        .and_then(|_| finalize_file(&tmp, dest));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    } else {
+        let _ = fs::remove_file(source);
+    }
+    result
 }
 
 #[cfg(windows)]
@@ -440,7 +498,9 @@ pub fn sanitize_filename(name: &str) -> String {
         safe = format!("_{}", safe);
         if safe.chars().count() > MAX_FILENAME_CHARS {
             let (stem, ext) = split_filename_ext(&safe);
-            let max_stem = MAX_FILENAME_CHARS.saturating_sub(ext.chars().count()).max(2);
+            let max_stem = MAX_FILENAME_CHARS
+                .saturating_sub(ext.chars().count())
+                .max(2);
             let trunc_stem: String = stem.chars().take(max_stem).collect();
             safe = format!(
                 "{}{}",
@@ -474,7 +534,9 @@ pub(crate) fn unique_target_path(dir: &Path, filename: &str) -> PathBuf {
             None => format!("{} ({})", stem, i),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() && !PathBuf::from(format!("{}.turbodl", candidate.display())).exists() {
+        if !candidate.exists()
+            && !PathBuf::from(format!("{}.turbodl", candidate.display())).exists()
+        {
             return candidate;
         }
     }

@@ -40,7 +40,7 @@ pub struct DownloadManager {
     config: Arc<Mutex<AppConfig>>,
     tasks: Arc<Mutex<HashMap<String, TaskEntry>>>,
     next_order: Arc<AtomicU64>,
-    queue_file: Option<Arc<Mutex<PathBuf>>>,
+    queue_file: Option<Arc<Mutex<queue::QueueFile>>>,
 }
 
 impl DownloadManager {
@@ -49,7 +49,9 @@ impl DownloadManager {
             config: Arc::new(Mutex::new(config)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             next_order: Arc::new(AtomicU64::new(1)),
-            queue_file: Some(Arc::new(Mutex::new(checkpoints_dir().join("queue-v1.bin")))),
+            queue_file: Some(Arc::new(Mutex::new(queue::QueueFile::new(
+                checkpoints_dir().join("queue-v1.bin"),
+            )))),
         };
         mgr.load_history();
 
@@ -668,7 +670,11 @@ impl DownloadManager {
                         s.status = TaskStatus::Paused;
                         s.error = None;
                     } else if let Err(ref e) = res {
-                        s.status = TaskStatus::Failed;
+                        s.status = if e.contains("空间不足") || e.contains("os error 112") {
+                            TaskStatus::Paused
+                        } else {
+                            TaskStatus::Failed
+                        };
                         s.error = Some(e.clone());
                     }
                 }
@@ -767,6 +773,10 @@ impl DownloadManager {
 
     /// Gracefully pause all running/queued tasks before engine shutdown or Windows reboot so checkpoints persist on disk!
     pub fn pause_all_for_shutdown(&self) {
+        self.pause_all();
+    }
+
+    pub fn pause_all(&self) {
         let map = lock_or_recover(&self.tasks);
         for entry in map.values() {
             let mut snap = lock_or_recover(&entry.snapshot);
@@ -1061,16 +1071,48 @@ impl DownloadManager {
         id: &str,
         browser_path: Option<String>,
     ) -> Result<ProgressSnapshot, String> {
+        // Keep the staging file until the browser's destination has the exact size.
+        let verified = {
+            let map = lock_or_recover(&self.tasks);
+            let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
+            let snap = lock_or_recover(&entry.snapshot);
+            if snap.status != TaskStatus::Handover {
+                return Ok(snap.clone());
+            }
+            snap.staging_path
+                .as_deref()
+                .zip(browser_path.as_deref())
+                .map(|(src, dst)| (PathBuf::from(src), PathBuf::from(dst)))
+        }
+        .is_some_and(|(src, dst)| {
+            dst.is_absolute()
+                && src != dst
+                && src.canonicalize().ok() != dst.canonicalize().ok()
+                && src
+                    .metadata()
+                    .ok()
+                    .zip(dst.metadata().ok())
+                    .is_some_and(|(a, b)| a.is_file() && b.is_file() && a.len() == b.len())
+        });
+        if !verified {
+            return self.fallback_handover(id);
+        }
         let (staging_to_delete, updated) = {
             let mut map = lock_or_recover(&self.tasks);
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
             entry.handover_token = None;
             let mut snap = lock_or_recover(&entry.snapshot);
+            if snap.status != TaskStatus::Handover {
+                return Ok(snap.clone());
+            }
             let staging = snap.staging_path.take().map(PathBuf::from);
             snap.handover_pending = false;
             snap.handover_token = None;
             snap.status = TaskStatus::Finished;
             if let Some(bp) = browser_path.filter(|s| !s.trim().is_empty()) {
+                if let Some(n) = Path::new(&bp).file_name() {
+                    snap.filename = n.to_string_lossy().into_owned();
+                }
                 snap.save_path = bp;
             }
             if snap.finished_at.is_none() {
@@ -1116,10 +1158,7 @@ impl DownloadManager {
         fs::create_dir_all(&save_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
         let safe_name = sanitize_filename(&filename);
         let final_path = unique_target_path(&save_dir, &safe_name);
-        if fs::rename(&staging_path, &final_path).is_err() {
-            fs::copy(&staging_path, &final_path).map_err(|e| format!("移动暂存文件失败: {}", e))?;
-            let _ = fs::remove_file(&staging_path);
-        }
+        let final_path = crate::downloader::deliver_staged(&staging_path, &final_path)?;
         cleanup_staging_dirs(&staging_path);
 
         let updated = {
@@ -1131,6 +1170,9 @@ impl DownloadManager {
             snap.handover_pending = false;
             snap.handover_token = None;
             snap.staging_path = None;
+            if let Some(n) = final_path.file_name() {
+                snap.filename = n.to_string_lossy().into_owned();
+            }
             snap.save_path = final_path.to_string_lossy().to_string();
             snap.file_exists = Some(true);
             if snap.finished_at.is_none() {

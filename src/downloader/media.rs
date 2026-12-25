@@ -56,6 +56,10 @@ pub fn store(p: &Path, key: &str, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "空分片"));
     }
+    if let Some(dir) = p.parent() {
+        super::storage::check_disk_space(dir, data.len() as u64, 0, false)
+            .map_err(io::Error::other)?;
+    }
     atomic(p, data)?;
     atomic(&receipt(p), format!("{key} {}", hash(data)).as_bytes())
 }

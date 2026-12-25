@@ -908,13 +908,17 @@ pub(super) async fn run_hls_single_track(
                 }
                 lock_or_recover(&states_c)[seg.index] = SegmentState::Connecting;
                 let mut cancelled = ctrl_c.clone();
+                tokio::select! {
+                    _ = super::flow::wait(&seg.url, req_c.mcp_owner.is_some()) => {},
+                    _ = cancelled.changed() => return,
+                }
                 let slot = tokio::select! {
                     slot=super::budget::permit()=>slot,
                     _=cancelled.changed()=>return,
                 };
-                let resp_res = send_media_request_safe(
+                let request = send_media_request_safe(
                     &c_ref,
-                    using_proxy,req_c.mcp_owner.is_some(),
+                    using_proxy, req_c.mcp_owner.is_some(),
                     &anchor_c,
                     &seg.url,
                     &ua_c,
@@ -922,12 +926,24 @@ pub(super) async fn run_hls_single_track(
                     req_c.cookie.as_deref(),
                     &req_c.extra_headers,
                     seg.byte_range,
-                    12,
-                )
-                .await;
+                     12,
+                );
+                let resp_res = tokio::select! {
+                    _ = cancelled.changed() => return,
+                    result = request => result,
+                };
+                let _buffer;
 
                 let raw = match resp_res {
                     Ok((resp, _)) if resp.status().is_success() => {
+                        if super::flow::html(&resp) {
+                            last_err = "网站返回了网页，请回到原网页重新获取视频".into();
+                            break;
+                        }
+                        _buffer = tokio::select! {
+                            permit = super::flow::buffer(&resp) => permit,
+                            _ = cancelled.changed() => return,
+                        };
                         lock_or_recover(&states_c)[seg.index] = SegmentState::Downloading;
                         match read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "HLS 分片")
                             .await
@@ -939,6 +955,7 @@ pub(super) async fn run_hls_single_track(
                                 if last_err.contains("超过安全上限") {
                                     break;
                                 }
+                                drop(slot);
                                 tokio::time::sleep(Duration::from_millis(
                                     300 * (attempt as u64 + 1),
                                 ))
@@ -948,6 +965,18 @@ pub(super) async fn run_hls_single_track(
                         }
                     }
                     Ok((resp, _)) => {
+                        if matches!(resp.status().as_u16(), 429 | 503) {
+                            let until = super::flow::defer(&resp, req_c.mcp_owner.is_some(), attempt);
+                            last_err = format!("网站限流 HTTP {}", resp.status());
+                            drop(resp);
+                            drop(slot);
+                            if attempt == 4 { break; }
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(until.into()) => {},
+                                _ = cancelled.changed() => return,
+                            }
+                            continue;
+                        }
                         last_err = format!("分片 #{} 返回 HTTP {}", seg.index + 1, resp.status());
                         lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
                         if resp.status() == StatusCode::NOT_FOUND
@@ -955,6 +984,7 @@ pub(super) async fn run_hls_single_track(
                         {
                             break;
                         }
+                        drop(slot);
                         tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -964,6 +994,7 @@ pub(super) async fn run_hls_single_track(
                         if last_err.starts_with("安全拦截") {
                             break;
                         }
+                        drop(slot);
                         tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
                         continue;
                     }

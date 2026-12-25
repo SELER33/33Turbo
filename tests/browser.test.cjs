@@ -40,7 +40,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  if(placed&&all.textContent.includes("开始")&&ok&&calls.length===3&&calls[0]===base+"/download/33Turbo.exe"&&calls[2]===base&&urls.length===3&&urls[2].endsWith("03.zip")&&document.getElementById('batchUrls').getClientRects().length)document.body.dataset.smoke="passed";
  (async()=>{
    engineOnline=true;cachedEngineConfig={};engineKnown=true;
-   chrome.runtime.getManifest=()=>({version:"1.5.3"});
+   chrome.runtime.getManifest=()=>({version:"1.5.4"});
    chrome.storage.local.set=async()=>{};
    const queue=["a","b","c"];
    apiFetch=async (route,opts)=>{
@@ -49,7 +49,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
        const [id]=queue.splice(queue.indexOf(route.split("/")[3]),1);
        queue.splice(queue.indexOf(target)+Number(after),0,id);
      }
-     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:id==="c"?"paused":"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.5.3"}:null};
+     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:id==="c"?"paused":"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.5.4"}:null};
    };
    await refresh();
    const rows=[...document.querySelectorAll("[data-queued]")];

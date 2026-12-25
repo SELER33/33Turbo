@@ -52,14 +52,15 @@ pub(super) fn spawn_worker(
         if *control.borrow() != ControlSignal::Run {
             return;
         }
+        let origin = lock_or_recover(&shared).effective_url.clone();
+        tokio::select! {_=super::flow::wait(&origin,req.mcp_owner.is_some())=>{},_=control.changed()=>return}
         let _slot = tokio::select! {
             slot = super::budget::permit() => slot,
             _ = control.changed() => return,
         };
-        let _ = worker_run(
+        tokio::select! {_=control.changed()=>{},_=worker_run(
             seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx,
-        )
-        .await;
+        )=>{}}
     });
 }
 
@@ -120,7 +121,21 @@ async fn worker_run(
         headers.remove("cookie");
         headers.remove("referer");
     }
+    headers.insert("accept-encoding", HeaderValue::from_static("identity"));
     if !is_first || start_offset > 0 {
+        let st = lock_or_recover(&shared);
+        let validator = st
+            .etag
+            .as_deref()
+            .filter(|t| t.starts_with('"'))
+            .or_else(|| {
+                st.last_modified
+                    .as_deref()
+                    .filter(|t| httpdate::parse_http_date(t).is_ok())
+            });
+        if let Some(v) = validator.and_then(|s| HeaderValue::from_str(s).ok()) {
+            headers.insert("if-range", v);
+        }
         let range_val = format!("bytes={}-", start_offset);
         if let Ok(v) = HeaderValue::from_str(&range_val) {
             headers.insert(RANGE, v);
@@ -185,25 +200,11 @@ async fn worker_run(
             .iter()
             .find(|s| s.id == seg_id)
             .map_or(0, |s| s.fail_count);
-        let delay = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| {
-                h.trim().parse::<u64>().ok().or_else(|| {
-                    httpdate::parse_http_date(h)
-                        .ok()?
-                        .duration_since(std::time::SystemTime::now())
-                        .ok()
-                        .map(|d| d.as_secs() + 1)
-                })
-            })
-            .unwrap_or(2u64 << failures.min(5))
-            .clamp(1, 86400);
-        let until = st
-            .retry_until
-            .unwrap_or(now)
-            .max(now + Duration::from_secs(delay));
+        let until = st.retry_until.unwrap_or(now).max(super::flow::defer(
+            &resp,
+            req.mcp_owner.is_some(),
+            failures,
+        ));
         st.retry_until = Some(until);
         st.throttled_until = Some(until + Duration::from_secs(10));
     }
@@ -353,6 +354,60 @@ async fn worker_run(
     // Handle initial response metadata OR validate Range 206 response for split/resumed workers.
     let file_handle: Arc<File> = {
         let mut st = lock_or_recover(&shared);
+        if super::flow::html(&resp) {
+            let target = req
+                .filename
+                .clone()
+                .or_else(|| content_disp.as_deref().and_then(parse_content_disposition))
+                .unwrap_or_else(|| infer_filename_from_url(&req.url));
+            if target.rsplit('.').next().is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "exe"
+                        | "msi"
+                        | "zip"
+                        | "7z"
+                        | "rar"
+                        | "iso"
+                        | "mp4"
+                        | "mp3"
+                        | "m4s"
+                        | "ts"
+                        | "mkv"
+                        | "webm"
+                        | "mov"
+                        | "apk"
+                        | "pdf"
+                        | "bin"
+                )
+            }) {
+                st.fatal_error = Some("网站返回了网页，请先登录或回原网页重新下载".into());
+                return Err("unexpected HTML".into());
+            }
+        }
+        if !is_first
+            && (st
+                .etag
+                .as_ref()
+                .zip(resp_etag.as_ref())
+                .is_some_and(|(a, b)| a != b)
+                || st
+                    .last_modified
+                    .as_ref()
+                    .zip(resp_last_mod.as_ref())
+                    .is_some_and(|(a, b)| a != b)
+                || (status == StatusCode::OK
+                    && st.downloaded > 0
+                    && (start_offset == 0
+                        || st
+                            .etag
+                            .as_ref()
+                            .is_some_and(|v| !v.starts_with("W/") && resp_etag.is_none())
+                        || (st.last_modified.is_some() && resp_last_mod.is_none()))))
+        {
+            st.fatal_error = Some("网站上的文件可能已更新，请重新下载".into());
+            return Err("range identity changed".into());
+        }
         st.connect_total_ms += connect_elapsed_ms;
         st.connect_count += 1;
         if st.negotiated_protocol.is_none() || resp_protocol == "HTTP/2" {
@@ -388,6 +443,9 @@ async fn worker_run(
             } else {
                 req.save_dir.clone()
             };
+            // Reserve the temporary path under the same lock across competing tasks.
+            static RESERVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _reservation = lock_or_recover(&RESERVE);
             let final_path = unique_target_path(&target_dir, &safe_name);
             let final_filename = final_path
                 .file_name()
@@ -452,7 +510,7 @@ async fn worker_run(
                     return Err("remote file size changed".to_string());
                 }
             }
-            if start_offset > 0 {
+            if start_offset > 0 || status == StatusCode::PARTIAL_CONTENT {
                 let offset_ok = resp
                     .headers()
                     .get(CONTENT_RANGE)
@@ -482,12 +540,16 @@ async fn worker_run(
                     st.supports_range = Some(false);
                     // Reclaim this zero-done segment back to the preceding segment so Segment 0 finishes seamlessly.
                     if let Some(idx) = st.find_segment_index(seg_id, gen) {
-                        if st.segments[idx].done == 0 && idx > 0 {
+                        if st.segments[idx].done == 0
+                            && idx > 0
+                            && st.segments[idx - 1].state == SegmentState::Downloading
+                        {
                             st.segments.remove(idx);
                             return Ok(());
                         }
                     }
-                    return Err("服务器不支持 Range 分段，已自动降级为单线程".to_string());
+                    st.fatal_error = Some("网站不再支持分段续传，请重新下载".into());
+                    return Err("服务器不支持 Range 分段".into());
                 } else {
                     st.supports_range = Some(true);
                 }
@@ -620,16 +682,21 @@ async fn worker_run(
         let (offset, take, will_finish) = write_plan;
         if let Err(e) = write_all_at(&file_handle, &chunk[..take], offset) {
             let mut st = lock_or_recover(&shared);
-            st.fatal_error = Some(format!("写入磁盘失败: {}", e));
+            st.fatal_error = Some(if matches!(e.raw_os_error(), Some(112 | 39)) {
+                "磁盘空间不足".into()
+            } else {
+                format!("写入磁盘失败: {}", e)
+            });
             return Err(e.to_string());
         }
 
         {
             let mut st = lock_or_recover(&shared);
             if let Some(idx) = st.find_segment_index(seg_id, gen) {
-                st.segments[idx].done += take as u64;
+                let take = (take as u64).min(st.segment_undone(idx));
+                st.segments[idx].done += take;
                 st.segments[idx].fail_count = 0;
-                st.downloaded += take as u64;
+                st.downloaded += take;
                 if will_finish || (st.total_size.is_some() && st.segment_undone(idx) == 0) {
                     st.segments[idx].state = SegmentState::Finished;
                     return Ok(());

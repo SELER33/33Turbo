@@ -62,3 +62,9 @@ Windows user-scoped DPAPI protects file checkpoints and media task indexes. Resu
 队列顺序和没有断点的等待请求使用当前 Windows 用户的 DPAPI 在本地加密保存。恢复下载所需的链接可能含临时参数。队列文件不保存 Cookie、来源页和额外请求头。
 
 The local queue stores ordered task IDs and pending requests without checkpoints under current-user Windows DPAPI protection. Links can contain temporary parameters. Cookies, referrers and extra request headers are omitted.
+
+## v1.5.4
+
+普通文件在首个断点写入前也由本机加密队列保留恢复信息，不记录 Cookie、来源页和额外请求头。镜像测速记录仅在内存中使用来源站点与速度，最长 10 分钟。扩展弹窗在本机检查历史文件是否仍在原位置。
+
+Ordinary transfers can recover from the encrypted queue before their first checkpoint. Cookies, referrers and extra headers are omitted. Mirror performance samples use origins and rates in memory for up to ten minutes. The popup checks saved file locations locally.

@@ -106,6 +106,9 @@ pub(super) async fn send_file(
 ) -> Result<Response, reqwest::Error> {
     let mut current = raw.to_owned();
     for hop in 0.. {
+        if hop > 0 {
+            super::flow::wait(&current, public_only).await;
+        }
         let resp = client.get(&current).headers(headers.clone()).send().await?;
         if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) || hop >= 10 {
             return Ok(resp);
@@ -144,6 +147,21 @@ fn build_http_client_inner(
     http1_only: bool,
     follow_redirects: bool,
 ) -> Result<Client, String> {
+    // Only share direct pools with identical DNS, redirect and protocol policies.
+    let proxy = if cfg.public_only {
+        None
+    } else {
+        resolve_proxy_url(cfg)
+    };
+    type Pool = std::sync::Mutex<HashMap<(bool, bool, bool), Client>>;
+    static DIRECT: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    let pool = DIRECT.get_or_init(Default::default);
+    let key = (cfg.public_only, http1_only, follow_redirects);
+    if proxy.is_none() {
+        if let Some(c) = crate::security::lock_or_recover(pool).get(&key) {
+            return Ok(c.clone());
+        }
+    }
     let mut builder = Client::builder()
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(std::time::Duration::from_secs(20))
@@ -173,17 +191,21 @@ fn build_http_client_inner(
         builder = builder
             .no_proxy()
             .dns_resolver(std::sync::Arc::new(crate::security::PublicDns));
-    } else if let Some(proxy_url) = resolve_proxy_url(cfg) {
-        let proxy =
-            Proxy::all(&proxy_url).map_err(|e| format!("无效代理地址 ({}): {}", proxy_url, e))?;
+    } else if let Some(proxy_url) = &proxy {
+        let proxy = Proxy::all(proxy_url.as_str())
+            .map_err(|e| format!("无效代理地址 ({}): {}", proxy_url, e))?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
     }
 
-    builder
+    let c = builder
         .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {}", e))
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {}", e))?;
+    if proxy.is_none() {
+        crate::security::lock_or_recover(pool).insert(key, c.clone());
+    }
+    Ok(c)
 }
 
 pub(super) const MAX_MEDIA_MANIFEST_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
@@ -354,6 +376,7 @@ pub(super) async fn fetch_media_bytes_safe(
     label: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
     let using_proxy = resolve_proxy_url(cfg).is_some();
+    super::flow::wait(target_url, cfg.public_only).await;
     let _slot = super::budget::permit().await;
     let attempt = |c: Client| {
         let m_url = manifest_url.to_string();
@@ -379,6 +402,9 @@ pub(super) async fn fetch_media_bytes_safe(
             )
             .await?;
             let status = resp.status();
+            if matches!(resp.status().as_u16(), 429 | 503) {
+                super::flow::defer(&resp, cfg.public_only, 0);
+            }
             let proto = version_label(resp.version());
             if !status.is_success() {
                 return Err(format!("HTTP {}", status.as_u16()));

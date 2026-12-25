@@ -79,9 +79,10 @@ impl Drop for Transfer {
 }
 pub(crate) fn share() -> usize {
     // Reduce new splits under memory pressure; never abandon in-flight ranges.
-    limit()
-        .min(memory_limit())
-        .div_ceil(ACTIVE.load(Ordering::Relaxed).max(1))
+    let cap = limit().min(memory_limit());
+    let fair = cap.div_ceil(ACTIVE.load(Ordering::Relaxed).max(1));
+    // Lend a bounded share of spare slots; every worker still needs a permit.
+    fair.saturating_add(pool().available_permits() / 4).min(cap)
 }
 #[cfg(test)]
 mod tests {

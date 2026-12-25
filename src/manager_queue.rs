@@ -1,4 +1,14 @@
 use super::*;
+use sha2::{Digest, Sha256};
+pub(super) struct QueueFile {
+    path: PathBuf,
+    last: Option<[u8; 32]>,
+}
+impl QueueFile {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self { path, last: None }
+    }
+}
 
 // File transfers and media already have their own checkpoints. Only store a
 // request for jobs which have not yet acquired a checkpoint.
@@ -15,7 +25,8 @@ impl DownloadManager {
         let Some(file) = &self.queue_file else {
             return Ok(());
         };
-        let path = lock_or_recover(file);
+        let mut state = lock_or_recover(file);
+        let path = &state.path;
         let mut rows: Vec<_> = {
             let map = lock_or_recover(&self.tasks);
             map.iter()
@@ -28,10 +39,10 @@ impl DownloadManager {
                     {
                         return None;
                     }
-                    let pending = (!e.running_spawned
-                        && !s.resumable
+                    let pending = (!s.resumable
                         && e.checkpoint.as_ref().is_none_or(|c| c.total_size.is_none())
-                        && matches!(s.status, TaskStatus::Queued | TaskStatus::Paused))
+                        && (matches!(s.status, TaskStatus::Queued | TaskStatus::Paused)
+                            || (s.status == TaskStatus::Running && !media::is_media(&e.req))))
                     .then(|| {
                         let mut r = e.req.clone();
                         r.cookie = None;
@@ -56,14 +67,21 @@ impl DownloadManager {
             return Ok(());
         }
         fs::create_dir_all(path.parent().unwrap())?;
-        let bytes = crate::vault::seal(&serde_json::to_vec(&rows)?)?;
-        media::atomic(&path, &bytes)
+        let plain = serde_json::to_vec(&rows)?;
+        let digest: [u8; 32] = Sha256::digest(&plain).into();
+        if state.last == Some(digest) && path.is_file() {
+            return Ok(());
+        }
+        let bytes = crate::vault::seal(&plain)?;
+        media::atomic(path, &bytes)?;
+        state.last = Some(digest);
+        Ok(())
     }
 
     pub(super) fn restore_queue(&self) {
         let Some(file) = &self.queue_file else { return };
         let path = lock_or_recover(file);
-        let rows = fs::read(&*path)
+        let rows = fs::read(&path.path)
             .ok()
             .filter(|b| !crate::vault::legacy(b))
             .and_then(|b| crate::vault::decode::<Vec<Row>>(&b))

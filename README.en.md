@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.5.4
+
+Improved range validation, file delivery, same-name handling and low-space pauses. Media segments respect server retry intervals. Pause all now stops the queue in one engine request. Manual duplicate links and destructive task actions prompt for confirmation.
+
 ### v1.5.3
 
 Paused and waiting downloads share one queue. In queue order, drag the grip or move a task to the front without resuming it. Saved items return paused after an engine restart. Start all fills available slots in the saved order.

@@ -124,6 +124,9 @@ function friendlyError(raw) {
   const s = String(raw);
   if(/native messaging|host not found|offline/i.test(s))return "未连接下载服务，请在设置里点「修复连接」。";
   for (const [pattern, tip] of [
+    [/文件版本|文件可能已更新|文件总大小|分段偏移|分段不完整/, "网站上的文件可能已变化，请重新下载。"],
+    [/重命名|占用它的程序|移动暂存/, "请关闭正在使用这个文件的程序，再点重试。"],
+    [/返回了网页/, "请先登录原网站，再从原网页重新下载。"],
     [/429|503|限流/, "网站暂时限制下载，请稍后再试。"],
     [/401|登录/, "请先登录原网站，再重新点击下载。"],
     [/403|410|过期/, "网站拒绝了请求，链接可能已过期。请回原网页重新获取。"],
@@ -158,6 +161,15 @@ async function bulk(retry) {
   const tasks = latestTasks.slice();
   const pause = tasks.some(t => ["running","queued"].includes(t.status));
   const action = retry ? "retry" : pause ? "pause" : "resume";
+  if(action==="pause"){
+    try {
+      const r=await apiFetch("/api/tasks/pause-all",{method:"POST"});
+      if(!r.ok)throw Error();
+      showToast("已停止排队，正在保存下载进度。");
+    }catch{showToast("未能确认暂停，请查看任务列表并检查下载服务是否已更新。",true);}
+    await refresh();
+    return;
+  }
   if (action === "resume") {
     try {
       const res = await apiFetch("/api/tasks/resume-all",{method:"POST"});
@@ -171,9 +183,9 @@ async function bulk(retry) {
     await refresh();
     return;
   }
-  const states = retry ? ["failed"] : ["queued","running"];
+  const states = ["failed"];
   let failed = 0;
-  for (const status of states) for (const t of tasks.filter(t => t.status === status && (pause && !retry || !t.url_expired))) {
+  for (const status of states) for (const t of tasks.filter(t => t.status === status && !t.url_expired)) {
     try {
       if (!(await apiFetch("/api/tasks/"+encodeURIComponent(t.id)+"/"+action,{method:"POST"})).ok) failed++;
     } catch { failed++; }
@@ -700,6 +712,8 @@ function renderSegments(t) {
     .join("");
 }
 
+let previousRows=[], lastFileCheck=0;
+const savedFiles=new Map();
 let dragging = null, moving = false, queueRevision = 0;
 const queueList = byId("taskList");
 function clearQueueMarker() {
@@ -790,7 +804,18 @@ async function refresh() {
       }).catch(() => {});
     }
     const [tasks, stSnap] = await Promise.all([
-      apiFetch("/api/tasks").then((r) => r.json()),
+      (async()=>{
+        const check=Date.now()-lastFileCheck>10000;
+        const r=await apiFetch("/api/tasks",check?{headers:{"X-33Turbo-Check-Files":"1"}}:{});
+        const items=await r.json();
+        if(check){savedFiles.clear();lastFileCheck=Date.now();}
+        for(const t of items){
+          if(t.status!=="finished")continue;
+          if(check)savedFiles.set(t.id,t.file_exists);
+          else if(savedFiles.has(t.id))t.file_exists=savedFiles.get(t.id);
+        }
+        return items;
+      })(),
       apiFetch("/api/speedtest").then((r) => (r.ok ? r.json() : null)).catch(() => null)
     ]);
     if (moving || dragging || revision !== queueRevision) return;
@@ -853,9 +878,9 @@ async function refresh() {
     const preservedDraft = activeInput ? activeInput.value : "";
     const wasFocused = activeInput && document.activeElement === activeInput;
 
-    const stLabel = { queued: "排队", running: "下载中", paused: "已暂停", handover: "同步浏览器", finished: "已完成", failed: "失败", cancelled: "已取消" };
+    const stLabel = { queued: "排队", running: "下载中", paused: "已暂停", handover: "正在保存", finished: "已保存", failed: "失败", cancelled: "已取消" };
     if(listEl.querySelector(".task-err:hover"))return;
-    listEl.innerHTML = filteredTasks
+    const rows = filteredTasks
       .map((t) => {
         const pct = t.total_size ? ((t.downloaded / t.total_size) * 100).toFixed(1) + "%" : t.status === "finished" ? "100%" : "未知";
         const rangeTxt = t.supports_range === false ? "单线程" : t.supports_range === true ? "206 多线程" : "探测中";
@@ -872,9 +897,10 @@ async function refresh() {
                 : t.protocol && (t.protocol.startsWith("MP4") || t.protocol.includes("合流") || t.protocol.includes("合成"))
                   ? `<span class="m-tag m-av-mp4" title="${esc(t.protocol)}">${esc(t.protocol)}</span>`
                   : "";
-        const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">已移走</span>` : "";
+        const missingBadge = t.status === "finished" && t.file_exists === false ? `<span class="missing-tag" title="本地文件已移动或删除">文件已移动或删除</span>` : "";
         const avgTxt = t.status === "finished" && t.avg_speed_bps ? `均速 ${fmtBytes(t.avg_speed_bps)}/s · ` : "";
         const safeStatus = safeClassToken(t.status, ALLOWED_TASK_STATUSES, "failed");
+        const saving=t.status==="running" && t.total_size>0 && t.downloaded===t.total_size && !t.active_threads;
         const safeId = esc(t.id);
         const segCount = Array.isArray(t.segments) ? t.segments.length : 0;
         const activeT = safeInt(t.active_threads);
@@ -884,7 +910,7 @@ async function refresh() {
             <div class="task-head">
               <div class="task-title">
                 ${inQueue(t) && draggable ? '<button type="button" draggable="true" class="btn-mini queue-grip" title="按住并上下拖动，调整下载顺序" aria-label="拖动调整下载顺序">⠿</button>' : ""}
-                <span class="st-tag st-${safeStatus}">${esc(stLabel[safeStatus] || safeStatus)}${inQueue(t) ? " "+positions.get(t.id) : ""}</span>
+                <span class="st-tag st-${safeStatus}">${esc(saving?"正在保存":stLabel[safeStatus] || safeStatus)}${inQueue(t) ? " · 第 "+positions.get(t.id)+" 位" : ""}</span>
                 ${protoBadge}${missingBadge}
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
@@ -917,13 +943,19 @@ async function refresh() {
             ` : ""}
           </div>
         `;
-      })
-      .join("");
+      });
+    // Only replace changed rows. Keep the current scroll offset and input selection.
+    const oldScroll=listEl.scrollTop;
+    const selection=wasFocused?[activeInput.selectionStart,activeInput.selectionEnd]:null;
+    if(listEl.children.length!==rows.length || listEl.querySelector(".empty"))listEl.innerHTML=rows.join("");
+    else rows.forEach((html,i)=>{if(html!==previousRows[i])listEl.children[i].outerHTML=html;});
+    previousRows=rows;
+    listEl.scrollTop=oldScroll;
     if (wasFocused) {
       const restored = document.querySelector(".replace-url-input");
       if (restored) {
-        restored.focus();
-        restored.selectionStart = restored.selectionEnd = restored.value.length;
+        restored.focus({preventScroll:true});
+        restored.setSelectionRange(...selection);
       }
     }
   } catch {
@@ -1245,6 +1277,7 @@ document.getElementById("batchGoBtn").addEventListener("click", async () => {
     }
     const syncBrowser = document.getElementById("syncToBrowserDownloads").checked;
     const directOver1GB = document.getElementById("directWriteOver1GB").checked;
+    if(!confirmDuplicates(urls))return;
     const res = await apiFetch("/api/tasks/batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1284,11 +1317,17 @@ document.getElementById("taskSearch").addEventListener("input", (e) => {
   refresh();
 });
 
+function confirmDuplicates(urls){
+  const requested=new Set(urls);
+  const matches=latestTasks.filter(t=>requested.has(t.url) && (t.status==="paused" || (t.status==="finished" && t.file_exists!==false)));
+  if(!matches.length)return true;
+  return window.confirm("列表中已有相同链接的暂停任务或已保存文件。仍要重新下载吗？点取消可回到列表继续或打开文件。");
+}
 document.getElementById("goBtn").addEventListener("click", async () => {
   const urlInput = document.getElementById("manualUrl");
   const nameInput = document.getElementById("manualName");
   const url = urlInput.value.trim();
-  if (!url) return;
+  if (!url || !confirmDuplicates([url])) return;
   const filename = nameInput.value.trim() || null;
   const threads = Math.max(1, Math.min(64, parseInt(document.getElementById("manualThreads").value, 10) || 32));
 
@@ -1375,6 +1414,11 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
   const { id, act, url, name } = btn.dataset;
+  if(act==="delete" || act==="cancel"){
+    const t=latestTasks.find(t=>t.id===id);
+    if(t && (t.resumable || ["running","handover","paused"].includes(t.status)) &&
+      !window.confirm("确定要"+(act==="delete"?"删除":"取消")+"这个任务吗？已下载的进度会被清除，之后需要重新下载。"))return;
+  }
   if(act==="diagnose"){
     const t=latestTasks.find(t=>t.id===id);
     const codes=String(t?.error||"").match(/HTTP(?: 错误)? *[0-9]{3}|SHA-256|DNS|TLS|os error [0-9]+|timeout|403|429|503/gi)||[];
