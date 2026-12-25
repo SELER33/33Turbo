@@ -138,6 +138,12 @@ pub fn build_router(state: ServerState) -> Router {
             "/api/tasks",
             get(list_tasks_handler).post(create_task_handler),
         )
+        .route(
+            "/api/tasks/resume-all",
+            post(|State(st): State<ServerState>| async move {
+                Json(serde_json::json!({"skipped":st.manager.resume_all()}))
+            }),
+        )
         .route("/api/tasks/batch", post(create_tasks_batch_handler))
         .route("/api/tasks/clear", post(clear_inactive_handler))
         .route(

@@ -207,3 +207,14 @@ test('Unconfirmed probe removal cannot silently restart a second transfer',async
  w.ctx.recoverProbe=async()=>w.log.push('recover');
  await w.run();assert.deepEqual(w.log.slice(-1),['recover']);assert(!w.log.includes('resume'));
 });
+
+test('Start all sends one request to the scheduler, independent of display order',async()=>{
+ const {ctx}=popup(false);
+ const requests=[];
+ ctx.apiFetch=async(route,opts)=>{requests.push([route,opts.method]);return {ok:true,json:async()=>({skipped:0})};};
+ ctx.refresh=async()=>{};
+ ctx.sendBg=async()=>{};
+ ctx.updateControls([{id:'b',status:'paused'},{id:'a',status:'paused'}]);
+ await ctx.bulk(false);
+ assert.deepEqual(requests,[['/api/tasks/resume-all','POST']]);
+});

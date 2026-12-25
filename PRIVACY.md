@@ -56,3 +56,9 @@ Last Updated / 更新日期: 2026-12-23
 普通文件断点和媒体任务索引由 Windows 当前用户 DPAPI 加密。断点可能包含恢复下载所需的临时链接。下载文件、分片和历史记录没有整体加密。旧日志及备份不会自动清理。仅在同源同路径发送原 Cookie，跳转不转发登录凭据。部分网站可能需要回到原网页重新开始。MCP 使用公网直连，每个新版 MCP 进程仅管理自己创建的任务。浏览器仍可管理全部任务。
 
 Windows user-scoped DPAPI protects file checkpoints and media task indexes. Resume data can contain temporary URLs. Downloaded files, fragments and history remain readable. Existing logs and backups are not retroactively sanitized. Original cookies require the same origin and path. Redirects lose credentials. Some sites may require a fresh download from the original page. Updated MCP clients connect directly to public destinations and only manage tasks from their own process. The browser manages all tasks. This boundary does not protect against software running with the same Windows user's privileges.
+
+## v1.5.3
+
+队列顺序和没有断点的等待请求使用当前 Windows 用户的 DPAPI 在本地加密保存。恢复下载所需的链接可能含临时参数。队列文件不保存 Cookie、来源页和额外请求头。
+
+The local queue stores ordered task IDs and pending requests without checkpoints under current-user Windows DPAPI protection. Links can contain temporary parameters. Cookies, referrers and extra request headers are omitted.

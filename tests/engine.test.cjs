@@ -155,6 +155,8 @@ test('signed playlist needs reauthorization and reuses verified cache after URL 
  assert.ok(!fs.readFileSync(path.join(f.root,'checkpoints','media-v1',id+'.json'),'utf8').includes('OLD_PRIVATE'));
  await f.start();
  assert.equal((await f.api('tasks/'+id)).url_expired,true);
+ assert.equal((await f.api('tasks/resume-all',{})).skipped,1);
+ assert.equal((await f.api('tasks/'+id)).status,'paused');
  await f.api('tasks/'+id+'/replace-url',{url:f.url+'/h.m3u8?sig=UPDATED'});
  await until(async()=> (await f.api('tasks/'+id)).status==='finished');
  assert.equal(f.hits['/s1.ts'],1);
@@ -337,4 +339,43 @@ test('legacy signed checkpoint migrates to DPAPI and survives a second startup',
   assert.ok(blob.toString('ascii',0,15).startsWith('33Turbo-DPAPI-1'));
   assert.ok(!blob.includes('DO_NOT_RECORD'));
  }
+});
+
+test('Paused and waiting jobs share one persistent order, resume-all starts in order', {timeout:30000},async t=>{
+ const f=await fixture(t);
+ await f.api('config',{...await f.api('config'),max_concurrent_tasks:1});
+ const add=async key=>(await f.api('tasks',{url:f.url+'/order-'+key+'?signature=PRIVATE_QUEUE_VALUE',cookie:'sid=PRIVATE_QUEUE_VALUE'})).id;
+ const hold=await add('hold'),a=await add('a'),b=await add('b'),c=await add('c');
+ const removed=await add('removed');
+ await f.api('tasks/'+removed+'/pause',{});
+ await f.api('tasks/'+removed,null,'DELETE');
+ const op=(id,action,body={})=>f.api('tasks/'+id+'/'+action,body);
+ const queue=async()=> (await f.api('tasks')).filter(t=>['queued','paused'].includes(t.status));
+ const order=async()=> (await queue()).map(t=>t.id);
+ await op(c,'pause');
+ await op(c,'move',{target:a,after:false});
+ assert.deepEqual(await order(),[c,a,b]);
+ await op(b,'move',{target:c,after:true});
+ assert.deepEqual(await order(),[c,b,a]);
+ await op(a,'pause');await op(a,'priority');
+ assert.deepEqual(await order(),[a,c,b]);
+ assert.deepEqual((await queue()).map(t=>t.status),['paused','paused','queued']);
+ await assert.rejects(op(a,'move',{target:hold,after:false}),/409/);
+ assert.equal(f.hits['/order-a'],undefined);
+ const saved=fs.readFileSync(path.join(f.root,'checkpoints','queue-v1.bin'));
+ assert.ok(saved.toString('ascii',0,15).startsWith('33Turbo-DPAPI-1'));
+ assert.ok(!saved.includes('PRIVATE_QUEUE_VALUE'));
+ await f.stop();await f.start();
+ assert.deepEqual(await order(),[a,c,b]);
+ assert.ok((await queue()).every(t=>t.status==='paused'));
+ await op(b,'move',{target:a,after:false});
+ await f.stop();await f.start();
+ assert.deepEqual(await order(),[b,a,c]);
+ assert.equal(f.hits['/order-b'],undefined);
+ assert.equal((await f.api('tasks/resume-all',{})).skipped,0);
+ await until(async()=> (await f.api('tasks/'+c)).status==='finished');
+ assert.deepEqual(Object.keys(f.hits).filter(k=>/^\/order-[abc]$/.test(k)),['/order-b','/order-a','/order-c']);
+ for(const id of [a,b,c])assert.deepEqual(fs.readFileSync((await f.api('tasks/'+id)).save_path),Buffer.alloc(131072,77));
+ await f.stop();await f.start();
+ assert.deepEqual(await order(),[]);
 });

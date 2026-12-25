@@ -20,3 +20,7 @@ Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录�
 ## v1.5.2 security regression coverage
 
 Run ./test-local.ps1 -Offline on Windows. The engine suite checks migration across restarts, credential stripping with real file output, separate MCP clients, browser visibility, private destinations and redirected media requests. Debug builds allow a single fixture loopback origin when TURBO_TEST_HOME and TURBO_TEST_PUBLIC_ORIGIN are both set. Release builds have no fixture exception.
+
+## v1.5.3
+
+The Windows engine suite mixes paused and queued tasks, moves them across states, deletes a pending item, restarts twice and checks request order and file contents with one available slot. Browser tests drag a paused row above a waiting one. Start all uses one scheduler request and skips expired media.

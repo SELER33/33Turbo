@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.5.3
+
+Paused and waiting downloads share one queue. In queue order, drag the grip or move a task to the front without resuming it. Saved items return paused after an engine restart. Start all fills available slots in the saved order.
+
 ### v1.5.2
 
 Windows encrypts resume records with user-scoped DPAPI. Redirects and replacement links drop previous credentials. Logs and diagnostics mask sensitive request data. MCP is limited to public destinations and tasks from the current connection. Use the browser extension for earlier tasks. Reload the extension and restart AI clients after upgrading.

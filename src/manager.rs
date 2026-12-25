@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
+#[path = "manager_queue.rs"]
+mod queue;
+
 const MAX_HISTORY_ENTRIES: usize = 300;
 const HANDOVER_TOKEN_TTL_SECS: u64 = 45;
 
@@ -37,6 +40,7 @@ pub struct DownloadManager {
     config: Arc<Mutex<AppConfig>>,
     tasks: Arc<Mutex<HashMap<String, TaskEntry>>>,
     next_order: Arc<AtomicU64>,
+    queue_file: Option<Arc<Mutex<PathBuf>>>,
 }
 
 impl DownloadManager {
@@ -45,6 +49,7 @@ impl DownloadManager {
             config: Arc::new(Mutex::new(config)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             next_order: Arc::new(AtomicU64::new(1)),
+            queue_file: Some(Arc::new(Mutex::new(checkpoints_dir().join("queue-v1.bin")))),
         };
         mgr.load_history();
 
@@ -85,6 +90,7 @@ impl DownloadManager {
                 },
             );
         }
+        mgr.restore_queue();
         mgr
     }
 
@@ -94,6 +100,7 @@ impl DownloadManager {
             config: Arc::new(Mutex::new(config)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             next_order: Arc::new(AtomicU64::new(1)),
+            queue_file: None,
         }
     }
 
@@ -529,6 +536,7 @@ impl DownloadManager {
             }
         }
 
+        self.persist_queue();
         for (id, req, cfg_i, snapshot, ctrl_rx, cp) in to_launch {
             self.spawn_task_runner(id, req, cfg_i, snapshot, ctrl_rx, cp);
         }
@@ -545,7 +553,11 @@ impl DownloadManager {
         let mut pending: Vec<_> = map
             .iter_mut()
             .filter(|(_, e)| {
-                !e.running_spawned && lock_or_recover(&e.snapshot).status == TaskStatus::Queued
+                !e.running_spawned
+                    && matches!(
+                        lock_or_recover(&e.snapshot).status,
+                        TaskStatus::Queued | TaskStatus::Paused
+                    )
             })
             .collect();
         pending.sort_by_key(|(_, e)| e.queued_order);
@@ -566,7 +578,8 @@ impl DownloadManager {
         for (_, e) in pending {
             e.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
         }
-        true
+        drop(map);
+        self.save_queue().is_ok()
     }
 
     /// Force-start a queued task immediately, bypassing `max_concurrent_tasks`.
@@ -590,6 +603,7 @@ impl DownloadManager {
             }
             (entry.req.clone(), entry.snapshot.clone(), new_rx, cp)
         };
+        self.persist_queue();
         self.spawn_task_runner(
             id.to_string(),
             launch.0,
@@ -764,52 +778,73 @@ impl DownloadManager {
         }
     }
 
+    fn prepare_resume(entry: &mut TaskEntry) -> Result<(), String> {
+        let (status, is_resumable) = {
+            let s = lock_or_recover(&entry.snapshot);
+            (s.status, s.resumable)
+        };
+        if status != TaskStatus::Paused && !(status == TaskStatus::Failed && is_resumable) {
+            return Err("该任务未处于可续传状态".to_string());
+        }
+        if entry.running_spawned {
+            return Err("正在保存断点，请稍后重试".into());
+        }
+        if media::is_media(&entry.req) && lock_or_recover(&entry.snapshot).url_expired {
+            return Err("请换链并重新授权".into());
+        }
+        let cp = &entry.checkpoint;
+        let check_url = cp
+            .as_ref()
+            .map(|c| c.effective_url.as_str())
+            .unwrap_or(entry.req.url.as_str());
+        let has_permanent_origin = entry
+            .req
+            .original_url
+            .as_deref()
+            .map(|o| !o.is_empty() && o != check_url)
+            .unwrap_or(false);
+        if !has_permanent_origin && is_presigned_url_expired(check_url) {
+            // Keep the checkpoint & .turbodl intact so user can click「换链续传」!
+            let mut snap = lock_or_recover(&entry.snapshot);
+            snap.url_expired = true;
+            snap.error = Some(
+                "该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载".to_string(),
+            );
+            return Err(
+                "原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string(),
+            );
+        }
+        entry.running_spawned = false;
+
+        let mut snap = lock_or_recover(&entry.snapshot);
+        snap.status = TaskStatus::Queued;
+        snap.error = None;
+        snap.url_expired = false;
+
+        Ok(())
+    }
+
+    // Make all eligible jobs runnable before the scheduler consumes the first slot.
+    pub fn resume_all(&self) -> usize {
+        let mut skipped = 0;
+        {
+            let mut map = lock_or_recover(&self.tasks);
+            for e in map.values_mut() {
+                let paused = lock_or_recover(&e.snapshot).status == TaskStatus::Paused;
+                if paused && Self::prepare_resume(e).is_err() {
+                    skipped += 1;
+                }
+            }
+        }
+        self.schedule_next();
+        skipped
+    }
+
     pub fn resume_task(&self, id: &str) -> Result<ProgressSnapshot, String> {
         {
             let mut map = lock_or_recover(&self.tasks);
             let entry = map.get_mut(id).ok_or_else(|| "任务不存在".to_string())?;
-            let (status, is_resumable) = {
-                let s = lock_or_recover(&entry.snapshot);
-                (s.status, s.resumable)
-            };
-            if status != TaskStatus::Paused && !(status == TaskStatus::Failed && is_resumable) {
-                return Err("该任务未处于可续传状态".to_string());
-            }
-            if entry.running_spawned {
-                return Err("正在保存断点，请稍后重试".into());
-            }
-            if media::is_media(&entry.req) && lock_or_recover(&entry.snapshot).url_expired {
-                return Err("请换链并重新授权".into());
-            }
-            let cp = entry.checkpoint.clone();
-            let check_url = cp
-                .as_ref()
-                .map(|c| c.effective_url.as_str())
-                .unwrap_or(entry.req.url.as_str());
-            let has_permanent_origin = entry
-                .req
-                .original_url
-                .as_deref()
-                .map(|o| !o.is_empty() && o != check_url)
-                .unwrap_or(false);
-            if !has_permanent_origin && is_presigned_url_expired(check_url) {
-                // Keep the checkpoint & .turbodl intact so user can click「换链续传」!
-                let mut snap = lock_or_recover(&entry.snapshot);
-                snap.url_expired = true;
-                snap.error = Some(
-                    "该限时签名链接已过期（断点缓存已保留），请点击「🔄 换链续传」继续下载"
-                        .to_string(),
-                );
-                return Err(
-                    "原限时签名链接已过期（断点已保留），请点击「🔄 换链续传」继续下载".to_string(),
-                );
-            }
-            entry.running_spawned = false;
-            entry.queued_order = self.next_order.fetch_add(1, Ordering::SeqCst);
-            let mut snap = lock_or_recover(&entry.snapshot);
-            snap.status = TaskStatus::Queued;
-            snap.error = None;
-            snap.url_expired = false;
+            Self::prepare_resume(entry)?;
         }
 
         self.schedule_next();
@@ -1126,7 +1161,7 @@ impl DownloadManager {
             .collect();
         let group = |t: &ProgressSnapshot| match t.status {
             TaskStatus::Running | TaskStatus::Handover => (0, 0),
-            TaskStatus::Queued => (1, map[&t.id].queued_order),
+            TaskStatus::Queued | TaskStatus::Paused => (1, map[&t.id].queued_order),
             _ => (2, 0),
         };
         list.sort_by(|a, b| {
@@ -1436,6 +1471,7 @@ mod tests {
             config: Arc::new(Mutex::new(cfg)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             next_order: Arc::new(AtomicU64::new(1)),
+            queue_file: None,
         };
 
         let reqs: Vec<DownloadRequest> = (1..=4)

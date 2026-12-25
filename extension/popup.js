@@ -158,7 +158,20 @@ async function bulk(retry) {
   const tasks = latestTasks.slice();
   const pause = tasks.some(t => ["running","queued"].includes(t.status));
   const action = retry ? "retry" : pause ? "pause" : "resume";
-  const states = retry ? ["failed"] : pause ? ["queued","running"] : ["paused"];
+  if (action === "resume") {
+    try {
+      const res = await apiFetch("/api/tasks/resume-all",{method:"POST"});
+      if (!res.ok) throw Error();
+      const {skipped} = await res.json();
+      if (skipped) showToast(skipped+" 个任务暂时不能继续，请查看任务提示。",true);
+      sendBg({type:"WATCH_HANDOVER",port:currentPort}).catch(()=>{});
+    } catch {
+      showToast("未能确认下载是否开始，请检查下载服务是否已更新。",true);
+    }
+    await refresh();
+    return;
+  }
+  const states = retry ? ["failed"] : ["queued","running"];
   let failed = 0;
   for (const status of states) for (const t of tasks.filter(t => t.status === status && (pause && !retry || !t.url_expired))) {
     try {
@@ -735,7 +748,7 @@ queueList.addEventListener("drop", async e => {
       body:JSON.stringify({target:dest.row.dataset.queued,after:dest.after})
     });
     if (res.ok) showToast("已调整下载顺序");
-    else if (res.status === 409) showToast("队列已变化，请按新顺序重新拖动。",true);
+    else if (res.status === 409) showToast("未能确认顺序，请查看列表后重试。",true);
     else showToast("未能调整顺序，请检查下载引擎版本。",true);
   } catch {
     showToast("未能确认下载顺序，请查看刷新后的队列。",true);
@@ -822,12 +835,13 @@ async function refresh() {
     });
 
     const sort=byId("sortTasks").value;
-    const queuedRows = filteredTasks.filter(t => t.status === "queued");
+    const inQueue = t => t.status === "queued" || t.status === "paused";
+    const queuedRows = filteredTasks.filter(inQueue);
     const draggable = !sort && queuedRows.length > 1;
     byId("queueHint").hidden = queuedRows.length < 2;
     byId("queueView").hidden = !sort;
-    byId("queueText").textContent = sort ? "切回下载顺序后可拖动排队任务。" : "按住 ⠿ 上下拖动，蓝线表示放入位置。";
-    const positions = new Map(queued.map((t,i)=>[t.id,i+1]));
+    byId("queueText").textContent = sort ? "点右侧按钮，可调整暂停和等待任务的顺序。" : "按住 ⠿ 上下拖动。调整顺序不会开始下载。";
+    const positions = new Map(tasks.filter(inQueue).map((t,i)=>[t.id,i+1]));
     if(sort)filteredTasks.sort((a,b)=>sort==="status"?a.status.localeCompare(b.status):(b[sort]||0)-(a[sort]||0));
     if (!filteredTasks.length) {
       listEl.innerHTML = '<div class="empty">当前筛选/搜索条件下没有匹配的任务。</div>';
@@ -866,17 +880,18 @@ async function refresh() {
         const activeT = safeInt(t.active_threads);
         const maxT = safeInt(t.max_threads);
         return `
-          <div class="task" ${safeStatus==="queued" ? 'data-queued="'+safeId+'"' : ""}>
+          <div class="task" ${inQueue(t) ? 'data-queued="'+safeId+'"' : ""}>
             <div class="task-head">
               <div class="task-title">
-                ${safeStatus==="queued" && draggable ? '<button type="button" draggable="true" class="btn-mini queue-grip" title="按住并上下拖动，调整下载顺序" aria-label="拖动调整下载顺序">⠿</button>' : ""}
-                <span class="st-tag st-${safeStatus}">${esc(stLabel[safeStatus] || safeStatus)}${safeStatus==="queued" ? " "+positions.get(t.id) : ""}</span>
+                ${inQueue(t) && draggable ? '<button type="button" draggable="true" class="btn-mini queue-grip" title="按住并上下拖动，调整下载顺序" aria-label="拖动调整下载顺序">⠿</button>' : ""}
+                <span class="st-tag st-${safeStatus}">${esc(stLabel[safeStatus] || safeStatus)}${inQueue(t) ? " "+positions.get(t.id) : ""}</span>
                 ${protoBadge}${missingBadge}
                 <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
               </div>
               <div class="actions">
                 ${safeStatus === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${safeId}" title="现在开始，仍受共享连接上限限制">立即开始</button><button class="btn-mini" data-act="priority" data-id="${safeId}">排最前</button><button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
                 ${safeStatus === "running" ? `<button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
+                ${safeStatus === "paused" ? `<button class="btn-mini" data-act="priority" data-id="${safeId}" title="移到最前面，仍保持暂停">排最前</button>` : ""}
                 ${safeStatus === "paused" && !t.url_expired ? `<button class="btn-mini primary" data-act="resume" data-id="${safeId}">继续</button>` : ""}
                 ${canReplace && hasReferer ? `<button class="btn-mini primary" data-act="auto-refresh-url" data-id="${safeId}" data-name="${esc(t.filename)}" data-url="${esc(t.referer)}" title="打开原网页并自动捕获新链接从断点继续">🔄 换链续传</button>` : ""}
                 ${canReplace ? `<button class="btn-mini" data-act="toggle-replace" data-id="${safeId}" title="手动粘贴新直链从断点续传">贴新链</button>` : ""}
@@ -1369,7 +1384,10 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   }
   if(act==="priority"){
     const r=await apiFetch("/api/tasks/"+encodeURIComponent(id)+"/priority",{method:"POST"});
-    showToast(r.ok?"已排到等待队列最前面":"任务已离开队列");return;
+    if(r.ok) byId("sortTasks").value="";
+    showToast(r.ok?"已排到最前面":"未能确认顺序，请查看任务列表。",!r.ok);
+    await refresh();
+    return;
   }
   if(act==="hash"){
     btn.disabled=true;
