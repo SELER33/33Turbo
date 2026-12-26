@@ -37,6 +37,7 @@ pub struct DashVariant {
     pub label: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub frame_rate: Option<f64>,
     pub bandwidth: Option<u64>,
     pub codecs: Option<String>,
     pub segment_count: usize,
@@ -73,6 +74,7 @@ struct DashTrack {
     id: String,
     width: Option<u32>,
     height: Option<u32>,
+    frame_rate: Option<f64>,
     bandwidth: Option<u64>,
     codecs: Option<String>,
     source: DashTrackSource,
@@ -784,7 +786,13 @@ fn parse_mpd(
                     continue;
                 };
 
+                let frame_rate = rep.attr("frameRate").or_else(|| aset.attr("frameRate"))
+                    .and_then(|v| {
+                        let (n, d) = v.split_once('/').unwrap_or((v, "1"));
+                        Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
+                    }).filter(|v| v.is_finite() && *v > 0.0);
                 let track = DashTrack {
+                    frame_rate,
                     id: rep_id,
                     width,
                     height,
@@ -965,6 +973,7 @@ pub async fn inspect_dash_mpd(
                 label,
                 width: t.width,
                 height: t.height,
+                frame_rate: t.frame_rate,
                 bandwidth: t.bandwidth,
                 codecs: t.codecs.clone(),
                 segment_count: seg_count,
@@ -977,7 +986,7 @@ pub async fn inspect_dash_mpd(
         total_duration_secs: parsed.total_duration_secs,
         has_audio,
         audio_options: parsed.audio_tracks.iter().map(|t| serde_json::json!({
-            "id": t.id, "label": format!("{} {} {}", t.bandwidth.map(|b| format!("{} kbps", b / 1000)).unwrap_or_default(), t.codecs.as_deref().unwrap_or(""), t.id)
+            "id": t.id, "bandwidth": t.bandwidth, "label": format!("{} {} {}", t.bandwidth.map(|b| format!("{} kbps", b / 1000)).unwrap_or_default(), t.codecs.as_deref().unwrap_or(""), t.id)
         })).collect(),
         variants,
     })
@@ -2043,6 +2052,7 @@ mod tests {
             original_url: None,
             audio_url: None,
             mcp_owner: None,
+            manifest_kind: None,
             variant_id: Some(r#"tracks:["v1080","a128"]"#.to_string()),
             sha256: None,
             mirrors: Vec::new(),

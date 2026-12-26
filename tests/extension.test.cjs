@@ -233,3 +233,88 @@ test('Direct video folders group only matching titles and label the available qu
   assert.equal(ctx.sourceQuality(items[0]),'720p');
   assert.equal(ctx.sourceQuality({url:'https://example.org/file?token=1080p'}),'');
 });
+
+test('Episode IDs stay distinct while explicit quality variants share a row',()=>{
+ const {ctx}=popup(false);
+ const clips=['episode=1&quality=720','episode=2&quality=720','quality=1080&episode=1'].map(q=>({
+   kind:'video',filename:'play.mp4',referer:'https://course.example',url:'https://cdn.example/play.mp4?'+q
+ }));
+ assert.equal(JSON.stringify(ctx.groupVideos(clips)),'[[0,2],[1]]');
+ assert.equal(ctx.sourceQuality(clips[2]),'1080p');
+ assert.match(ctx.readableName(clips[2],{height:1080,format:'MP4'},true),/第1集_1080p\.mp4$/);
+});
+test('Manifest length is not the movie length and error responses stay out of the list',()=>{
+ const h='https://cdn.example/v.m3u8';
+ assert.equal(bg.detectMediaKind(h,'text/html; charset=utf-8',4096),null);
+ assert.equal(bg.detectMediaKind(h,'application/x-mpegURL',4096).size,0);
+ assert.equal(bg.detectMediaKind('https://cdn.example/x','application/dash+xml',2048).size,0);
+ assert.equal(bg.detectMediaKind('blob:https://cdn.example/abc','video/mp4',4096),null);
+ const {ctx}=popup(false);
+ ctx.document.getElementById=id=>({value:id==='minSize'?'1':''});
+ const media={kind:'hls',url:h,size:4096};
+ assert(ctx.passesFilters(media,ctx.mediaFacts(media)));
+ assert(!ctx.passesFilters({kind:'video'},{size:4096}));
+ vm.runInContext('hlsInspectCache.set("https://cdn.example/v.m3u8",{info:{total_duration_secs:8,variants:[{resolution:"1920x1080",codecs:"avc1.420,mp4a",frame_rate:60,bandwidth:2000000}]}})',ctx);
+ const facts=ctx.mediaFacts(media);
+ assert.equal(facts.size,2000000); assert.equal(facts.height,1080);
+ assert.equal(facts.codec,'H.264');assert.equal(facts.fps,60);assert.equal(facts.sound,'yes');
+});
+test('Pair separate tracks only for the same video and frame, keep unmatched tracks visible',()=>{
+ const tracks=[['dash-video','a-1-30080'],['dash-audio','b-1-30280'],['dash-audio','a-1-30280']]
+   .map(([kind,id])=>({key:id,kind,url:'https://cdn.bilivideo.com/'+id+'.m4s',frame:1,size:1000}));
+ const rows=bg.buildDisplayMediaList(tracks);
+ assert.equal(rows.length,2);assert.equal(rows[0].audioUrl,tracks[2].url);assert.equal(rows[1].url,tracks[1].url);
+ tracks[2].frame=2;
+ assert(!bg.buildDisplayMediaList(tracks).some(x=>x.kind==='av-mp4'));
+});
+function mediaWorker(){
+ const context=vm.createContext({URL,console,TextDecoder,TextEncoder,setTimeout:()=>1,clearTimeout(){},AbortController,Response});
+ vm.runInContext(read('extension/background.js'),context);
+ context.rows=()=>vm.runInContext('[...(tabMediaMap.get(1)?.values()||[])]',context);
+ return context;
+}
+test('Late player reporting cannot revive an error page, duplicate network events or leak into the next page',()=>{
+ const ctx=mediaWorker(),page='https://course.example/lesson',url=page+'.m3u8';
+ const sender={tab:{id:1,url:page},url:page,frameId:0};
+ ctx.siteChanged(1,page);
+ ctx.recordDetectedMedia(1,url,'application/x-mpegURL',1024);
+ ctx.recordDetectedMedia(1,url,'application/x-mpegURL',1024);
+ assert.equal(ctx.rows().length,1);
+ ctx.playerReport({items:[],blob:{active:true,duration:81,title:'Episode one'}},sender);
+ assert.equal(ctx.rows()[0].duration,81); assert.equal(ctx.rows()[0].active,true);
+ ctx.recordDetectedMedia(1,url,'text/html',200,0,{status:403});
+ ctx.playerReport({items:[{url,kind:'video'}]},sender);
+ assert.equal(ctx.rows().length,0);
+ ctx.recordDetectedMedia(1,url,'application/x-mpegURL',1024);
+ ctx.siteChanged(1,page+'?episode=2');
+ assert.equal(ctx.rows().length,0);
+ vm.runInContext('mediaExcluded=["course.example"]',ctx);
+ ctx.recordDetectedMedia(1,url,'application/x-mpegURL',1024);
+ assert.equal(ctx.rows().length,0);
+});
+test('Deep inspection caps same-site byte checks and skips query links, private hosts and other sites',async()=>{
+ const ctx=mediaWorker();
+ ctx.siteChanged(1,'https://course.example/watch');
+ const requests=[];
+ ctx.fetch=async (url,opts)=>{
+   requests.push({url,opts});return new Response('#EXTM3U\n#EXTINF:2,\nseg.ts\n',{status:206});
+ };
+ for(const url of [...Array.from({length:6},(_,i)=>'https://course.example/video/'+i),
+    'https://course.example/video?signature=x','https://example.org/video','https://127.0.0.1/video']){
+    ctx.recordDetectedMedia(1,url,'application/octet-stream',2048,0,{type:'xmlhttprequest',get:true,time:Date.now()});
+ }
+ assert.equal(requests.length,0);
+ await ctx.deepProbe(1);
+ assert.equal(requests.length,4);
+ for(const {url,opts} of requests){
+   assert.match(url,/^https:\/\/course\.example\/video\/\d$/);
+   assert.equal(opts.headers.Range,'bytes=0-2047');assert.equal(opts.credentials,'omit');assert.equal(opts.redirect,'error');
+ }
+ assert.equal(ctx.rows().length,4);assert(ctx.rows().every(r=>r.kind==='hls'));
+});
+test('Cache pressure protects the playing video and active manifests',()=>{
+ const ctx=mediaWorker(), url='https://course.example/watch';
+ ctx.playerReport({items:[{url,kind:'video',player:true,active:true}]},{tab:{id:1,url},url,frameId:0});
+ for(let i=0;i<180;i++)ctx.recordDetectedMedia(1,url+'/'+i+'.jpg','image/jpeg',512000);
+ assert.equal(ctx.rows().length,128);assert(ctx.rows().some(m=>m.active&&m.url===url));
+});

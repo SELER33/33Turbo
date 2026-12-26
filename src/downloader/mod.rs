@@ -24,7 +24,7 @@ pub use storage::{
 pub(crate) use storage::{deliver_staged, unique_target_path};
 pub use types::{
     ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot, ResumeCheckpoint,
-    SegmentState, TaskStatus,
+    ManifestKind, SegmentState, TaskStatus,
 };
 
 use crate::config::AppConfig;
@@ -78,11 +78,14 @@ pub async fn run_download(
         return dual::run_dual_av_download(task_id, req, audio_url, cfg, snapshot_lock, ctrl_rx)
             .await;
     }
-    if is_dash_url(&req.url) {
-        return run_dash_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
-    }
-    if is_hls_url(&req.url) {
-        return run_hls_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
+    match req.stream_format() {
+        Some(ManifestKind::Dash) => {
+            return run_dash_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
+        }
+        Some(ManifestKind::Hls) => {
+            return run_hls_download(task_id, req, cfg, snapshot_lock, ctrl_rx).await;
+        }
+        None => {}
     }
     if !req.mirrors.is_empty() && resume_from.is_none() {
         let mut sources = vec![req.url.clone()];

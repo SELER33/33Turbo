@@ -8,8 +8,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::BASE_CONNECT_TIMEOUT_MS;
 
+/// A manifest can be served by an endpoint without a file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManifestKind {
+    Hls,
+    Dash,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_kind: Option<ManifestKind>,
     #[serde(default)]
     pub mcp_owner: Option<String>,
     pub url: String,
@@ -39,6 +49,20 @@ pub struct DownloadRequest {
     /// When `browser_handover == true`, files larger than `handover_max_bytes` (if > 0) write directly to disk.
     #[serde(default)]
     pub handover_max_bytes: u64,
+}
+
+impl DownloadRequest {
+    pub fn stream_format(&self) -> Option<ManifestKind> {
+        self.manifest_kind.or_else(|| {
+            if super::is_hls_url(&self.url) {
+                Some(ManifestKind::Hls)
+            } else if super::is_dash_url(&self.url) {
+                Some(ManifestKind::Dash)
+            } else {
+                None
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

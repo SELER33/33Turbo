@@ -1,4 +1,4 @@
-use super::{checkpoints_dir, is_dash_url, is_hls_url, DownloadRequest};
+use super::{checkpoints_dir, DownloadRequest};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -80,7 +80,7 @@ pub fn valid(p: &Path, key: &str) -> Option<u64> {
     Some(m.len())
 }
 pub fn is_media(req: &DownloadRequest) -> bool {
-    req.audio_url.is_some() || is_hls_url(&req.url) || is_dash_url(&req.url)
+    req.stream_format().is_some() || req.audio_url.is_some()
 }
 fn index(id: &str) -> PathBuf {
     checkpoints_dir()

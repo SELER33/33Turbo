@@ -25,6 +25,7 @@ const DEFAULTS = {
 
 let currentPort = 17890;
 let engineOnline = false;
+let engineVersion = "";
 let engineBusy = false;
 let cachedEngineConfig = null;
 let speedTestRunning = false;
@@ -242,7 +243,7 @@ byId("mediaList").addEventListener("change",e=>{
     if(e.target.checked)checkedMedia.add(key);else checkedMedia.delete(key);
   }
 });
-function mediaBoxes(){return [...document.querySelectorAll("#mediaList .pickMedia")].filter(b=>!b.closest(".task").hidden);}
+function mediaBoxes(){return [...document.querySelectorAll("#mediaList .pickMedia")].filter(b=>!b.disabled && !b.closest(".task").hidden);}
 for(const mode of ["all","invert","none"])byId("choose-"+mode).onclick=()=>{
   for(const b of mediaBoxes())if(mode==="invert"||b.checked!==(mode==="all"))b.click();
 };
@@ -250,13 +251,14 @@ byId("mediaFilter").onchange=byId("minSize").oninput=()=>renderMediaList();
 byId("downloadPicked").onclick=async()=>{
   const boxes=mediaBoxes().filter(b=>b.checked);
   if(!boxes.length)return showToast("请先勾选要下载的内容");
+  mediaBatch=true;
   byId("downloadPicked").disabled=true;
   let count=0;
   try {
     for(const b of boxes) if(await downloadMedia(b.closest(".task").querySelector('[data-mact="download"]'),true)) {
       checkedMedia.delete(b.dataset.key);b.checked=false;count++;
     }
-  } finally {byId("downloadPicked").disabled=false;showToast("已提交 "+count+" 项，未提交 "+(boxes.length-count)+" 项");}
+  } finally {mediaBatch=false;releaseDeferred();renderMediaList();byId("downloadPicked").disabled=false;showToast("已提交 "+count+" 项，未提交 "+(boxes.length-count)+" 项");}
 };
 
 let toastTimer = null;
@@ -424,6 +426,7 @@ async function detectActiveTabHost() {
 function fmtDuration(sec) {
   if (!sec || sec <= 0) return "";
   const s = Math.round(sec);
+  if(s<60) return s+"秒";
   const m = Math.floor(s / 60);
   const r = s % 60;
   return m >= 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}分${r}秒`;
@@ -432,18 +435,48 @@ function fmtDuration(sec) {
 const mediaChoices = new Map();
 function sourceQuality(item) {
   const token = /(?:^|[._ /-])(\d{3,4}p|[48]k)(?=$|[._ /-])/i;
-  return item.quality || item.filename?.match(token)?.[1] || item.url?.split("?")[0].match(token)?.[1] || "";
+  let fromUrl = "";
+  try {
+    const query=new URL(item.url).searchParams;
+    for (const name of ["quality","resolution","height","res","definition"]) {
+      const q=query.get(name);
+      if (q && /^(?:\d{3,4}p?|[48]k)$/i.test(q)) {fromUrl=/^\d+$/.test(q)?q+"p":q;break;}
+    }
+  } catch {}
+  const q=item.quality || item.filename?.match(token)?.[1] || item.url?.split("?")[0].match(token)?.[1] || fromUrl;
+  return /^\d{3,4}$/.test(q) ? q+"p" : String(q);
 }
 
+const mediaKeys = new Map();
+let nextMediaId=0;
+function identity(m) {
+  if (!["video","av-mp4","dash-video"].includes(m.kind)) return m.url;
+  if (m.groupTitle) return JSON.stringify([m.kind,m.frame,m.referer,m.groupTitle]);
+  const q=sourceQuality(m);
+  if (!q) return m.url;
+  try {
+    const u=new URL(m.url);
+    const name=(m.filename || "").replace(/[._ -]?(?:\d{3,4}p|[48]k)(?=\.\w+$)/i,"");
+    const dir=u.origin+u.pathname.slice(0,u.pathname.lastIndexOf("/"))
+      .replace(/\/(?:\d{3,4}p|[48]k)(?=\/|$)/ig,"/{quality}");
+    // Keep all unknown parameters. A different episode must never become a quality option.
+    for (const k of [...u.searchParams.keys()]) {
+      if (/^(?:quality|resolution|height|res|definition)$/i.test(k)) u.searchParams.delete(k);
+    }
+    u.searchParams.sort();
+    return JSON.stringify([m.kind,m.frame,m.referer,dir,name,u.search]);
+  } catch { return m.url; }
+}
+function mediaKey(m) {
+  const group=identity(m);
+  if (!mediaKeys.has(group)) mediaKeys.set(group,String(++nextMediaId));
+  return mediaKeys.get(group);
+}
 function groupVideos(items) {
-  const groups = new Map();
-  items.forEach((m, i) => {
-    const name = m.groupTitle || (m.filename || "").replace(/[._ -]?(?:\d{3,4}p|[48]k)(?=\.\w+$)/i, "");
-    const dir = (m.url || "").split("?")[0].split("/").slice(0,-1).join("/")
-      .replace(/\/(?:\d{3,4}p|[48]k)(?=\/|$)/ig, "/{quality}");
-    const key = name && ["av-mp4", "video"].includes(m.kind)
-      ? JSON.stringify([m.kind, m.referer, m.groupTitle ? "" : dir, name]) : i;
-    if (!groups.has(key)) groups.set(key, []);
+  const groups=new Map();
+  items.forEach((m,i)=>{
+    const key=identity(m);
+    if (!groups.has(key)) groups.set(key,[]);
     groups.get(key).push(i);
   });
   return [...groups.values()];
@@ -477,11 +510,9 @@ document.getElementById("mediaList").addEventListener("change", e => {
   if (choice === "source") {
     const indices = groupVideos(detectedMediaItems).find(g => g.includes(Number(idx)));
     if (!indices) return;
-    for (const i of indices) {
-      const key = "group:" + detectedMediaItems[i].url;
-      if (value === -1) mediaChoices.delete(key);
-      else mediaChoices.set(key, detectedMediaItems[indices[value]].url);
-    }
+    const key="group:"+mediaKey(detectedMediaItems[idx]);
+    if (value===-1) mediaChoices.delete(key);
+    else if(indices[value]!=null) mediaChoices.set(key,detectedMediaItems[indices[value]].url);
   } else {
     const url = detectedMediaItems[idx].url;
     const state = choice === "video" ? {} : mediaChoices.get(url) || {};
@@ -539,8 +570,7 @@ async function inspectStream(item) {
   }).catch(err => { entry.error = String(err.message || err); })
     .finally(() => {
       delete entry.pending;
-      updateStreamRow(item);
-      scanVisibleStreams();
+      if (hlsInspectCache.get(item.url)===entry) renderMediaList();
     });
   updateStreamRow(item);
   return entry.pending;
@@ -555,7 +585,7 @@ function scanVisibleStreams() {
   for (const row of pane.querySelectorAll("[data-options]")) {
     if (slots <= 0) break;
     const item = detectedMediaItems[row.dataset.options];
-    if (!item || !isStream(item) || hlsInspectCache.has(item.url)) continue;
+    if (!item || !isStream(item) || item.declaredOnly || hlsInspectCache.has(item.url)) continue;
     const rect = row.closest(".task").getBoundingClientRect();
     if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue;
     slots--;
@@ -564,96 +594,231 @@ function scanVisibleStreams() {
 }
 byId("tab-media").addEventListener("scroll", scanVisibleStreams, { passive: true });
 
+function frameRate(value) {
+  const [a,b=1]=String(value||"").split("/").map(Number);
+  const n=a/b;
+  return Number.isFinite(n) && n>0 && n<=1000 ? Math.round(n*100)/100 : 0;
+}
+function mediaFacts(item) {
+  const {variant:v,audio,ai}=tracksFor(item);
+  const info=hlsInspectCache.get(item.url)?.info;
+  const duration=Number(info?.total_duration_secs || item.duration) || 0;
+  const label=String(sourceQuality(item));
+  const height=Number(v?.height || v?.resolution?.match(/x(\d+)/i)?.[1] ||
+    (/8k/i.test(label)?4320:/4k/i.test(label)?2160:label.match(/(\d{3,4})p/i)?.[1]) || item.height) || 0;
+  const fps=frameRate(v?.frame_rate || item.fps);
+  const sampledFps=!v?.frame_rate && item.sampledFps;
+  const c=String(v?.codecs || item.codecs || item.contentType || "");
+  const codec=/av01|av1\b/i.test(c)?"AV1":/avc1|avc3|h\.?264/i.test(c)?"H.264":/hev1|hvc1|h\.?265|hevc/i.test(c)?"HEVC":/vp09|vp9/i.test(c)?"VP9":"";
+  const ext=(item.filename||"").match(/\.(mp4|m4v|mov|webm|flv|mkv|avi|mp3|m4a|wav|ogg|opus|flac|aac|pdf|png|webp|jpg|jpeg|avif)$/i)?.[1];
+  const type=(item.contentType || "").split("/")[1];
+  const format=(isStream(item)?item.kind:item.kind==="av-mp4"?"mp4":ext ||
+    (type==="mpeg" && item.kind==="audio"?"mp3":type==="mp4" && item.kind==="audio"?"m4a":
+    /^(mp4|webm|wav|ogg|flac|aac)$/i.test(type)?type:"")).toUpperCase();
+  const audioRate=Number(audio[ai]?.bandwidth || 0);
+  const bits=Number(v?.bandwidth || item.bandwidth || 0);
+  const est=duration && bits ? Math.round(duration*(bits+(item.kind==="hls"?0:audioRate))/8) : 0;
+  const size=isStream(item) ? est : item.kind==="av-mp4" ? est || item.size : item.size;
+  const sound=item.kind==="dash-video" || (!v && item.audio==="no" && !item.audioUrl) || (info?.has_audio===false && !/mp4a|opus|ac-3/i.test(c)) ? "no" :
+    item.kind==="audio" || item.kind==="dash-audio" || item.audioUrl || item.audio==="yes" || audio.length ||
+    info?.has_audio || /mp4a|opus|ac-3/i.test(c) ? "yes":"unknown";
+  return {duration,height,fps,sampledFps,codec,format,size:size||0,estimated:!!est || item.kind==="av-mp4",sound};
+}
+function readableName(m, facts, forDownload=false) {
+  const base=(m.filename || "").replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_");
+  const generic=/^(?:play(?:list)?|index|master|stream|manifest|download|file|video|audio|[0-9a-f-]{12,})(?:\.\w+)?$/i.test(base);
+  if (m.kind==="doc" || m.kind==="image") return base;
+  const episode=(() => {
+    try {
+      const p=new URL(m.url).searchParams;
+      const value=p.get("episode") || p.get("ep");
+      return value && /^\d{1,5}$/.test(value) ? "第"+value+"集" : "";
+    } catch {return "";}
+  })();
+  const title=((m.title && (m.title!==activeTabTitle || generic || isStream(m))) ? m.title :
+    ((generic || isStream(m) || m.kind==="av-mp4") && activeTabTitle) || base || m.title || "媒体")
+    .replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_").trim().slice(0,125);
+  if (!forDownload) return title + (episode && !title.includes(episode)?" · "+episode:"");
+  if (!isStream(m) && m.kind!=="av-mp4" && base && !generic && /\.\w{2,5}$/.test(base)) return base;
+  const stem=title.replace(/\.(?:m3u8?|mpd|mp4|m4s|webm|m4a|mp3|mkv|flv|mov)$/i,"");
+  const quality=facts.height && !stem.toLowerCase().includes(facts.height+"p") ? facts.height+"p" : "";
+  const name=[stem,episode&&!stem.includes(episode)?episode:"",quality].filter(Boolean).join("_");
+  if (isStream(m)) return name;
+  const ext=facts.format || base.match(/\.(mp4|m4s|mkv|mp3|m4a|mov|webm)$/i)?.[1];
+  return ext ? name+"."+ext.toLowerCase() : base || name;
+}
+function noiseReason(m,linked) {
+  if (m.active) return "";
+  if (linked.has(m.url)) return "已包含在其他画质中";
+  if (m.noise && !m.player) return "可能是短片或分片";
+  try {
+    if (/(^|[\/_.-])(?:adverts?|ads?|preroll|midroll|sponsor|preview|trailer)(?:[\/_.-]|$)/i.test(new URL(m.url).pathname)) return "可能是广告或预览";
+  } catch {}
+  return "";
+}
+function factsText(m,f) {
+  const sound = ["image","doc","audio","dash-audio"].includes(m.kind) ? "" :
+    m.kind==="av-mp4" ? "自动合成有声视频" : f.sound==="no" ? "仅画面" : f.sound==="yes" ? "有声" : "声音未知";
+  return [f.format||m.label,fmtDuration(f.duration),f.height && f.height+"p",f.fps && (f.sampledFps?"约 ":"")+f.fps+" 帧/秒",f.codec,
+    f.size ? (f.estimated?"约 ":"")+fmtBytes(f.size) : "大小未知",sound].filter(Boolean).join(" · ");
+}
+function passesFilters(m,f) {
+  const type=["audio","dash-audio","doc","image"].includes(m.kind)?m.kind.replace("dash-",""):"video";
+  const eq=(id,v)=>!byId(id).value || byId(id).value===v;
+  const min=Number(byId("minDuration").value),max=Number(byId("maxDuration").value);
+  return eq("mediaFilter",type) && eq("soundFilter",f.sound) &&
+    (!byId("formatFilter").value || byId("formatFilter").value.toUpperCase()===f.format) &&
+    (!f.size || f.size>=Number(byId("minSize").value)*1048576) &&
+    (!f.duration || (f.duration>=min && (!max || f.duration<=max))) &&
+    (!byId("minHeight").value || !f.height || f.height>=Number(byId("minHeight").value));
+}
+
+let showNoise=false, mediaOff=false;
 function renderMediaList() {
-  const tabBtn = document.getElementById("mediaTabBtn");
-  const summary = document.getElementById("mediaSummary");
-  const listEl = document.getElementById("mediaList");
-  const count = detectedMediaItems.length;
-  tabBtn.textContent = count > 0 ? `🎬 本页媒体 (${count})` : "🎬 本页媒体";
-  summary.textContent = count > 0 ? `找到 ${count} 个资源，有多种画质时可在下方选择` : "请先在网页上播放视频或音频";
-
-  if (!count) {
-    listEl.innerHTML =
-      '<div class="empty">播放后重新打开此面板，选择画质，再点「下载」。</div>';
-    return;
+  const list=byId("mediaList");
+  const linked=new Set();
+  for (const entry of hlsInspectCache.values()) for (const v of entry.info?.variants || []) {
+    if (v.url) linked.add(v.url);
+    if (v.audio_url) linked.add(v.audio_url);
   }
-
-  listEl.innerHTML = groupVideos(detectedMediaItems)
-    .map(indices => {
-      const selected = mediaChoices.get("group:" + detectedMediaItems[indices[0]].url);
-      const idx = indices.find(i => detectedMediaItems[i].url === selected) ?? indices[preferred(indices.map(i=>detectedMediaItems[i]))];
-      const m = detectedMediaItems[idx];
-      const sourcePicker = ["video","av-mp4","dash-video"].includes(m.kind) ? picker("视频画质", "source", indices.map((i, n) => {
-        const x = detectedMediaItems[i];
-        const quality = sourceQuality(x);
-        if (indices.length === 1) return (quality || "当前画质") + " · 只检测到这一档";
-        return (quality || "视频 " + (n + 1)) + (x.size ? " · 约 " + fmtBytes(x.size) : "");
-      }), indices.indexOf(idx), idx) : "";
-      let host = "";
-      try {
-        host = new URL(m.url).hostname;
-      } catch {}
-      const sizeTxt =
-        m.size > 0
-          ? (m.kind === "av-mp4" ? `约 ${fmtBytes(m.size)} · 音视频自动合成` : fmtBytes(m.size))
-          : m.kind === "dash"
-            ? "MPEG-DASH (.mpd) · 自动合流 MP4"
-            : m.kind === "hls"
-              ? "流媒体 (M3U8)"
-              : m.kind === "av-mp4"
-                ? "音视频双轨合成 MP4"
-                : "未知大小";
-      const displayName =
-        m.kind === "av-mp4"
-          ? (m.filename || activeTabTitle || "video.mp4")
-          : (m.kind === "hls" || m.kind === "dash") && activeTabTitle
-            ? `${activeTabTitle}`
-            : m.filename;
-      const category = ["image","doc","audio","dash-audio"].includes(m.kind) ? m.kind.replace("dash-","") : "video";
-      if ((byId("mediaFilter").value && byId("mediaFilter").value !== category) || (m.size||0)<Number(byId("minSize").value)*1048576) return "";
-      const key = String(indices[0]);
-      const safeKind = safeClassToken(m.kind, ALLOWED_MEDIA_KINDS, "video");
-      return `
-        <div class="task">
-          <div class="task-head">
-            <div class="task-title">
-              <input type="checkbox" class="pickMedia" aria-label="选择资源" data-key="${key}" ${checkedMedia.has(key)?"checked":""}>
-              <span class="m-tag m-${safeKind}">${esc(m.label)}</span>
-              <span class="task-name" title="${esc(host)}">${esc(displayName)}</span>
-            </div>
-            <div class="actions">
-              ${m.kind==="av-mp4" && m.audioUrl ? '<button class="btn-mini" data-mact="audio" data-idx="'+idx+'">只下音频</button>' : ""}
-              <button class="btn-mini primary" data-mact="download" data-idx="${safeInt(idx)}">${safeKind === "av-mp4" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
-            </div>
-          </div>
-          <div class="task-meta" style="margin-top:5px">
-            <span>${esc(sizeTxt)}</span>
-            <span>${esc(host)}</span>
-          </div>
-          ${sourcePicker}
-          <div data-options="${idx}">${mediaOptions(m, idx)}</div>
+  const groups=groupVideos(detectedMediaItems);
+  byId("mediaTabBtn").textContent="🎬 本页媒体"+(groups.length?" ("+groups.length+")":"");
+  const selectedRows=groups.map(indices=>{
+    const first=detectedMediaItems[indices[0]];
+    const selected=mediaChoices.get("group:"+mediaKey(first));
+    const idx=indices.find(i=>detectedMediaItems[i].url===selected) ??
+      indices[preferred(indices.map(i=>detectedMediaItems[i]))];
+    const m=detectedMediaItems[idx];
+    const active=indices.some(i=>detectedMediaItems[i].active);
+    const facts=mediaFacts(m);
+    return {m,facts,indices,idx,active,noise:active?"":noiseReason(m,linked)};
+  }).filter(({m,facts})=>passesFilters(m,facts));
+  const order=byId("mediaOrder").value;
+  const rank=x=>order==="ts"?x.m.ts:order==="active"?Number(x.active):x.facts[order];
+  selectedRows.sort((a,b)=>Number(!!a.noise)-Number(!!b.noise) || rank(b)-rank(a));
+  const hidden=selectedRows.filter(x=>x.noise).length;
+  const visible=selectedRows.filter(x=>!x.noise || showNoise);
+  byId("toggleNoise").hidden=!hidden;
+  byId("toggleNoise").textContent=(showNoise?"收起":"展开")+" "+hidden+" 项疑似广告、片段或重复来源";
+  byId("mediaSummary").textContent=mediaOff?"本站已暂停嗅探":groups.length?
+    "显示 "+visible.length+" / "+groups.length+" 项":"请先在网页播放视频";
+  byId("scanMedia").disabled=mediaOff || scanBusy || activeTabId===null;
+  byId("siteMedia").hidden=!activeTabHost;
+  byId("siteMedia").textContent=mediaOff?"开启本站嗅探":"暂停本站嗅探";
+  const empty=mediaOff?"已清空本站媒体记录。开启后，重新播放即可查找。":hidden && !visible.length?
+    "有些来源可能是广告或短片，点下方按钮查看。":groups.length?"没有符合筛选条件的资源。":"先播放几秒，找不到时点「深度嗅探」。";
+  list.innerHTML=visible.map(({m,idx,indices,facts:f,noise,active})=>{
+    const key=mediaKey(m);
+    const srcPicker=["video","av-mp4","dash-video"].includes(m.kind)?picker("视频画质","source",indices.map((i,n)=>{
+      const x=detectedMediaItems[i],q=sourceQuality(x) || (x.height ? x.height+"p" : "");
+      if (indices.length===1) return (q || "当前画质")+" · 只检测到这一档";
+      return (q || "视频 "+(n+1))+(x.size?" · 约 "+fmtBytes(x.size):"");
+    }),indices.indexOf(idx),idx):"";
+    const label=readableName(m,f);
+    let host="";
+    try { host=new URL(m.url).hostname; } catch {}
+    const img=/^data:image\/(webp|png|jpeg);base64,[a-z0-9+/=]+$/i.test(m.cover) && m.cover.length<48000 ?
+      '<img class="poster" alt="" src="'+m.cover+'">':"";
+    const disabled=hlsInspectCache.get(m.url)?.info?.drm_protected ? " disabled":"";
+    return `<div class="task${active?" playing":""}">
+      <div class="media-info">
+        <input type="checkbox" class="pickMedia" data-key="${key}" aria-label="选择资源" ${checkedMedia.has(key)?"checked":""}${disabled}>
+        ${img}<div class="media-title">
+          <strong title="${esc(label)}">${active?'<span class="playing-mark">正在播放</span>':""}${esc(label)}</strong>
+          <small>${esc(factsText(m,f))}</small>
         </div>
-      `;
-    })
-    .join("");
+      </div>
+      ${srcPicker}<div data-options="${idx}">${mediaOptions(m,idx)}</div>
+      <div class="media-bottom"><span class="media-host" title="${esc(host)}">${esc(noise||host)}</span>
+        <div class="actions">
+          ${m.kind==="av-mp4" && m.audioUrl ? '<button class="btn-mini" data-mact="audio" data-idx="'+idx+'">只下音频</button>' : ""}
+          <button class="btn-mini primary" data-mact="download" data-idx="${idx}"${disabled}>${disabled?"受保护":m.kind==="av-mp4"?"下载有声 MP4":"下载"}</button>
+        </div>
+      </div>
+    </div>`;
+  }).join("") || '<div class="empty">'+empty+'</div>';
   scanVisibleStreams();
 }
 
-async function refreshTabMedia() {
-  checkedMedia.clear();
-  if (activeTabId === null) {
-    detectedMediaItems = [];
-    renderMediaList();
-    return;
-  }
-  try {
-    const resp = await sendBg({ type: "GET_TAB_MEDIA", tabId: activeTabId });
-    detectedMediaItems = Array.isArray(resp.items) ? resp.items : [];
-  } catch {
-    detectedMediaItems = [];
-  }
-  renderMediaList();
+let scanBusy=false, mediaPage="", revision=0, mediaPort=null, mediaBatch=false, refreshDeferred=false;
+function mediaNotice(msg) {
+  byId("mediaNote").textContent=msg;
+  byId("mediaNote").hidden=!msg;
 }
+function watchMedia() {
+  if (activeTabId===null || mediaPort || !chrome.runtime.connect) return;
+  const port=chrome.runtime.connect({name:"media"});
+  mediaPort=port;
+  port.onMessage.addListener(()=>{
+    if (scanBusy || mediaBatch) {refreshDeferred=true;return;}
+    refreshTabMedia();
+  });
+  port.onDisconnect.addListener(()=>{
+    mediaPort=null;
+    if (document.visibilityState==="visible") setTimeout(()=>{watchMedia();refreshTabMedia();},750);
+  });
+  port.postMessage({tabId:activeTabId});
+}
+function releaseDeferred() {
+  if (refreshDeferred && !scanBusy && !mediaBatch) {refreshDeferred=false;refreshTabMedia();}
+}
+async function refreshTabMedia(deep=false) {
+  if (mediaBatch) {refreshDeferred=true;return;}
+  if (activeTabId===null) {detectedMediaItems=[];renderMediaList();return;}
+  watchMedia();
+  const ticket=++revision;
+  const before=detectedMediaItems.length;
+  try {
+    const resp=await sendBg({type:deep===true?"SCAN_TAB_MEDIA":"GET_TAB_MEDIA",tabId:activeTabId});
+    if(ticket!==revision) return;
+    if (resp.page && mediaPage!==resp.page) {
+      mediaPage=resp.page;
+      activeTabHost=new URL(resp.page).hostname;
+      mediaChoices.clear(); checkedMedia.clear(); hlsInspectCache.clear(); mediaKeys.clear();
+      showNoise=false;mediaNotice("");
+    }
+    if (resp.title) activeTabTitle=resp.title;
+    mediaOff=!!resp.excluded;
+    if (mediaOff) mediaNotice("");
+    detectedMediaItems=Array.isArray(resp.items)?resp.items:[];
+    const urls=new Set(detectedMediaItems.map(m=>m.url));
+    for(const url of hlsInspectCache.keys()) if(!urls.has(url)) hlsInspectCache.delete(url);
+    const groups=new Set(detectedMediaItems.map(identity));
+    for (const [name,id] of mediaKeys) if(!groups.has(name)) {
+      checkedMedia.delete(id);mediaKeys.delete(name);mediaChoices.delete("group:"+id);
+    }
+    for (const key of mediaChoices.keys()) if(!key.startsWith("group:")&&!urls.has(key))mediaChoices.delete(key);
+    if(deep===true) mediaNotice(!resp.scanned?"请刷新网页，再点「深度嗅探」。":
+      detectedMediaItems.length>before?"发现新来源，选好画质后点下载。":"已检查本页。若仍未找到，请播放视频或切换画质后重试。");
+    renderMediaList();
+  } catch(err) {mediaNotice("暂时无法读取本页媒体，请刷新网页后重试。");}
+}
+byId("scanMedia").onclick=async()=>{
+  if(scanBusy || mediaOff || mediaBatch) return;
+  scanBusy=true;
+  byId("scanMedia").disabled=true;
+  mediaNotice("正在检查播放器、嵌入页面和已加载的媒体…");
+  try {await refreshTabMedia(true);}
+  finally {scanBusy=false;byId("scanMedia").disabled=mediaOff;releaseDeferred();}
+};
+byId("siteMedia").onclick=async()=>{
+  if(!activeTabHost) return;
+  const {mediaExcluded}=await chrome.storage.local.get({mediaExcluded:[]});
+  const sites=new Set(mediaExcluded);
+  if(mediaOff) sites.delete(activeTabHost);else sites.add(activeTabHost);
+  await chrome.storage.local.set({mediaExcluded:[...sites]});
+  mediaNotice("");await refreshTabMedia();
+};
+byId("filterMore").onclick=()=>{
+  const panel=byId("mediaMore");
+  panel.hidden=!panel.hidden;
+  byId("filterMore").setAttribute("aria-expanded",String(!panel.hidden));
+  scanVisibleStreams();
+};
+byId("toggleNoise").onclick=()=>{showNoise=!showNoise;renderMediaList();};
+const filterIds=["mediaFilter","minSize","minHeight","soundFilter","formatFilter","minDuration","maxDuration"];
+for (const id of [...filterIds,"mediaOrder"]) byId(id).onchange=renderMediaList;
+byId("resetFilters").onclick=()=>{for(const id of filterIds) byId(id).value="";renderMediaList();};
 
 async function loadExtensionSettings() {
   const s = { ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) };
@@ -880,6 +1045,7 @@ async function refresh() {
     if (!healthRes.ok) throw new Error("offline");
 
     const health = await healthRes.json();
+    engineVersion=health.version || "";
     verifiedDownloads = !!health.connection_budget;
     byId("taskSummary").title="本机共享连接上限 "+(health.connection_budget||64);
     const ext = chrome.runtime.getManifest().version;
@@ -1198,7 +1364,9 @@ async function downloadMedia(btn,batch){
     const entry = hlsInspectCache.get(item.url);
     if (entry?.pending) await entry.pending;
     else if (!entry && byId("qualityPref").value) await inspectStream(item);
-    if (hlsInspectCache.get(item.url)?.info?.drm_protected) return false;
+    if (hlsInspectCache.get(item.url)?.info?.drm_protected) {
+      showToast("此视频受版权保护，无法下载。"); return false;
+    }
   }
   const { variant: selectedTrack, audio, ai } = tracksFor(item);
   const act = btn.dataset.mact === "download" && selectedTrack
@@ -1206,8 +1374,7 @@ async function downloadMedia(btn,batch){
   let targetUrl = item.url;
   let audioUrl = item.audioUrl || null;
   let variantId = null;
-  let suggestedName =
-    (item.kind === "hls" || item.kind === "dash") && activeTabTitle ? activeTabTitle : item.filename;
+  let suggestedName = readableName(item,mediaFacts(item),true);
   if (act === "dl-variant") {
     const vidx = tracksFor(item).vi;
     const insp = hlsInspectCache.get(item.url);
@@ -1215,20 +1382,22 @@ async function downloadMedia(btn,batch){
     if (!variant) return;
     targetUrl = variant.url;
     audioUrl = variant.audio_url || null;
-    if (variant.resolution && activeTabTitle) {
-      suggestedName = `${activeTabTitle}_${variant.resolution}`;
-    }
+
   } else if (act === "dl-dash-variant") {
     const vidx = tracksFor(item).vi;
     const insp = hlsInspectCache.get(item.url);
     const variant = insp?.info?.variants?.[vidx];
     if (!variant) return;
     variantId = audio[ai] ? "tracks:" + JSON.stringify([variant.id, audio[ai].id]) : variant.id;
-    if (variant.height && activeTabTitle) {
-      suggestedName = `${activeTabTitle}_${variant.height}P.mp4`;
-    }
+
   }
 
+  const expected=item.kind==="dash" ? /\.mpd$/i : /\.m3u8?$/i;
+  const extensionless=isStream(item) && (!expected.test(new URL(targetUrl).pathname) ||
+    (audioUrl && !expected.test(new URL(audioUrl).pathname)));
+  if (extensionless && /^1\.[0-5]\./.test(engineVersion)) {
+    showToast("此视频需要新版引擎。请在设置里检查更新后重试。");return false;
+  }
   const onlyAudio=act==="audio";
   if(onlyAudio){
     targetUrl=audio[ai]?.url||audioUrl;
@@ -1243,9 +1412,10 @@ async function downloadMedia(btn,batch){
       backups: onlyAudio?audio[ai]?.backups:item.backups,
       audioBackups: audio[ai]?.backups,
       variantId,
+      manifestKind: isStream(item) ? item.kind : null,
       filename: suggestedName,
       referer: item.referer,
-      extraHeaders: item.extraHeaders,
+      extraHeaders: new URL(targetUrl).origin===new URL(item.url).origin ? item.extraHeaders : null,
       port: currentPort
     });
     if(batch)return true;

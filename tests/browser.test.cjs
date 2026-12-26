@@ -11,7 +11,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'33turbo-browser-'));
  t.after(async()=>{await delay(600);fs.rmSync(dir,{force:true,recursive:true,maxRetries:15,retryDelay:250});});
  const ext=path.resolve(__dirname,'../extension');
- for(const f of ['popup.js','popup.css'])fs.copyFileSync(path.join(ext,f),path.join(dir,f));
+ for(const f of ['popup.js','popup.css','detector.js'])fs.copyFileSync(path.join(ext,f),path.join(dir,f));
  const html=fs.readFileSync(path.join(ext,'popup.html'),'utf8').replace('<script src="popup.js"></script>',`
  <script>
  const calls=[];
@@ -40,7 +40,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  if(placed&&all.textContent.includes("开始")&&ok&&calls.length===3&&calls[0]===base+"/download/33Turbo.exe"&&calls[2]===base&&urls.length===3&&urls[2].endsWith("03.zip")&&document.getElementById('batchUrls').getClientRects().length)document.body.dataset.smoke="passed";
  (async()=>{
    engineOnline=true;cachedEngineConfig={};engineKnown=true;
-   chrome.runtime.getManifest=()=>({version:"1.5.6"});
+   chrome.runtime.getManifest=()=>({version:"1.6.0"});
    chrome.storage.local.set=async()=>{};
    const queue=["a","b","c"];
    apiFetch=async (route,opts)=>{
@@ -49,7 +49,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
        const [id]=queue.splice(queue.indexOf(route.split("/")[3]),1);
        queue.splice(queue.indexOf(target)+Number(after),0,id);
      }
-     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:id==="c"?"paused":"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.5.6"}:null};
+     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:id==="c"?"paused":"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.6.0"}:null};
    };
    await refresh();
    const rows=[...document.querySelectorAll("[data-queued]")];
@@ -85,16 +85,50 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
    if(rowsForVideo().map(el=>el.value).join(",")!=="1,0")return;
    mediaBoxes().slice(0,2).forEach(b=>b.click());
    await byId("downloadPicked").onclick();
+   if(sent[0]?.manifestKind!=="hls" || sent[1]?.manifestKind!=="dash")return;
    if(sent.length!==2 || sent[0].url!=="https://example.org/hls/720" || sent[1].variantId!=="v1080")return;
    rowsForVideo()[0].value="-1";
    rowsForVideo()[0].dispatchEvent(new Event("change",{bubbles:true}));
    if(rowsForVideo()[0].value==="0")document.body.dataset.qualities="passed";
+   byId("minSize").value="10";
+   detectedMediaItems[0].size=4096;
+   detectedMediaItems[2].size=3000;
+   renderMediaList();
+   if(mediaBoxes().length!==2)return;
+   byId("resetFilters").click();
+   detectedMediaItems[2].active=true;
+   renderMediaList();
+   if(!byId("mediaList").firstElementChild.classList.contains("playing"))return;
+   byId("filterMore").click();
+   if(byId("mediaMore").hidden || byId("mediaList").scrollWidth>byId("mediaList").clientWidth+1)return;
+   document.body.dataset.filters="passed";
  })();
+ </script>
+ <a href="https://cdn.example/demo.mp4">deep</a>
+ <div id="embedded"></div>
+ <script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://cdn.example/movie"}</script>
+ <script>
+ const records=[];
+ let deep;
+ chrome.runtime.id="test";
+ chrome.runtime.onMessage={addListener(fn){deep=fn}};
+ chrome.runtime.sendMessage=async msg=>{records.push(...msg.items)};
+ chrome.storage.local.get=async()=>({mediaExcluded:[]});
+ chrome.storage.onChanged={addListener(){}};
+ byId("embedded").attachShadow({mode:"open"}).innerHTML='<a href="https://cdn.example/a.mpd">media</a>';
+ </script>
+ <script src="detector.js"></script>
+ <script>
+ deep({type:"SCAN_MEDIA_FRAME",deep:true},{id:"test"},()=>{
+   if(["demo.mp4","movie","a.mpd"].every(s=>records.some(x=>x.url.endsWith(s))))document.body.dataset.discovery="passed";
+ });
  </script>`);
  const file=path.join(dir,'test.html');fs.writeFileSync(file,html);
  const r=spawnSync(exe,['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','--disable-extensions','--user-data-dir='+path.join(dir,'profile'),'--dump-dom',pathToFileURL(file).href],{encoding:'utf8',timeout:35000,windowsHide:true,maxBuffer:4*1024*1024});
  assert.equal(r.status,0,r.error?.message||r.stderr.slice(-240));
  assert.ok(r.stdout.trim(),name+' returned no test page');
+ assert.ok(r.stdout.includes('data-discovery="passed"'),'Page discovery failed in '+name);
+ assert.ok(r.stdout.includes('data-filters="passed"'),'Filters and active video failed in '+name);
  assert.ok(r.stdout.includes('data-queue="passed"'),'Queue drag failed in '+name);
  assert.ok(r.stdout.includes('data-qualities="passed"'),'Individual media quality selection failed in '+name);
  assert.ok(r.stdout.includes('data-smoke="passed"'),'Popup assertions failed in '+name);

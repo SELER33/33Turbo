@@ -34,8 +34,8 @@ async function fixture(t){
  if(key==='/jump.m3u8'){res.writeHead(302,{Location:'http://127.0.0.1:'+hits.blockedPort+'/blocked'});return res.end();}
  if(key==='/jump'){hits.sourceCredentials=!!req.headers.cookie && !!req.headers.authorization && !req.headers.referer?.includes('private');res.writeHead(302,{Location:'/land'});return res.end();}
  if(key==='/land' && (req.headers.cookie||req.headers.authorization||req.headers.referer))hits.leak=true;
- if(key==='/h.m3u8')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
- if(key==='/d.mpd')return res.end('<MPD type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="2" media="s$Number$.ts" startNumber="1"/><Representation id="v1" bandwidth="30000" width="640" height="480"/></AdaptationSet></Period></MPD>');
+ if(key==='/h.m3u8'||key==='/playlist/hls')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
+ if(key==='/d.mpd'||key==='/playlist/dash')return res.end('<MPD type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="video/mp4" frameRate="60000/1000"><SegmentTemplate timescale="1" duration="2" media="/s$Number$.ts" startNumber="1"/><Representation id="v1" bandwidth="30000" width="640" height="480"/></AdaptationSet></Period></MPD>');
  if(key==='/a.m4s')return res.end(track(48000,34));
  if(key==='/v.m4s')return setTimeout(()=>res.end(track(1000,17)),1300);
  if(key==='/order-hold')return setTimeout(()=>res.end('hold'),6000).unref();
@@ -380,4 +380,22 @@ test('Paused and waiting jobs share one persistent order, resume-all starts in o
  for(const id of [a,b,c])assert.deepEqual(fs.readFileSync((await f.api('tasks/'+id)).save_path),Buffer.alloc(131072,77));
  await f.stop();await f.start();
  assert.deepEqual(await order(),[]);
+});
+
+test('Extensionless HLS and DASH save the actual media bytes with the selected handler', {timeout:30000},async t=>{
+ const f=await fixture(t);
+ for (const kind of ['hls','dash']) {
+   const url=f.url+'/playlist/'+kind;
+   const info=await f.api(kind+'/inspect',{url});
+   assert.ok(info.total_duration_secs>=8);
+   if(kind==='dash') assert.equal(info.variants[0].frame_rate,60);
+   const {id}=await f.api('tasks',{url,manifest_kind:kind,filename:'lesson_'+kind,threads:2});
+   const done=await until(async()=>{
+     const state=await f.api('tasks/'+id);
+     if(state.status==='failed')throw Error(state.error);
+     return state.status==='finished' && state;
+   });
+   assert.equal(fs.statSync(done.save_path).size,8192);
+   assert.deepEqual(fs.readFileSync(done.save_path),Buffer.concat([1,2,3,4].map(i=>Buffer.alloc(2048,i))));
+ }
 });

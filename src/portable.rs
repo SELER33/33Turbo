@@ -24,6 +24,10 @@ const EMBEDDED_EXTENSION_FILES: &[EmbeddedAsset] = &[
         bytes: include_bytes!("../extension/background.js"),
     },
     EmbeddedAsset {
+        rel_path: "detector.js",
+        bytes: include_bytes!("../extension/detector.js"),
+    },
+    EmbeddedAsset {
         rel_path: "content.js",
         bytes: include_bytes!("../extension/content.js"),
     },

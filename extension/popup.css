@@ -526,3 +526,33 @@ button:focus:not(:focus-visible) { outline: none; }
 
 #mediaList .stream-read { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; }
 #mediaList select:disabled { opacity: 1; color: var(--muted); }
+
+/* Media list, including controls for the active browser tab. */
+#tab-media [hidden] { display:none !important; }
+#tab-media .list-header { min-height:32px; }
+#mediaSummary { font-weight:600; color:var(--text); line-height:1.45; }
+#scanMedia { min-height:30px; padding-inline:10px; }
+#tab-media .media-sort select { min-height:30px; max-width:138px; }
+#tab-media .media-sort { margin-bottom:9px; }
+#mediaMore { margin-bottom:9px; color:var(--muted); }
+.media-filters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-bottom:5px; }
+.media-filters > * { min-width:0; width:100%; min-height:30px; }
+#mediaNote { font-size:12px; line-height:1.5; margin-bottom:8px; color:#b5d2ff; }
+#mediaList .task { padding:10px; }
+#mediaList .playing { border-color:#4178af; }
+#mediaList .media-title { flex:1; min-width:0; }
+#mediaList .media-title strong {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
+  overflow:hidden; overflow-wrap:anywhere; font-size:13px; line-height:1.4;
+}
+#mediaList .media-info { display:flex; align-items:center; gap:7px; }
+#mediaList .poster { object-fit:cover; width:62px; height:42px; border-radius:var(--radius); }
+#mediaList .media-info small { color:var(--muted); display:block; overflow-wrap:anywhere; margin-top:3px; line-height:1.45; font-size:11.5px; }
+#mediaList .playing-mark { color:#58e0ab; font-size:11px; margin-right:5px; }
+#mediaList .media-bottom { display:flex; gap:6px; align-items:center; margin-top:6px; }
+#mediaList .media-host { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; color:var(--muted); }
+#mediaList .actions { flex-shrink:0; }
+#mediaList select { min-height:30px; }
+#mediaList .actions .primary { min-width:86px; }
+#toggleNoise { width:100%; margin-top:6px; }
+#siteMedia { margin:8px 0 0 auto; display:block; }

@@ -24,3 +24,9 @@ Run ./test-local.ps1 -Offline on Windows. The engine suite checks migration acro
 ## v1.5.3
 
 The Windows engine suite mixes paused and queued tasks, moves them across states, deletes a pending item, restarts twice and checks request order and file contents with one available slot. Browser tests drag a paused row above a waiting one. Start all uses one scheduler request and skips expired media.
+
+## v1.6.0 媒体识别
+
+- `node --test tests/extension.test.cjs tests/browser.test.cjs` 检查按集数和画质分组、错误页过滤、分片折叠、来源匹配、深度探测预算、播放器信息、独立画质和批量提交。浏览器用例在临时配置中执行本地脚本。
+- `./test-local.ps1` 使用独立目录和本地服务器，按 HLS 及 DASH 类型下载无后缀清单，核对落盘文件的长度与分片字节。
+- 手动加载解压扩展后，在有权访问的媒体页面播放视频。确认播放项置顶、动态添加的资源自动出现，点击「深度嗅探」后可检查更多来源。设置最小大小时，大小未知的清单仍可见。暂停本站嗅探后列表应清空，重新启用并播放后可再次发现媒体。

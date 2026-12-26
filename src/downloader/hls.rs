@@ -39,6 +39,7 @@ pub struct HlsVariant {
     pub audio_options: Vec<serde_json::Value>,
     pub bandwidth: Option<u64>,
     pub resolution: Option<String>,
+    pub frame_rate: Option<f64>,
     pub codecs: Option<String>,
     pub label: String,
 }
@@ -292,6 +293,8 @@ fn parse_m3u8(
                             .unwrap_or_default(),
                         bandwidth,
                         resolution,
+                        frame_rate: attrs.get("FRAME-RATE").and_then(|v| v.parse::<f64>().ok())
+                            .filter(|n| n.is_finite() && *n > 0.0),
                         codecs,
                         label,
                     });
@@ -616,6 +619,7 @@ pub async fn run_hls_download(
                         scope_media_credentials(&req.url, sep_audio, v_ck, &v_extra);
                     let mut video_req = req.clone();
                     video_req.url = best.url.clone();
+                    video_req.manifest_kind = Some(super::ManifestKind::Hls);
                     video_req.audio_url = None;
                     video_req.cookie = a_ck.map(|s| s.to_string());
                     video_req.extra_headers = a_extra;
@@ -1396,7 +1400,7 @@ mod tests {
             .route(
                 "/master.m3u8",
                 get(|| async {
-                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080\nhigh.m3u8\n"
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080,FRAME-RATE=59.94\nhigh.m3u8\n"
                 }),
             )
             .route(
@@ -1452,6 +1456,7 @@ mod tests {
         assert!(inspect.is_master);
         assert_eq!(inspect.variants.len(), 2);
         assert_eq!(inspect.variants[0].resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(inspect.variants[0].frame_rate, Some(59.94));
 
         // 2. Download via run_hls_download (auto-selects 1080p, fetches key, decrypts, assembles .ts)
         let req = DownloadRequest {
@@ -1459,6 +1464,7 @@ mod tests {
             original_url: None,
             audio_url: None,
             mcp_owner: None,
+            manifest_kind: None,
             variant_id: None,
             sha256: None,
             mirrors: Vec::new(),

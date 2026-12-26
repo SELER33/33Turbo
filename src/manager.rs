@@ -119,6 +119,7 @@ impl DownloadManager {
             original_url: None,
             audio_url: None,
             mcp_owner: None,
+            manifest_kind: None,
             variant_id: None,
             sha256: None,
             mirrors: Vec::new(),
@@ -204,6 +205,7 @@ impl DownloadManager {
                 original_url: None,
                 audio_url: None,
                 mcp_owner: None,
+                manifest_kind: None,
                 variant_id: None,
                 sha256: snap.expected_sha256.clone(),
                 mirrors: Vec::new(),
@@ -321,6 +323,7 @@ impl DownloadManager {
                 original_url: cp.original_url.clone(),
                 audio_url: None,
                 mcp_owner: cp.mcp_owner.clone(),
+                manifest_kind: None,
                 variant_id: None,
                 sha256: cp.sha256.clone(),
                 mirrors: Vec::new(),
@@ -459,6 +462,7 @@ impl DownloadManager {
                 e.req.mcp_owner == req.mcp_owner
                     && e.req.url == req.url
                     && e.req.audio_url == req.audio_url
+                    && e.req.stream_format() == req.stream_format()
                     && e.req.variant_id == req.variant_id
                     && e.req.sha256 == req.sha256
                     && e.req.mirrors == req.mirrors
@@ -1522,6 +1526,7 @@ mod tests {
                 original_url: None,
                 audio_url: None,
                 mcp_owner: None,
+                manifest_kind: None,
                 variant_id: None,
                 sha256: None,
                 mirrors: Vec::new(),

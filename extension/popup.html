@@ -137,21 +137,39 @@
   <!-- Tab 2: Page Media Sniffer (HLS M3U8 + Direct Video/Audio) -->
   <section id="tab-media" class="tab-pane">
     <div class="list-header" style="margin-top:0">
-      <span id="mediaSummary">正在检测当前页面媒体流...</span>
+      <span id="mediaSummary" aria-live="polite">正在查找本页媒体…</span>
       <div class="list-corner-actions">
+        <button id="scanMedia" class="btn-mini control" title="检查本页播放器、嵌入页面和已加载的媒体链接">深度嗅探</button>
         <button id="refreshMediaBtn" class="corner-chip">刷新</button>
         <button id="clearMediaBtn" class="btn-mini control">清空</button>
       </div>
     </div>
     <div class="tools">
-      <select id="mediaFilter"><option value="">全部</option><option value="video">视频</option><option value="audio">音频</option><option value="image">图片</option><option value="doc">文档</option></select>
-      <input id="minSize" type="number" min="0" placeholder="最小 MB">
+      <select id="mediaFilter" aria-label="资源类型"><option value="">全部</option><option value="video">视频</option><option value="audio">音频</option><option value="image">图片</option><option value="doc">文档</option></select>
+      <input id="minSize" type="number" min="0" placeholder="最小 MB" aria-label="最小文件大小，单位 MB">
       <button id="choose-all" class="btn-mini control">全选</button><button id="choose-invert" class="btn-mini control">反选</button><button id="choose-none" class="btn-mini control">取消</button>
       <button id="downloadPicked" class="btn-mini primary">下载选中</button>
     </div>
-    <div class="tools"><label>统一画质 <select id="qualityPref"><option value="">按各项选择</option><option value="9999">最高画质</option><option value="2160">4K</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
-    <small>下方可单独选画质，单独选择优先</small></div>
+    <div class="tools media-sort">
+      <label>统一画质 <select id="qualityPref"><option value="">按各项选择</option><option value="9999">最高画质</option><option value="2160">4K</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
+      <select id="mediaOrder" aria-label="资源排序"><option value="active">正在播放优先</option><option value="duration">时长优先</option><option value="height">画质优先</option><option value="size">大小优先</option><option value="ts">最近发现</option></select>
+      <button id="filterMore" class="btn-mini control" aria-expanded="false" aria-controls="mediaMore">筛选</button>
+    </div>
+    <div id="mediaMore" hidden>
+      <div class="media-filters">
+        <select id="minHeight" aria-label="最低画质"><option value="">全部画质</option><option value="720">720p 及以上</option><option value="1080">1080p 及以上</option><option value="2160">4K 及以上</option></select>
+        <select id="soundFilter" aria-label="声音"><option value="">全部声音</option><option value="yes">有声音</option><option value="no">仅画面</option><option value="unknown">声音未知</option></select>
+        <select id="formatFilter" aria-label="媒体格式"><option value="">全部格式</option><option>MP4</option><option>WebM</option><option>HLS</option><option>DASH</option><option>MKV</option><option>MP3</option><option>M4A</option><option>FLAC</option></select>
+        <input id="minDuration" type="number" min="0" placeholder="最短秒数" aria-label="最短秒数">
+        <input id="maxDuration" type="number" min="0" placeholder="最长秒数" aria-label="最长秒数">
+        <button class="btn-mini control" id="resetFilters">重置筛选</button>
+      </div>
+      <small>大小或时长未知的资源会保留。单条画质选择优先。</small>
+    </div>
+    <div id="mediaNote" role="status" hidden></div>
     <div id="mediaList" class="tasks"></div>
+    <button class="btn-mini control" id="toggleNoise" hidden></button>
+    <button class="btn-mini control" id="siteMedia" hidden>暂停本站嗅探</button>
   </section>
 
   <!-- Tab 3: All Settings Consolidated -->

@@ -1,6 +1,6 @@
 # Privacy Policy / 隐私政策 — 33Turbo
 
-Last Updated / 更新日期: 2026-12-23
+Last Updated / 更新日期: 2026-12-26
 
 ## Overview / 概述
 
@@ -24,7 +24,7 @@ Last Updated / 更新日期: 2026-12-23
 | Permission | Purpose / 用途 |
 | :--- | :--- |
 | `downloads` | Detect and take over browser downloads as configured by the user, and optionally sync completed files back into the browser's download list. / 按用户设置接管浏览器下载，并在完成后同步回浏览器下载列表。 |
-| `cookies` & `<all_urls>` | Read session cookies only at the moment a user initiates a download from an authenticated site (e.g., private GitHub releases or cloud drives) and pass them strictly to the local `127.0.0.1` engine so the download succeeds. **Cookies are never written to disk, checkpoints, history, or logs, and are stripped automatically on cross-site media sub-resources.** / 仅在用户发起需登录站点的下载瞬间读取必要 Cookie 并传给本机 `127.0.0.1` 引擎；绝不写入磁盘断点、历史记录或日志，跨源流媒体子资源会自动剥离凭据。 |
+| `cookies` & `<all_urls>` | Read site cookies for media manifest inspection and user-initiated downloads and pass them strictly to the local `127.0.0.1` engine so the download succeeds. **Cookies are never written to disk, checkpoints, history, or logs, and are stripped automatically on cross-site media sub-resources.** / 读取媒体清单或发起下载时读取必要的站点 Cookie 并传给本机 `127.0.0.1` 引擎；绝不写入磁盘断点、历史记录或日志，跨源流媒体子资源会自动剥离凭据。 |
 | `webRequest` | Read-only observation of HTTP request headers (anti-hotlink `Referer`/`Origin`), HTTP methods (`POST` pass-through), and media stream URLs (`.m3u8`/`.mpd`/video/audio) so users can inspect and download media from the current tab. / 只读观察防盗链请求头、请求方法（自动放行 `POST` 表单下载）以及当前标签页的音视频流地址。 |
 | `nativeMessaging` | Launch, stop, and exchange the per-session authentication token with the user's local `33Turbo.exe` engine (`com.turbodl.host`). / 与本机 `33Turbo.exe` 通信，实现一键静默启停引擎与下发每会话随机令牌。 |
 | `storage` | Store extension preferences in `chrome.storage.local` and temporary session state (detected tab media & session token) in memory-only `chrome.storage.session`. / 保存扩展设置及仅驻留内存的会话状态。 |
@@ -80,3 +80,13 @@ The popup reads the browser’s color preference locally. Copy error code writes
 打开「本页媒体」且本地引擎在线时，引擎会向对应媒体服务器请求可见视频的 HLS 或 DASH 清单以读取画质。请求沿用原有的来源页和 Cookie 限制。单条画质选择仅保留在本次弹窗中。
 
 With the engine online, opening the media tab requests playlists or manifests for visible HLS and DASH videos from their media servers. Existing referrer and cookie restrictions apply. Per-video choices last only for the current popup session.
+
+## v1.6.0
+
+「本页媒体」在浏览器允许访问的网页和嵌入页面中观察播放器和请求。可用时在本机从视频帧生成缩略图。页面来源、媒体地址及元数据可能包含临时参数，仅在本地会话使用。会话缓存不保存画面和请求头。可暂停本站嗅探并清空该页列表，暂停选择保存在扩展本地设置。
+
+点击「深度嗅探」会检查网页链接、播放器配置、开放的网页组件及资源加载记录。对当前页近期已成功加载的可疑媒体，每次最多向 4 个同源、不含查询参数的 HTTPS 地址请求前 2048 字节，不携带 Cookie 或授权头，不跟随重定向。此限制适用于文件头检查，读取画质清单及实际下载沿用原有站点凭据规则。
+
+The extension observes media elements and requests on permitted pages and frames. It creates thumbnails locally where the browser permits frame access. Session data can include temporary media URLs. The session snapshot excludes thumbnails and request headers. Pausing a site clears its current list and stores that preference locally.
+
+Manual deep scans examine links, player settings, open shadow roots and resource timing. A scan can request the first 2048 bytes of up to four recently observed same-origin HTTPS media candidates without query strings. These probes omit credentials and reject redirects. Playlist inspection and downloads use the existing site credential rules.

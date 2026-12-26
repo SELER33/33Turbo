@@ -63,14 +63,16 @@ pub async fn run_dual_av_download(
     let audio_threads = (total_threads / 4).clamp(1, 8);
     let video_threads = total_threads.saturating_sub(audio_threads).max(1);
 
-    let video_is_hls = is_hls_url(&req.url);
-    let audio_is_hls = is_hls_url(&audio_url);
+    let manifest = req.manifest_kind == Some(super::ManifestKind::Hls);
+    let video_is_hls = manifest || is_hls_url(&req.url);
+    let audio_is_hls = manifest || is_hls_url(&audio_url);
 
     let video_req = DownloadRequest {
         url: req.url.clone(),
         original_url: req.original_url.clone(),
         audio_url: None,
         mcp_owner: req.mcp_owner.clone(),
+        manifest_kind: None,
         variant_id: None,
         sha256: None,
         mirrors: Vec::new(),
@@ -101,6 +103,7 @@ pub async fn run_dual_av_download(
         original_url: None,
         audio_url: None,
         mcp_owner: req.mcp_owner.clone(),
+        manifest_kind: None,
         variant_id: None,
         sha256: None,
         mirrors: Vec::new(),

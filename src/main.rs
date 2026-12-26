@@ -331,6 +331,7 @@ fn main() {
                 original_url: None,
                 audio_url: None,
                 mcp_owner: None,
+                manifest_kind: None,
                 variant_id: None,
                 sha256: None,
                 mirrors: Vec::new(),

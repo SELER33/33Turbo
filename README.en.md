@@ -43,6 +43,14 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.6.0
+
+Compared with v1.5.6, the media tab now follows player events, network responses and embedded frames. Playing videos appear first. Deep scan looks for media links, public player settings, loaded resources and open shadow roots. Capture can be paused per site.
+
+Filter and sort results, expand possible fragments, and see thumbnails, duration, resolution, frame rate, codecs, size estimates and audio status when available. Episode identifiers are preserved. Size filters no longer treat a playlist’s length as the movie size. The engine accepts a format hint for extensionless HLS and DASH manifests.
+
+Update both the engine and extension, reload unpacked extensions, then refresh open media pages. Detection depends on what the site and browser expose. Site login and content protection still apply.
+
 ### v1.5.6
 
 Compared with v1.5.5, each video now has a quality row. Opening the media tab with the engine online loads available qualities for visible HLS and DASH videos. Individual selections override the shared preference for both single and batch downloads. Choose Follow shared quality to reset a video. Single-source videos show that only one option was detected.

@@ -96,7 +96,7 @@ const CAPTURED_HEADER_WHITELIST = new Set([
 ]);
 const recentRequestMeta = new Map(); // url -> { method, extraHeaders, referer, ts }
 const tabMediaMap = new Map(); // tabId -> Map<dedupKey, MediaItem>
-const MEDIA_STORAGE_KEY = "turbodlTabMediaV1";
+const MEDIA_STORAGE_KEY = "turbodlTabMediaV2";
 let mediaHydrated = false;
 let mediaHydratePromise = null;
 let mediaPersistTimer = null;
@@ -139,9 +139,19 @@ function schedulePersistTabMedia() {
     mediaPersistTimer = null;
     try {
       const obj = {};
-      for (const [tid, bucket] of tabMediaMap.entries()) {
+      let budget = 1800000;
+      const recent = [...tabMediaMap.entries()].reverse();
+      for (const [tid, bucket] of recent) {
         if (bucket.size > 0) {
-          obj[String(tid)] = Array.from(bucket.values()).slice(-30);
+          // No image bytes or request headers in the session snapshot.
+          const snapshot=[];
+          for (const {cover,extraHeaders,...item} of [...bucket.values()].reverse()) {
+            const bytes=JSON.stringify(item).length;
+            if (bytes > budget) continue;
+            budget-=bytes;
+            snapshot.push(item);
+          }
+          if (snapshot.length) obj[String(tid)]=snapshot.reverse();
         }
       }
       chrome.storage.session.set({ [MEDIA_STORAGE_KEY]: obj }).catch(() => {});
@@ -199,31 +209,27 @@ function detectMediaKind(urlStr, contentType, contentLength, totalRangeSize = 0)
   const host = u.hostname.toLowerCase();
   const ct = String(contentType || "").toLowerCase().split(";")[0].trim();
   const effectiveSize = totalRangeSize > 0 ? totalRangeSize : contentLength;
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password ||
+      /^(?:text\/html|application\/(?:json|xhtml\+xml)|text\/javascript)$/.test(ct)) return null;
   if (/\.(pdf|docx?|xlsx?|pptx?|epub)$/i.test(lowPath)) return {kind:"doc",label:"文档",size:effectiveSize};
   if (effectiveSize >= 131072 && /\.(png|jpe?g|webp|avif)$/i.test(lowPath)) return {kind:"image",label:"图片",size:effectiveSize};
 
   // HLS playlist (.m3u8 / mpegurl)
   if (
-    lowPath.endsWith(".m3u8") ||
-    ct === "application/vnd.apple.mpegurl" ||
-    ct === "application/x-mpegurl" ||
-    ct === "audio/mpegurl"
+    /\.m3u8?$/.test(lowPath) || /^(?:audio|application)\/(?:x-)?mpegurl$/.test(ct) ||
+    ct === "application/vnd.apple.mpegurl"
   ) {
-    return { kind: "hls", label: "HLS", size: effectiveSize };
+    return { kind: "hls", label: "HLS", size: 0 };
   }
 
   // MPEG-DASH manifest (.mpd / application/dash+xml)
   if (lowPath.endsWith(".mpd") || ct === "application/dash+xml") {
-    return { kind: "dash", label: "DASH", size: effectiveSize };
+    return { kind: "dash", label: "DASH", size: 0 };
   }
 
   // Bilibili / DASH full-track .m4s (separated video & audio streams fetched via Range requests)
   if (lowPath.endsWith(".m4s")) {
-    const isBiliHost =
-      host.includes("bilivideo.") ||
-      host.includes("hdslb.") ||
-      host.includes("akamaized.") ||
-      /-1-\d+\.m4s$/i.test(lowPath);
+    const isBiliHost = /(?:^|\.)(?:bilivideo\.(?:cn|com)|hdslb\.com)$/.test(host) || /-1-\d+\.m4s$/i.test(lowPath);
     if (isBiliHost) {
       if (isBiliAudioM4s(lowPath)) {
         return { kind: "dash-audio", label: "音频轨", size: effectiveSize };
@@ -248,27 +254,25 @@ function detectMediaKind(urlStr, contentType, contentLength, totalRangeSize = 0)
   // Direct video streams
   if (
     ct.startsWith("video/") ||
-    lowPath.endsWith(".mp4") ||
+    /\.(?:mp4|ogv|m4v|3gp|avi)$/.test(lowPath) ||
     lowPath.endsWith(".webm") ||
     lowPath.endsWith(".flv") ||
     lowPath.endsWith(".mkv") ||
     lowPath.endsWith(".mov")
   ) {
-    if (effectiveSize > 0 && effectiveSize < 128 * 1024) return null;
-    return { kind: "video", label: "视频", size: effectiveSize };
+    return { kind:"video", label:"视频", size:effectiveSize, noise:effectiveSize > 0 && effectiveSize < 128*1024 };
   }
 
   // Direct audio streams
   if (
     ct.startsWith("audio/") ||
-    lowPath.endsWith(".mp3") ||
+    /\.(?:mp3|aac|opus|oga)$/.test(lowPath) ||
     lowPath.endsWith(".m4a") ||
     lowPath.endsWith(".flac") ||
     lowPath.endsWith(".ogg") ||
     lowPath.endsWith(".wav")
   ) {
-    if (effectiveSize > 0 && effectiveSize < 64 * 1024) return null;
-    return { kind: "audio", label: "音频", size: effectiveSize };
+    return { kind:"audio", label:"音频", size:effectiveSize, noise:effectiveSize > 0 && effectiveSize < 64*1024 };
   }
 
   return null;
@@ -279,7 +283,12 @@ function buildDisplayMediaList(rawItems) {
   const videos = rawItems.filter((x) => x.kind === "dash-video");
   const audios = rawItems.filter((x) => x.kind === "dash-audio");
   function streamGroup(item) {
-    try { return new URL(item.url).pathname.match(/^(.*)-1-\d+\.m4s$/i)?.[1]; }
+    try {
+      const u = new URL(item.url);
+      const path = u.pathname.match(/^(.*)-1-\d+\.m4s$/i)?.[1];
+      const site = /(^|\.)bilivideo\.(cn|com)$/i.test(u.hostname) ? "bilivideo" : u.origin;
+      return path && JSON.stringify([site,item.frame,item.referer,path]);
+    }
     catch { return null; }
   }
 
@@ -293,19 +302,22 @@ function buildDisplayMediaList(rawItems) {
   }
 
   // Auto-pair sniffed DASH video.m4s + best audio.m4s into one-click 有声 MP4!
+  const matched = new Set(paired.flatMap(m=>[m.audioUrl,...(m.audioOptions || []).map(a=>a.url)]));
   if (videos.length > 0 && audios.length) {
     for (const v of videos) {
       if (paired.some(item => item.url === v.url)) continue;
       const group = streamGroup(v);
-      const matches = audios.filter(a => group ? streamGroup(a) === group : audios.length === 1)
+      const matches = audios.filter(a => group && streamGroup(a) === group &&
+        (!a.duration || !v.duration || Math.abs(a.duration-v.duration)<2))
         .sort((a,b) => (b.size || 0) - (a.size || 0));
       const bestAudio = matches[0];
       if (!bestAudio) { paired.push(v); continue; }
+      for (const a of matches) matched.add(a.url);
       const k = `paired:${v.key}`;
       if (seenKeys.has(k)) continue;
       seenKeys.add(k);
       paired.push({
-        key: k,
+        ...v, key:k, audio:"yes",
         url: v.url,
         audioUrl: bestAudio.url,
         groupTitle: group,
@@ -317,7 +329,7 @@ function buildDisplayMediaList(rawItems) {
         label: v.quality ? `有声 MP4 · ${v.quality}` : "有声 MP4",
         filename: v.filename,
         size: (v.size || 0) + (bestAudio.size || 0),
-        referer: v.referer || bestAudio.referer || "https://www.bilibili.com/",
+        referer: v.referer || bestAudio.referer || null,
         extraHeaders: v.extraHeaders || {},
         ts: Math.max(v.ts || 0, bestAudio.ts || 0)
       });
@@ -325,8 +337,8 @@ function buildDisplayMediaList(rawItems) {
   } else {
     // If only video or only audio arrived so far, still show it so user sees detection works
     for (const v of videos) paired.push(v);
-    for (const a of audios) paired.push(a);
   }
+  for (const a of audios) if (!matched.has(a.url)) paired.push(a);
 
   for (const item of rawItems) {
     if (item.kind === "image" || item.kind === "doc" || item.kind === "dash" || item.kind === "hls" || item.kind === "video" || item.kind === "audio") {
@@ -349,56 +361,253 @@ function updateTabMediaBadge(tabId) {
   const display = bucket ? buildDisplayMediaList(Array.from(bucket.values())) : [];
   const count = display.length;
   try {
-    chrome.action.setTitle?.({tabId,title:count ? "33Turbo · 本页 "+count+" 个资源" : "33Turbo"});
-    if (count > 0) {
-      chrome.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" });
-    }
+    chrome.action.setTitle?.({tabId,title:count ? "33Turbo · 本页 "+count+" 个资源" : "33Turbo"})?.catch(()=>{});
   } catch {}
 }
 
-function mediaDedupKey(urlStr, kind) {
-  try {
-    const u = new URL(urlStr);
-    if (kind === "dash-video" || kind === "dash-audio") {
-      // Deduplicate repeated Range chunk requests of the exact same Bilibili .m4s stream
-      return `${kind}:${u.pathname}`;
-    }
-  } catch {}
-  return `${kind}:${urlStr}`;
-}
+// A URL is the identity until a site explicitly identifies renditions of the same asset.
+// Signed query parameters are not interchangeable with episode or track identifiers.
+const tabSites = new Map();
+const rejectedMedia = new Map();
+const probeCandidates = new Map();
+const dirtyTabs = new Set();
+const mediaCapacity = typeof navigator !== "undefined" && navigator.deviceMemory <= 4 ? 64 : 128;
+let mediaExcluded = [];
+let notifyTimer;
+const mediaViews = new Map();
+const mediaReady = typeof chrome !== "undefined" && chrome.storage?.local
+  ? chrome.storage.local.get({mediaExcluded:[]}).then(r=>{ mediaExcluded = r.mediaExcluded || []; })
+  : Promise.resolve();
 
-function recordDetectedMedia(tabId, urlStr, contentType, contentLength, totalRangeSize = 0) {
-  if (typeof tabId !== "number" || tabId < 0) return;
-  const detected = detectMediaKind(urlStr, contentType, contentLength, totalRangeSize);
-  if (!detected) return;
-  let bucket = tabMediaMap.get(tabId);
-  if (!bucket) {
-    bucket = new Map();
-    tabMediaMap.set(tabId, bucket);
-  }
-  const reqCtx = getCapturedRequestContext(urlStr, null);
-  const key = mediaDedupKey(urlStr, detected.kind);
-  const prev = bucket.get(key);
-  const bestSize = Math.max(detected.size || 0, prev?.size || 0);
-  bucket.set(key, {
-    key,
-    url: urlStr,
-    kind: detected.kind,
-    label: detected.label,
-    quality: detected.quality || prev?.quality || "",
-    filename: prev?.filename || inferMediaName(urlStr, detected.kind),
-    size: bestSize,
-    contentType: contentType || prev?.contentType || "",
-    referer: reqCtx.referer || prev?.referer || null,
-    extraHeaders: Object.keys(reqCtx.extraHeaders || {}).length ? reqCtx.extraHeaders : (prev?.extraHeaders || {}),
-    ts: Date.now()
+function changedMedia(tabId) {
+  dirtyTabs.add(tabId);
+  if (notifyTimer) return;
+  notifyTimer = setTimeout(()=>{
+    notifyTimer = null;
+    for (const id of dirtyTabs) {
+      updateTabMediaBadge(id);
+      for (const port of mediaViews.get(id) || []) {
+        try { port.postMessage({tabId:id}); } catch {}
+      }
+    }
+    dirtyTabs.clear();
+    schedulePersistTabMedia();
+  },220);
+}
+function resetMedia(id, forgetSite = false) {
+  const hadEntries=tabMediaMap.delete(id);
+  rejectedMedia.delete(id);
+  probeCandidates.delete(id);
+  if (forgetSite) tabSites.delete(id);
+  if (hadEntries) changedMedia(id);
+}
+function siteChanged(id, page, fresh = false) {
+  const prev = tabSites.get(id);
+  tabSites.set(id,page);
+  if (fresh || (prev && page !== prev)) resetMedia(id);
+}
+function excludedMedia(id, page) {
+  if (!mediaExcluded.length) return false;
+  return [tabSites.get(id),page].some(s=>{
+    try { return mediaExcluded.includes(new URL(s).hostname); } catch { return false; }
   });
-  while (bucket.size > 40) {
-    const oldest = bucket.keys().next().value;
-    bucket.delete(oldest);
+}
+function normalizeSource(url) {
+  try {
+    if (!url || url.length > 8192) return "";
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password || isLocalhostUrl(url)) return "";
+    u.hash = "";
+    return u.href;
+  } catch { return ""; }
+}
+function mediaDedupKey(raw, kind) {
+  const u = new URL(raw);
+  if (["dash-video","dash-audio","av-mp4"].includes(kind) && /-1-\d+\.m4s$/i.test(u.pathname)
+      && /(^|\.)bilivideo\.(com|cn)$/i.test(u.hostname)) return "bili:" + u.pathname;
+  return raw;
+}
+function storeMedia(id, item) {
+  const bucket = tabMediaMap.get(id) || new Map();
+  const key = mediaDedupKey(item.url, item.kind);
+  const old = bucket.get(key);
+  if (old?.kind === "av-mp4" && item.kind !== "av-mp4") {
+    // Preserve the richer playlist, including the matching audio URL.
+    if (!item.player) return;
+    item = {...old, active:item.active, cover:item.cover || old.cover, player:true};
   }
-  updateTabMediaBadge(tabId);
-  schedulePersistTabMedia();
+  if (old?.network && !item.network && item.kind !== "av-mp4") {
+    item.kind = old.kind;
+    item.label = old.label;
+    item.declaredOnly = false;
+  }
+  if (old && old.url !== item.url) bucket.delete(key);
+  const prev = bucket.get(key);
+  const row = {...prev,...item,key,ts:Date.now()};
+  if (prev?.network && !item.network && prev.referer) row.referer=prev.referer;
+  row.size = Math.max(prev?.size || 0,item.size || 0);
+  for (const prop of ["quality","title","width","height","duration","fps","codecs","cover","audio","referer"]) {
+    if (!row[prop] && prev?.[prop]) row[prop]=prev[prop];
+  }
+  if (item.active) {
+    for (const m of bucket.values()) if (m.frame === row.frame && m.url !== row.url) m.active=false;
+  }
+  bucket.delete(key);
+  bucket.set(key,row);
+  tabMediaMap.delete(id);
+  tabMediaMap.set(id,bucket);
+  // Prefer playing media, manifests and complete tracks over images and short clips.
+  if (bucket.size > mediaCapacity) {
+    const rank = m => m.active ? 5 : m.player ? 4 : /^(hls|dash|av-mp4)$/.test(m.kind) ? 3 :
+      m.noise ? 0 : /^(doc|image)$/.test(m.kind) ? 1 : 2;
+    let victim;
+    for (const m of bucket.values()) if (!victim || rank(m)<rank(victim)) victim=m;
+    bucket.delete(victim.key);
+  }
+  changedMedia(id);
+}
+function rememberBounded(index,id,key,data) {
+  const rows = index.get(id) || new Map();
+  rows.delete(key);
+  rows.set(key,data);
+  if (rows.size>64) rows.delete(rows.keys().next().value);
+  index.set(id,rows);
+}
+function wasRejected(id,url) {
+  return (rejectedMedia.get(id)?.get(url) || 0)>Date.now()-120000;
+}
+function isFragment(url) {
+  return /(?:^|\/)(?:chunk|frag(?:ment)?|seg(?:ment)?|init|part)[-_.]?\d*[^/]*\.(?:mp4|aac|ts|m4s|cmfv|cmfa)$/i.test(new URL(url).pathname);
+}
+function recordDetectedMedia(tabId, raw, contentType, contentLength, totalRangeSize = 0, meta = {}) {
+  const url = normalizeSource(raw);
+  if (!url || tabId<0 || excludedMedia(tabId,meta.page)) return;
+  if (meta.type==="image" && /\/favicon(?:\.ico)?$/i.test(new URL(url).pathname)) return;
+  const ct = String(contentType || "").toLowerCase().split(";")[0].trim();
+  if (meta.status===204 || meta.status >= 400 || /^(text\/html|application\/(?:xhtml\+xml|json)|text\/javascript)$/.test(ct)) {
+    if (meta.status===204 || meta.status >= 400 || /\.(m3u8?|mpd|mp4|m4s|webm|mov|mp3|m4a)(\?|$)/i.test(url) || meta.type==="media" || tabMediaMap.get(tabId)?.has(url)) {
+      rememberBounded(rejectedMedia,tabId,url,Date.now());
+      for (const [key,m] of tabMediaMap.get(tabId) || []) if (m.url===url) {
+        tabMediaMap.get(tabId).delete(key); changedMedia(tabId);
+      }
+      probeCandidates.get(tabId)?.delete(url);
+    }
+    return;
+  }
+  rejectedMedia.get(tabId)?.delete(url);
+  const size = totalRangeSize || contentLength || 0;
+  let detected = detectMediaKind(url,ct,contentLength,totalRangeSize);
+  if (!detected && meta.disposition) {
+    const match = meta.disposition.match(/filename\*?=(?:UTF-8'')?["']?([^;"']+)/i);
+    if (match) detected=detectMediaKind("https://file.invalid/"+encodeURIComponent(match[1]),ct,contentLength,totalRangeSize);
+  }
+  if (!detected && (!ct || /octet-stream|plain|xml/.test(ct)) && ["media","xmlhttprequest"].includes(meta.type)
+      && !/\.(ts|m4s|cmfv|cmfa|m4f)$/i.test(new URL(url).pathname)
+      && (meta.type==="media" || /(?:manifest|playlist|master|m3u8|playback|stream|video|audio|dash|hls)/i.test(url))) {
+    rememberBounded(probeCandidates,tabId,url,{...meta,size});
+  }
+  if (!detected) return;
+  const context = getCapturedRequestContext(url,null,tabId);
+  if (context.isPost) return;
+  const stream = detected.kind==="hls" || detected.kind==="dash";
+  storeMedia(tabId,{
+    url,...detected,size:stream ? 0 : detected.size,contentType:ct,network:true,declaredOnly:false,frame:meta.frame || 0,
+    filename:inferMediaName(url,detected.kind),referer:context.referer || meta.page || null,
+    extraHeaders:context.extraHeaders,noise:isFragment(url) || !!detected.noise
+  });
+}
+
+function playerReport(msg,sender) {
+  const id=sender.tab?.id;
+  const frame=sender.frameId || 0;
+  if (!Number.isInteger(id) || id<0 || !sender.tab.url || excludedMedia(id,sender.tab.url)) return;
+  if (frame===0 && msg.page && msg.page!==sender.tab.url) return;
+  if (!tabSites.has(id)) tabSites.set(id,sender.tab.url);
+  const page = sender.url || sender.tab.url;
+  const bili = matchesDomain(page,["bilibili.com"]);
+  for (const raw of (Array.isArray(msg.items) ? msg.items : []).slice(0,96)) {
+    const url=normalizeSource(raw?.url);
+    if (!url || wasRejected(id,url) || getCapturedRequestContext(url,null,id).isPost) continue;
+    const paired = bili && raw.kind==="av-mp4" && normalizeSource(raw.audioUrl);
+    const detected = detectMediaKind(url,raw.type,raw.size || 0);
+    const kind = paired ? "av-mp4" : detected?.kind || (["audio","video"].includes(raw.kind) ? raw.kind : "");
+    if (!kind || (!detected && /\.(?:m4s|ts|cmfa|cmfv)$/i.test(new URL(url).pathname) && !paired)) continue;
+    const meta = {url,kind,frame,referer:page,filename:inferMediaName(url,kind),
+      declaredOnly:true,
+      label:detected?.label || (kind==="audio"?"音频":"视频"),
+      title:raw.title,quality:raw.quality,duration:raw.duration,width:raw.width,height:raw.height,
+      cover:raw.cover,audio:raw.audio,noise:isFragment(url),fps:raw.fps,sampledFps:!!raw.fps && raw.player};
+    if (raw.player) Object.assign(meta,{player:true,active:raw.active});
+    if (paired) {
+      Object.assign(meta,{audioUrl:paired,groupTitle:raw.groupTitle,filename:raw.filename,label:raw.label,
+        audioOptions:raw.audioOptions?.filter(a=>normalizeSource(a.url)).slice(0,32),size:raw.size,
+        extraHeaders:{origin:new URL(page).origin},bandwidth:raw.bandwidth,codecs:raw.codecs,
+        backups:raw.backups,fps:raw.fps});
+    }
+    storeMedia(id,meta);
+  }
+  if (!msg.blob) return;
+  const rows=[...(tabMediaMap.get(id)?.values() || [])].filter(m=>m.frame===frame && !m.noise);
+  const manifests=rows.filter(m=>["hls","dash"].includes(m.kind));
+  const candidates=manifests.length ? manifests : rows.filter(m=>["video","av-mp4","dash-video"].includes(m.kind));
+  // Blob URLs are local to the player. Never manufacture a downloadable URL or guess between videos.
+  if (candidates.length===1) {
+    const m=candidates[0], b=msg.blob;
+    storeMedia(id,{...m,player:true,active:b.active,title:m.title||b.title,duration:b.duration,
+      width:b.width,height:b.height,cover:b.cover,audio:b.audio||m.audio,fps:b.fps,sampledFps:!!b.fps});
+  }
+}
+
+function sniffPrefix(bytes) {
+  const s = new TextDecoder().decode(bytes.subarray(0,2048)).trimStart();
+  if (/^#EXTM3U(?:\s|$)/.test(s)) return "application/vnd.apple.mpegurl";
+  if (/^(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<MPD[\s>]/i.test(s)) return "application/dash+xml";
+  if (String.fromCharCode(...bytes.slice(4,8))==="ftyp") return "video/mp4";
+  if (s.startsWith("ID3")) return "audio/mpeg";
+  if (s.startsWith("fLaC")) return "audio/flac";
+  if (bytes[0]===26 && bytes[1]===69 && bytes[2]===223 && bytes[3]===163) return "video/webm";
+  return "";
+}
+const probing = new Set();
+async function deepProbe(id) {
+  if (probing.has(id)) return;
+  const site=tabSites.get(id);
+  if (!site || excludedMedia(id)) return;
+  probing.add(id);
+  try {
+    let remaining=4;
+    for (const [url,meta] of [...(probeCandidates.get(id) || [])].reverse()) {
+      if (site!==tabSites.get(id) || excludedMedia(id) || remaining<=0) break;
+      const u=new URL(url);
+      // Only recheck a small number of previously successful, same-origin GETs.
+      if (u.origin!==new URL(site).origin || u.protocol!=="https:" || u.search || u.port ||
+          !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(u.hostname) || /\.(?:lan|local|localhost|internal)$/i.test(u.hostname) ||
+          !meta.get || meta.time<Date.now()-120000 || wasRejected(id,url)) continue;
+      remaining--;
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),1500);
+      try {
+        const res=await fetch(url,{signal:controller.signal,headers:{Range:"bytes=0-2047"},
+          credentials:"omit",redirect:"error",referrerPolicy:"no-referrer"});
+        if (![200,206].includes(res.status) || !res.body) continue;
+        const read=res.body.getReader();
+        const bytes=new Uint8Array(2048);
+        let n=0;
+        while (n<bytes.length) {
+          const {value,done}=await read.read();
+          if (done) break;
+          const part=value.subarray(0,bytes.length-n);
+          bytes.set(part,n); n+=part.length;
+        }
+        await read.cancel().catch(()=>{});
+        const type=sniffPrefix(bytes.subarray(0,n));
+        if (type && site===tabSites.get(id)) {
+          recordDetectedMedia(id,url,type,meta.size,0,meta);
+          probeCandidates.get(id)?.delete(url);
+        }
+      } catch {} finally { clearTimeout(timer); controller.abort(); }
+    }
+  } finally { probing.delete(id); }
 }
 
 function pruneRecentRequests(now = Date.now()) {
@@ -421,7 +630,7 @@ function recordRequestMethod(url, method) {
   if (recentRequestMeta.size > 320) pruneRecentRequests(now);
 }
 
-function recordRequestHeaders(url, requestHeaders) {
+function recordRequestHeaders(url, requestHeaders, tabId) {
   if (!url || !Array.isArray(requestHeaders) || isLocalhostUrl(url)) return;
   const now = Date.now();
   const prev = recentRequestMeta.get(url) || { method: "GET", extraHeaders: {}, referer: null, ts: now };
@@ -436,15 +645,16 @@ function recordRequestHeaders(url, requestHeaders) {
     }
   }
   prev.extraHeaders = extra;
+  prev.tabId = tabId;
   prev.ts = now;
   recentRequestMeta.set(url, prev);
   if (recentRequestMeta.size > 320) pruneRecentRequests(now);
 }
 
-function getCapturedRequestContext(url, fallbackUrl) {
+function getCapturedRequestContext(url, fallbackUrl, tabId) {
   const now = Date.now();
   const hit = recentRequestMeta.get(url) || (fallbackUrl ? recentRequestMeta.get(fallbackUrl) : null);
-  if (!hit || now - hit.ts > 30_000) {
+  if (!hit || now - hit.ts > 30_000 || (tabId!=null && hit.tabId!==tabId)) {
     return { isPost: false, extraHeaders: {}, referer: null };
   }
   return {
@@ -697,6 +907,7 @@ async function dispatchToEngine({
   originalUrl,
   audioUrl,
   variantId,
+  manifestKind,
   filename,
   referer,
   extraHeaders,
@@ -714,6 +925,7 @@ async function dispatchToEngine({
       original_url: originalUrl && originalUrl !== url ? originalUrl : null,
       audio_url: audioUrl || null,
       variant_id: variantId || null,
+      manifest_kind: manifestKind || null,
       filename: filename || null,
       threads: threads || 32,
       referer: referer || null,
@@ -936,27 +1148,16 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     chrome.webRequest.onBeforeRequest.addListener(
       (details) => {
         if (details.type === "main_frame" && details.tabId >= 0) {
-          tabMediaMap.delete(details.tabId);
-          updateTabMediaBadge(details.tabId);
-          schedulePersistTabMedia();
+          siteChanged(details.tabId,details.url,true);
         }
         recordRequestMethod(details.url, details.method);
-        if (details.tabId >= 0 && details.url && /\.m3u8(\?|#|$)/i.test(details.url)) {
-          hydrateTabMediaStore().then(() =>
-            recordDetectedMedia(details.tabId, details.url, "application/vnd.apple.mpegurl", 0, 0)
-          );
-        } else if (details.tabId >= 0 && details.url && /\.mpd(\?|#|$)/i.test(details.url)) {
-          hydrateTabMediaStore().then(() =>
-            recordDetectedMedia(details.tabId, details.url, "application/dash+xml", 0, 0)
-          );
-        }
       },
       { urls: ["http://*/*", "https://*/*"] }
     );
     try {
       chrome.webRequest.onBeforeSendHeaders.addListener(
         (details) => {
-          recordRequestHeaders(details.url, details.requestHeaders);
+          recordRequestHeaders(details.url, details.requestHeaders, details.tabId);
         },
         { urls: ["http://*/*", "https://*/*"] },
         ["requestHeaders", "extraHeaders"]
@@ -964,7 +1165,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     } catch {
       chrome.webRequest.onBeforeSendHeaders.addListener(
         (details) => {
-          recordRequestHeaders(details.url, details.requestHeaders);
+          recordRequestHeaders(details.url, details.requestHeaders, details.tabId);
         },
         { urls: ["http://*/*", "https://*/*"] },
         ["requestHeaders"]
@@ -983,32 +1184,53 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           else if (low === "content-length") cl = parseInt(h.value || "0", 10) || 0;
           else if (low === "content-range") crTotal = parseTotalFromContentRange(h.value);
         }
-        hydrateTabMediaStore().then(() =>
-          recordDetectedMedia(details.tabId, details.url, ct, cl, crTotal)
-        );
+        if (details.method !== "GET" || (details.statusCode>=300 && details.statusCode<400 && details.statusCode!==304)) return;
+        const disposition = details.responseHeaders.find(h=>h.name?.toLowerCase()==="content-disposition")?.value;
+        const id = details.tabId;
+        const meta = {frame:details.frameId,type:details.type,status:details.statusCode,
+          page:details.initiator,disposition,get:true,time:Date.now()};
+        const page=tabSites.get(id);
+        Promise.all([hydrateTabMediaStore(),mediaReady]).then(async()=>{
+          if (mediaExcluded.length && !tabSites.has(id)) {
+            const tab = await chrome.tabs.get(id).catch(()=>null);
+            if (!tab?.url) return;
+            tabSites.set(id,tab.url);
+          }
+          if (page && page!==tabSites.get(id)) return;
+          recordDetectedMedia(id,details.url,ct,cl,crTotal,meta);
+        });
       },
       { urls: ["http://*/*", "https://*/*"] },
       ["responseHeaders"]
     );
   }
 
-  if (chrome.tabs && chrome.tabs.onRemoved) {
-    chrome.tabs.onRemoved.addListener((tabId) => {
-      tabMediaMap.delete(tabId);
-      schedulePersistTabMedia();
+  chrome.runtime.onConnect?.addListener(port=>{
+    if (port.name!=="media" || port.sender?.url!==chrome.runtime.getURL("popup.html")) return;
+    let current;
+    port.onMessage.addListener(({tabId})=>{
+      if (!Number.isInteger(tabId) || tabId<0) return;
+      current?.delete(port);
+      current=mediaViews.get(tabId) || new Set();
+      current.add(port);
+      mediaViews.set(tabId,current);
     });
-  }
-
-  if (chrome.tabs && chrome.tabs.onUpdated) {
-    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-      // Clear stale media when Bilibili SPA switches to another BV video without full page reload
-      if (changeInfo.url && /bilibili\.com\/(video|bangumi)\//i.test(changeInfo.url)) {
-        tabMediaMap.delete(tabId);
-        updateTabMediaBadge(tabId);
-        schedulePersistTabMedia();
-      }
+    port.onDisconnect.addListener(()=>{
+      current?.delete(port);
+      for (const [id,set] of mediaViews) if (!set.size) mediaViews.delete(id);
     });
-  }
+  });
+  chrome.storage.onChanged?.addListener((changes,area)=>{
+    if (area!=="local" || !changes.mediaExcluded) return;
+    mediaExcluded=changes.mediaExcluded.newValue || [];
+    for (const id of tabSites.keys()) if (excludedMedia(id)) resetMedia(id);
+  });
+  chrome.tabs?.onRemoved?.addListener(id=>resetMedia(id,true));
+  chrome.tabs?.onUpdated?.addListener((id,info)=>{
+    if (!info.url) return;
+    siteChanged(id,info.url);
+    if (!excludedMedia(id)) chrome.tabs.sendMessage(id,{type:"SCAN_MEDIA_FRAME"}).catch(()=>{});
+  });
 
   chrome.runtime.onInstalled.addListener(async () => {
     const cur = await chrome.storage.local.get(null);
@@ -1068,6 +1290,8 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     (async () => {
       const settings = await getSettings();
       const port = Number(msg.port) || settings.port;
+      if (["INSPECT_HLS","INSPECT_DASH","DOWNLOAD_MEDIA"].includes(msg.type) &&
+          _sender.url!==chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板选择媒体");
       if (msg.type === "REPAIR_HOST") {
         if (_sender.url !== chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板修复");
         const resp = await callNativeHost({ action: "repair", port });
@@ -1125,39 +1349,32 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         await chrome.storage.local.remove("pendingUrlRefresh");
         sendResponse({ ok: true });
       } else if (msg.type === "REPORT_PAGE_MEDIA") {
-        await hydrateTabMediaStore();
-        const tid = _sender && _sender.tab && typeof _sender.tab.id === "number" ? _sender.tab.id : -1;
-        if (tid >= 0 && Array.isArray(msg.items) && msg.items.length > 0) {
-          let bucket = tabMediaMap.get(tid);
-          if (!bucket) {
-            bucket = new Map();
-            tabMediaMap.set(tid, bucket);
-          }
-          for (const item of msg.items) {
-            if (!item || !item.url || !item.key) continue;
-            bucket.set(item.key, {
-              ...item,
-              ts: Date.now()
-            });
-          }
-          updateTabMediaBadge(tid);
-          schedulePersistTabMedia();
+        await Promise.all([hydrateTabMediaStore(),mediaReady]);
+        playerReport(msg,_sender);
+        sendResponse({ok:true});
+      } else if (["GET_TAB_MEDIA","SCAN_TAB_MEDIA","CLEAR_TAB_MEDIA"].includes(msg.type)) {
+        if (_sender.url!==chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板查看");
+        const tab = await chrome.tabs.get(msg.tabId);
+        await Promise.all([hydrateTabMediaStore(),mediaReady]);
+        if (tab.url) siteChanged(tab.id,tab.url);
+        const excluded = excludedMedia(tab.id,tab.url);
+        if (excluded || msg.type==="CLEAR_TAB_MEDIA") {
+          resetMedia(tab.id);
+          sendResponse({ok:true,items:[],excluded});
+          return;
         }
-        sendResponse({ ok: true });
-      } else if (msg.type === "GET_TAB_MEDIA") {
-        await hydrateTabMediaStore();
-        const bucket = tabMediaMap.get(msg.tabId);
-        const raw = bucket ? Array.from(bucket.values()) : [];
-        const items = buildDisplayMediaList(raw);
-        sendResponse({ ok: true, items });
-      } else if (msg.type === "CLEAR_TAB_MEDIA") {
-        await hydrateTabMediaStore();
-        if (typeof msg.tabId === "number") {
-          tabMediaMap.delete(msg.tabId);
-          updateTabMediaBadge(msg.tabId);
-          schedulePersistTabMedia();
+        let scanned=true;
+        if (msg.type==="SCAN_TAB_MEDIA") {
+          try {
+            const result = await chrome.tabs.sendMessage(tab.id,{type:"SCAN_MEDIA_FRAME",deep:true});
+            scanned = !!result?.ok;
+          }
+          catch { scanned=false; }
+          await deepProbe(tab.id);
         }
-        sendResponse({ ok: true });
+        const bucket=tabMediaMap.get(tab.id);
+        const items=buildDisplayMediaList([...(bucket?.values() || [])]);
+        sendResponse({ok:true,items,scanned,page:tab.url,title:tab.title});
       } else if (msg.type === "INSPECT_HLS" || msg.type === "INSPECT_DASH") {
         const online = await ensureEngineRunning(port);
         if (!online) throw new Error("本地下载引擎未就绪");
@@ -1187,6 +1404,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
           originalUrl: msg.url,
           audioUrl: await chooseMediaSource(msg.audioUrl || null, msg.audioBackups),
           variantId: msg.variantId || null,
+          manifestKind: msg.manifestKind,
           filename: msg.filename || null,
           referer: msg.referer || null,
           extraHeaders: msg.extraHeaders || {},

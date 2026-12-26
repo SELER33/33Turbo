@@ -51,6 +51,7 @@ pub struct CreateTaskPayload {
     pub original_url: Option<String>,
     pub audio_url: Option<String>,
     pub variant_id: Option<String>,
+    pub manifest_kind: Option<crate::downloader::ManifestKind>,
     pub sha256: Option<String>,
     #[serde(default)]
     pub mirrors: Vec<String>,
@@ -577,6 +578,7 @@ async fn create_task_handler(
             || payload.cookie.is_some()
             || payload.referer.is_some()
             || payload.extra_headers.is_some()
+            || payload.manifest_kind.is_some()
             || payload.audio_url.is_some()
             || payload.original_url.is_some()
             || std::iter::once(&url).chain(&payload.mirrors).any(|s| {
@@ -603,6 +605,7 @@ async fn create_task_handler(
         original_url: payload.original_url.filter(|s| !s.trim().is_empty()),
         audio_url: payload.audio_url.filter(|s| !s.trim().is_empty()),
         mcp_owner: owner(),
+        manifest_kind: payload.manifest_kind,
         variant_id: payload.variant_id.filter(|s| !s.trim().is_empty()),
         sha256: payload.sha256,
         mirrors: payload.mirrors,
@@ -683,6 +686,7 @@ async fn create_tasks_batch_handler(
                 original_url: None,
                 audio_url: None,
                 mcp_owner: owner(),
+                manifest_kind: None,
                 variant_id: None,
                 sha256: None,
                 mirrors: Vec::new(),
