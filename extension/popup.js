@@ -141,6 +141,29 @@ function friendlyError(raw) {
   return /HTTP|error|failed|exception|os error|rust|panic|[a-z]{6,}/i.test(s) ?
     "下载未完成，请重试。将鼠标停在这里可查看具体原因。" : s;
 }
+// Only copy codes, never links, paths, request headers or arbitrary server text.
+function taskErrorCode(raw) {
+  const text = String(raw || "").replace(/\b[\w+.-]+:\/\/[^\s]+/gi, " ");
+  const http = text.match(/\bHTTP(?:\/\d(?:\.\d)?)?\s*(?:错误|状态码?|error|status(?: code)?)?\s*[:：]?\s*([45]\d{2})(?!\d)/i)
+    || text.match(/^\s*([45]\d{2})(?:\s|$)/);
+  if (http) return "HTTP " + http[1];
+  const os = text.match(/\b(?:os error|win32(?: error)?|WSA error)\s*[:=]?\s*(\d{1,10})\b/i);
+  if (os) return "Win32 " + os[1];
+  const hex = text.match(/(?:\bHRESULT|\bWindows error|\bos error|错误码)\s*[:=：]?\s*(0x[0-9a-f]{8})\b/i);
+  if (hex) return hex[1];
+  const native = text.match(/\b(?:ERR_(?:CONNECTION_RESET|CONNECTION_REFUSED|TIMED_OUT|NAME_NOT_RESOLVED|NETWORK_CHANGED|INTERNET_DISCONNECTED)|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EACCES|ENOSPC|EPIPE)\b/i);
+  return native ? native[0].toUpperCase() : "";
+}
+
+function taskErrorMarkup(error) {
+  if (!error) return "";
+  const code = taskErrorCode(error);
+  const copy = code
+    ? `<button type="button" class="btn-mini control" data-act="diagnose" data-code="${esc(code)}" title="复制错误码 ${esc(code)}">复制错误码</button>`
+    : '<span class="no-error-code">未提供错误码</span>';
+  return `<div class="task-err" title="${esc(diagnostic(error))}"><span>${esc(friendlyError(error))}${code ? `<code class="error-code">${esc(code)}</code>` : ""}</span>${copy}</div>`;
+}
+
 function diagnostic(s) {
   const line = String(s).replace(/[\u0000-\u001f\u007f]/g, " ");
   if (/:\/\/|[?]|cookie|authorization|bearer |token|signature|password|passwd|credential|api[-_]?key|secret|session|referer|[a-z]:\\|\\\\|\/(users|home)\/|(?:sid|auth|sig|key|pwd)=/i.test(line)) {
@@ -906,13 +929,14 @@ async function refresh() {
         const activeT = safeInt(t.active_threads);
         const maxT = safeInt(t.max_threads);
         return `
-          <div class="task" ${inQueue(t) ? 'data-queued="'+safeId+'"' : ""}>
+          <div class="task" data-state="${safeStatus}" ${inQueue(t) ? 'data-queued="'+safeId+'"' : ""}>
+            ${safeStatus==="finished" ? `<div class="saved-name" dir="auto" title="${esc(t.filename)}">${esc(t.filename)}</div>` : ""}
             <div class="task-head">
               <div class="task-title">
                 ${inQueue(t) && draggable ? '<button type="button" draggable="true" class="btn-mini queue-grip" title="按住并上下拖动，调整下载顺序" aria-label="拖动调整下载顺序">⠿</button>' : ""}
                 <span class="st-tag st-${safeStatus}">${esc(saving?"正在保存":stLabel[safeStatus] || safeStatus)}${inQueue(t) ? " · 第 "+positions.get(t.id)+" 位" : ""}</span>
                 ${protoBadge}${missingBadge}
-                <span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>
+                ${safeStatus!=="finished" ? `<span class="task-name" title="${esc(t.filename)}">${esc(t.filename)}</span>` : ""}
               </div>
               <div class="actions">
                 ${safeStatus === "queued" ? `<button class="btn-mini primary" data-act="start-now" data-id="${safeId}" title="现在开始，仍受共享连接上限限制">立即开始</button><button class="btn-mini" data-act="priority" data-id="${safeId}">排最前</button><button class="btn-mini warn" data-act="pause" data-id="${safeId}">暂停</button><button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
@@ -934,7 +958,7 @@ async function refresh() {
               <span>${esc(fmtBytes(t.downloaded))} / ${t.total_size ? esc(fmtBytes(t.total_size)) : "?"} (${esc(pct)})</span>
               <span>${safeStatus === "running" && t.retry_seconds ? "网站限流，"+safeInt(t.retry_seconds)+" 秒后重试" : safeStatus === "running" ? `${esc(fmtBytes(t.speed_bps))}/s · ${activeT} 个连接${t.speed_bps && t.total_size > t.downloaded ? " · 约剩 " + fmtDuration((t.total_size-t.downloaded)/t.speed_bps) : ""}` : safeStatus === "queued" ? "等待其他任务完成" : t.resumable ? `已保留断点缓存 · ${segCount}片` : `${esc(avgTxt)}${esc(rangeTxt)} · ${segCount}片`}</span>
             </div>
-            ${t.error ? `<div class="task-err" title="${esc(diagnostic(t.error))}">${esc(friendlyError(t.error))}<button class="btn-mini control" data-act="diagnose" data-id="${safeId}">复制诊断</button></div>` : ""}
+            ${taskErrorMarkup(t.error)}
             ${showReplaceBox ? `
               <div class="replace-box">
                 <input class="replace-url-input" data-id="${safeId}" placeholder="粘贴新的有效直链，点击续传..." value="${esc(preservedDraft)}" />
@@ -1419,11 +1443,15 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
     if(t && (t.resumable || ["running","handover","paused"].includes(t.status)) &&
       !window.confirm("确定要"+(act==="delete"?"删除":"取消")+"这个任务吗？已下载的进度会被清除，之后需要重新下载。"))return;
   }
-  if(act==="diagnose"){
-    const t=latestTasks.find(t=>t.id===id);
-    const codes=String(t?.error||"").match(/HTTP(?: 错误)? *[0-9]{3}|SHA-256|DNS|TLS|os error [0-9]+|timeout|403|429|503/gi)||[];
-    const msg="33Turbo "+chrome.runtime.getManifest().version+" · "+(codes.join(" ")||"下载失败")+" · "+(t?.downloaded||0)+" B";
-    try{await navigator.clipboard.writeText(msg);showToast("已复制诊断信息，不含链接和文件名");}catch{showToast("请允许浏览器复制内容");}
+  if (act === "diagnose") {
+    const code = btn.dataset.code;
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast("已复制错误码 " + code);
+    } catch {
+      showToast("无法复制，请手动选中下方错误码。", true);
+    }
     return;
   }
   if(act==="priority"){

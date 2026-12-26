@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.5.5
+
+Compared with v1.5.4, the popup uses consistent corners and button spacing. The outer frame follows the browser’s light or dark preference. Saved filenames now wrap on a dedicated row. For failed downloads, Copy error code copies only a recognized HTTP, Windows or network code. The popup indicates when no code is available.
+
 ### v1.5.4
 
 Improved range validation, file delivery, same-name handling and low-space pauses. Media segments respect server retry intervals. Pause all now stops the queue in one engine request. Manual duplicate links and destructive task actions prompt for confirmation.

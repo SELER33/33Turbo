@@ -195,6 +195,11 @@ test('CDN selection ignores unrelated hosts and falls back when all probes fail'
 
 test('Friendly hints and technical details never disclose URL parameters',()=>{
  const {ctx}=popup(false);
+ assert.equal(ctx.taskErrorCode('HTTP 错误 403 Forbidden https://example.com/?key=PRIVATE'),'HTTP 403');
+ assert.equal(ctx.taskErrorCode('os error 5'),'Win32 5');
+ assert.equal(ctx.taskErrorCode('net::ERR_CONNECTION_RESET'),'ERR_CONNECTION_RESET');
+ assert.equal(ctx.taskErrorCode('https://example.com/HTTP403?key=PRIVATE'),'');
+ assert.equal(ctx.taskErrorCode('连接超时'),'');
  assert.match(ctx.friendlyError('HTTP 429'),/限制/);
  assert.match(ctx.friendlyError('HTTP 403'),/原网页/);
  assert(!ctx.diagnostic('HTTP 403 https://example.com/?key=PRIVATE').includes('PRIVATE'));

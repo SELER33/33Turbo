@@ -68,3 +68,9 @@ The local queue stores ordered task IDs and pending requests without checkpoints
 普通文件在首个断点写入前也由本机加密队列保留恢复信息，不记录 Cookie、来源页和额外请求头。镜像测速记录仅在内存中使用来源站点与速度，最长 10 分钟。扩展弹窗在本机检查历史文件是否仍在原位置。
 
 Ordinary transfers can recover from the encrypted queue before their first checkpoint. Cookies, referrers and extra headers are omitted. Mirror performance samples use origins and rates in memory for up to ten minutes. The popup checks saved file locations locally.
+
+## v1.5.5
+
+扩展在本地检测浏览器的明暗偏好。点击「复制错误码」只会把识别到的错误码写入剪贴板，不复制完整报错、下载链接或文件名。
+
+The popup reads the browser’s color preference locally. Copy error code writes only the recognized code to the clipboard, excluding full error messages, download URLs and filenames.
