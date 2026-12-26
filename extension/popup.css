@@ -523,3 +523,6 @@ button:focus:not(:focus-visible) { outline: none; }
   font: 12px/1.4 Consolas, monospace;
 }
 .no-error-code { flex: none; font-size: 11px; color: var(--muted); }
+
+#mediaList .stream-read { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; }
+#mediaList select:disabled { opacity: 1; color: var(--muted); }

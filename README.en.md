@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.5.6
+
+Compared with v1.5.5, each video now has a quality row. Opening the media tab with the engine online loads available qualities for visible HLS and DASH videos. Individual selections override the shared preference for both single and batch downloads. Choose Follow shared quality to reset a video. Single-source videos show that only one option was detected.
+
 ### v1.5.5
 
 Compared with v1.5.4, the popup uses consistent corners and button spacing. The outer frame follows the browser’s light or dark preference. Saved filenames now wrap on a dedicated row. For failed downloads, Copy error code copies only a recognized HTTP, Windows or network code. The popup indicates when no code is available.

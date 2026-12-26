@@ -40,7 +40,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  if(placed&&all.textContent.includes("开始")&&ok&&calls.length===3&&calls[0]===base+"/download/33Turbo.exe"&&calls[2]===base&&urls.length===3&&urls[2].endsWith("03.zip")&&document.getElementById('batchUrls').getClientRects().length)document.body.dataset.smoke="passed";
  (async()=>{
    engineOnline=true;cachedEngineConfig={};engineKnown=true;
-   chrome.runtime.getManifest=()=>({version:"1.5.5"});
+   chrome.runtime.getManifest=()=>({version:"1.5.6"});
    chrome.storage.local.set=async()=>{};
    const queue=["a","b","c"];
    apiFetch=async (route,opts)=>{
@@ -49,7 +49,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
        const [id]=queue.splice(queue.indexOf(route.split("/")[3]),1);
        queue.splice(queue.indexOf(target)+Number(after),0,id);
      }
-     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:id==="c"?"paused":"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.5.5"}:null};
+     return {ok:true,json:async()=>route==="/api/tasks"?queue.map(id=>({id,status:id==="c"?"paused":"queued",filename:id+".zip",downloaded:0})):route==="/api/health"?{version:"1.5.6"}:null};
    };
    await refresh();
    const rows=[...document.querySelectorAll("[data-queued]")];
@@ -67,6 +67,28 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
    const controls=[...document.querySelectorAll(".btn-mini.control")];
    if(queue.join("")==="cab" && document.querySelector("[data-queued]").dataset.queued==="c" &&
       controls.length>=10 && controls.every(el=>getComputedStyle(el).backgroundColor!=="rgba(0, 0, 0, 0)")) document.body.dataset.queue="passed";
+   const sent=[];
+   sendBg=async msg=>{
+     if(msg.type==="DOWNLOAD_MEDIA"){sent.push(msg);return {ok:true};}
+     const variants=[1080,720].map(height=>({height,label:height+"p",url:msg.url+"/"+height,id:"v"+height}));
+     return {info:{variants}};
+   };
+   detectedMediaItems=["hls","dash","video"].map(kind=>({kind,label:kind,filename:kind+".mp4",url:"https://example.org/"+kind}));
+   byId("mediaTabBtn").click();
+   renderMediaList();
+   await Promise.all([...hlsInspectCache.values()].map(entry=>entry.pending));
+   const rowsForVideo=()=>[...document.querySelectorAll('#mediaList [data-choice="video"]')];
+   if(rowsForVideo().length!==2 || !document.querySelector('#mediaList [data-choice="source"]:disabled'))return;
+   choose("video");
+   byId("qualityPref").value="1080";
+   byId("qualityPref").onchange();
+   if(rowsForVideo().map(el=>el.value).join(",")!=="1,0")return;
+   mediaBoxes().slice(0,2).forEach(b=>b.click());
+   await byId("downloadPicked").onclick();
+   if(sent.length!==2 || sent[0].url!=="https://example.org/hls/720" || sent[1].variantId!=="v1080")return;
+   rowsForVideo()[0].value="-1";
+   rowsForVideo()[0].dispatchEvent(new Event("change",{bubbles:true}));
+   if(rowsForVideo()[0].value==="0")document.body.dataset.qualities="passed";
  })();
  </script>`);
  const file=path.join(dir,'test.html');fs.writeFileSync(file,html);
@@ -74,6 +96,7 @@ for(const [name,rel] of [['Chrome','Google/Chrome/Application/chrome.exe'],['Edg
  assert.equal(r.status,0,r.error?.message||r.stderr.slice(-240));
  assert.ok(r.stdout.trim(),name+' returned no test page');
  assert.ok(r.stdout.includes('data-queue="passed"'),'Queue drag failed in '+name);
+ assert.ok(r.stdout.includes('data-qualities="passed"'),'Individual media quality selection failed in '+name);
  assert.ok(r.stdout.includes('data-smoke="passed"'),'Popup assertions failed in '+name);
  });
 }

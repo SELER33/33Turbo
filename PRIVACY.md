@@ -74,3 +74,9 @@ Ordinary transfers can recover from the encrypted queue before their first check
 扩展在本地检测浏览器的明暗偏好。点击「复制错误码」只会把识别到的错误码写入剪贴板，不复制完整报错、下载链接或文件名。
 
 The popup reads the browser’s color preference locally. Copy error code writes only the recognized code to the clipboard, excluding full error messages, download URLs and filenames.
+
+## v1.5.6
+
+打开「本页媒体」且本地引擎在线时，引擎会向对应媒体服务器请求可见视频的 HLS 或 DASH 清单以读取画质。请求沿用原有的来源页和 Cookie 限制。单条画质选择仅保留在本次弹窗中。
+
+With the engine online, opening the media tab requests playlists or manifests for visible HLS and DASH videos from their media servers. Existing referrer and cookie restrictions apply. Per-video choices last only for the current popup session.

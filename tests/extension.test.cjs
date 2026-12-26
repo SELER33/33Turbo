@@ -223,3 +223,13 @@ test('Start all sends one request to the scheduler, independent of display order
  await ctx.bulk(false);
  assert.deepEqual(requests,[['/api/tasks/resume-all','POST']]);
 });
+
+test('Direct video folders group only matching titles and label the available quality',()=>{
+  const {ctx}=popup(false);
+  const items=['720p/film','1080p/film','1080p/other'].map(path=>({
+    kind:'video',filename:path.split('/')[1]+'.mp4',url:'https://example.org/'+path+'.mp4'
+  }));
+  assert.equal(JSON.stringify(ctx.groupVideos(items)),'[[0,1],[2]]');
+  assert.equal(ctx.sourceQuality(items[0]),'720p');
+  assert.equal(ctx.sourceQuality({url:'https://example.org/file?token=1080p'}),'');
+});

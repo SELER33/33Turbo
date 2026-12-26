@@ -104,17 +104,18 @@ let latestTasks = [], refreshDelay = 3000, verifiedDownloads = false;
 const checkedMedia = new Set();
 byId("recentDirs").onchange=e=>{if(e.target.value)byId("cfgDir").value=e.target.value;};
 byId("defaults").onclick=async()=>{
+  mediaChoices.clear();
   await chrome.storage.local.set({...DEFAULTS,qualityPref:""});
   await loadExtensionSettings();showToast("已恢复扩展偏好，保留保存位置和引擎设置");
 };
 byId("qualityPref").onchange=()=>{
-  mediaChoices.clear();chrome.storage.local.set({qualityPref:byId("qualityPref").value});renderMediaList();
+  chrome.storage.local.set({qualityPref:byId("qualityPref").value});renderMediaList();
 };
 function preferred(items) {
   const cap=Number(byId("qualityPref").value);
   if(!cap)return 0;
   const entries=items.map((x,i)=>{
-    const s=String(x.resolution||x.quality||x.filename||x.label||"");
+    const s=String(x.resolution||sourceQuality(x)||x.filename||x.label||"");
     const height=x.height||(/8k/i.test(s)?4320:/4k/i.test(s)?2160:Number(s.match(/(?:x|^|[^0-9])([0-9]{3,4})(?:p|$)/i)?.[1]));
     return {i,height};
   }).filter(v=>v.height).sort((a,b)=>b.height-a.height);
@@ -330,7 +331,9 @@ chrome.storage.onChanged?.addListener((changes, area) => {
 
 function updateEngineHeaderUI(online, subText) {
   if (online) rememberEngine();
+  const justConnected = online && !engineOnline;
   engineOnline = online;
+  if (justConnected) scanVisibleStreams();
   const pill = document.getElementById("enginePill");
   const btn = document.getElementById("toggleEngineBtn");
   const sub = document.getElementById("subStatus");
@@ -427,12 +430,19 @@ function fmtDuration(sec) {
 }
 
 const mediaChoices = new Map();
+function sourceQuality(item) {
+  const token = /(?:^|[._ /-])(\d{3,4}p|[48]k)(?=$|[._ /-])/i;
+  return item.quality || item.filename?.match(token)?.[1] || item.url?.split("?")[0].match(token)?.[1] || "";
+}
+
 function groupVideos(items) {
   const groups = new Map();
   items.forEach((m, i) => {
-    const name = m.groupTitle || (m.filename || "").replace(/[._ -]?\d{3,4}p(?=\.\w+$)/i, "");
+    const name = m.groupTitle || (m.filename || "").replace(/[._ -]?(?:\d{3,4}p|[48]k)(?=\.\w+$)/i, "");
+    const dir = (m.url || "").split("?")[0].split("/").slice(0,-1).join("/")
+      .replace(/\/(?:\d{3,4}p|[48]k)(?=\/|$)/ig, "/{quality}");
     const key = name && ["av-mp4", "video"].includes(m.kind)
-      ? JSON.stringify([m.kind, m.referer, m.groupTitle ? "" : m.url.split("?")[0].split("/").slice(0,-1).join("/"), name]) : i;
+      ? JSON.stringify([m.kind, m.referer, m.groupTitle ? "" : dir, name]) : i;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(i);
   });
@@ -440,9 +450,11 @@ function groupVideos(items) {
 }
 
 function picker(title, field, labels, chosen, idx) {
-  if (labels.length < 2) return "";
+  if (!labels.length || (field === "audio" && labels.length < 2)) return "";
+  const single = labels.length === 1;
+  const reset = field !== "audio" && !single ? '<option value="-1">跟随统一画质</option>' : "";
   return '<label style="display:block;margin:6px 0">' + title +
-    ' <select style="max-width:75%" data-choice="' + field + '" data-idx="' + idx + '">' +
+    ' <select style="max-width:75%" data-choice="' + field + '" data-idx="' + idx + '"' + (single ? ' disabled' : '') + '>' + reset +
     labels.map((label, i) => '<option value="' + i + '"' + (i === chosen ? ' selected' : '') +
       '>' + esc(label) + '</option>').join("") + '</select></label>';
 }
@@ -465,15 +477,92 @@ document.getElementById("mediaList").addEventListener("change", e => {
   if (choice === "source") {
     const indices = groupVideos(detectedMediaItems).find(g => g.includes(Number(idx)));
     if (!indices) return;
-    for (const i of indices) mediaChoices.set("group:" + detectedMediaItems[i].url, detectedMediaItems[indices[value]].url);
+    for (const i of indices) {
+      const key = "group:" + detectedMediaItems[i].url;
+      if (value === -1) mediaChoices.delete(key);
+      else mediaChoices.set(key, detectedMediaItems[indices[value]].url);
+    }
   } else {
     const url = detectedMediaItems[idx].url;
     const state = choice === "video" ? {} : mediaChoices.get(url) || {};
-    state[choice] = value;
+    if (value === -1) delete state[choice];
+    else state[choice] = value;
     mediaChoices.set(url, state);
   }
   renderMediaList();
 });
+
+function isStream(item) {
+  return item.kind === "hls" || item.kind === "dash";
+}
+
+function mediaOptions(item, idx) {
+  const { vi, ai, audio } = tracksFor(item);
+  const sound = picker("音质或音轨", "audio", audio.map(a => a.label), ai, idx);
+  if (!isStream(item)) return sound;
+  const entry = hlsInspectCache.get(item.url);
+  if (entry?.pending) return picker("视频画质", "video", ["正在读取可用画质…"], 0, idx);
+  if (!entry?.info) {
+    const error = entry?.error;
+    return '<div class="stream-read"><span>视频画质</span><button class="btn-mini" data-mact="inspect" data-idx="' + idx + '">' +
+      (error ? "重新读取画质" : "查看可用画质") + '</button></div>' +
+      (error ? '<div class="task-err" title="' + esc(diagnostic(error)) + '">' + esc(friendlyError(error)) + '</div>' : "");
+  }
+  const info = entry.info;
+  if (info.drm_protected) return '<div class="task-err">此视频受版权保护，无法下载。</div>';
+  const labels = (info.variants || []).map((v,i) => v.label || v.resolution || (v.height ? v.height + "p" : "画质 " + (i+1)));
+  if (!labels.length) labels.push("当前画质");
+  if (labels.length === 1) labels[0] += " · 只检测到这一档";
+  const details = info.segment_count ? '<div class="muted-small">' +
+    esc([safeInt(info.segment_count) + " 片", fmtDuration(info.total_duration_secs), info.encrypted ? "AES-128 自动解密" : "", "." + (info.suggested_ext || "mp4")].filter(Boolean).join(" · ")) + '</div>' : "";
+  return picker("视频画质", "video", labels, vi, idx) + sound + details;
+}
+
+function updateStreamRow(item) {
+  for (const row of byId("mediaList").querySelectorAll("[data-options]")) {
+    const idx = Number(row.dataset.options);
+    if (detectedMediaItems[idx]?.url === item.url) row.innerHTML = mediaOptions(item, idx);
+  }
+}
+
+async function inspectStream(item) {
+  const existing = hlsInspectCache.get(item.url);
+  if (existing?.pending) return existing.pending;
+  const entry = {};
+  hlsInspectCache.set(item.url, entry);
+  entry.pending = sendBg({
+    type: item.kind === "dash" ? "INSPECT_DASH" : "INSPECT_HLS",
+    url: item.url, referer: item.referer, extraHeaders: item.extraHeaders, port: currentPort
+  }).then(resp => {
+    if (!resp.info) throw new Error("无法读取画质");
+    entry.info = resp.info;
+  }).catch(err => { entry.error = String(err.message || err); })
+    .finally(() => {
+      delete entry.pending;
+      updateStreamRow(item);
+      scanVisibleStreams();
+    });
+  updateStreamRow(item);
+  return entry.pending;
+}
+
+// Only inspect streams in view, with at most two background requests at once.
+function scanVisibleStreams() {
+  const pane = byId("tab-media");
+  if (!engineOnline || !pane.classList.contains("active")) return;
+  const bounds = pane.getBoundingClientRect();
+  let slots = 2 - [...hlsInspectCache.values()].filter(e => e.pending).length;
+  for (const row of pane.querySelectorAll("[data-options]")) {
+    if (slots <= 0) break;
+    const item = detectedMediaItems[row.dataset.options];
+    if (!item || !isStream(item) || hlsInspectCache.has(item.url)) continue;
+    const rect = row.closest(".task").getBoundingClientRect();
+    if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue;
+    slots--;
+    inspectStream(item);
+  }
+}
+byId("tab-media").addEventListener("scroll", scanVisibleStreams, { passive: true });
 
 function renderMediaList() {
   const tabBtn = document.getElementById("mediaTabBtn");
@@ -494,12 +583,12 @@ function renderMediaList() {
       const selected = mediaChoices.get("group:" + detectedMediaItems[indices[0]].url);
       const idx = indices.find(i => detectedMediaItems[i].url === selected) ?? indices[preferred(indices.map(i=>detectedMediaItems[i]))];
       const m = detectedMediaItems[idx];
-      const { vi, ai, audio } = tracksFor(m);
-      const sourcePicker = picker("视频画质", "source", indices.map((i, n) => {
+      const sourcePicker = ["video","av-mp4","dash-video"].includes(m.kind) ? picker("视频画质", "source", indices.map((i, n) => {
         const x = detectedMediaItems[i];
-        return (x.quality ? x.quality+(x.size ? " · 约 "+fmtBytes(x.size):"") : "") || x.filename?.match(/\d{3,4}p/i)?.[0] || (x.size ? fmtBytes(x.size) : "视频 " + (n + 1));
-      }), indices.indexOf(idx), idx);
-      const audioPicker = picker("音质或音轨", "audio", audio.map(a => a.label), ai, idx);
+        const quality = sourceQuality(x);
+        if (indices.length === 1) return (quality || "当前画质") + " · 只检测到这一档";
+        return (quality || "视频 " + (n + 1)) + (x.size ? " · 约 " + fmtBytes(x.size) : "");
+      }), indices.indexOf(idx), idx) : "";
       let host = "";
       try {
         host = new URL(m.url).hostname;
@@ -520,28 +609,6 @@ function renderMediaList() {
           : (m.kind === "hls" || m.kind === "dash") && activeTabTitle
             ? `${activeTabTitle}`
             : m.filename;
-      const insp = hlsInspectCache.get(m.url);
-      let inspectHtml = "";
-      if (insp) {
-        if (insp.loading) {
-          inspectHtml = `<div class="hls-variants"><span class="muted-small">正在解析 ${m.kind === "dash" ? "MPD" : "M3U8"} 清晰度列表...</span></div>`;
-        } else if (insp.error) {
-          inspectHtml = `<div class="task-err" title="${esc(diagnostic(insp.error))}">${esc(friendlyError(insp.error))}</div>`;
-        } else if (insp.info) {
-          const info = insp.info;
-          if (info.drm_protected) {
-            inspectHtml = `<div class="task-err">检测到 DRM 版权加密（Widevine/PlayReady），不支持绕过下载</div>`;
-          } else if (info.variants?.length) {
-            inspectHtml = picker("视频画质", "video", info.variants.map(v => v.label), vi, idx)
-              || '<div class="muted-small">' + esc(info.variants[0].label) + '</div>';
-          } else {
-            const dur = fmtDuration(info.total_duration_secs);
-            const enc = info.encrypted ? " · AES-128 自动解密" : "";
-            inspectHtml = `<div class="hls-variants"><span class="muted-small">共 ${safeInt(info.segment_count)} 片${dur ? " · " + esc(dur) : ""} · 输出 .${esc(info.suggested_ext || "mp4")}${enc}</span></div>`;
-          }
-        }
-      }
-
       const category = ["image","doc","audio","dash-audio"].includes(m.kind) ? m.kind.replace("dash-","") : "video";
       if ((byId("mediaFilter").value && byId("mediaFilter").value !== category) || (m.size||0)<Number(byId("minSize").value)*1048576) return "";
       const key = String(indices[0]);
@@ -555,7 +622,6 @@ function renderMediaList() {
               <span class="task-name" title="${esc(host)}">${esc(displayName)}</span>
             </div>
             <div class="actions">
-              ${safeKind === "hls" || safeKind === "dash" ? `<button class="btn-mini" data-mact="inspect" data-idx="${safeInt(idx)}">选画质</button>` : ""}
               ${m.kind==="av-mp4" && m.audioUrl ? '<button class="btn-mini" data-mact="audio" data-idx="'+idx+'">只下音频</button>' : ""}
               <button class="btn-mini primary" data-mact="download" data-idx="${safeInt(idx)}">${safeKind === "av-mp4" ? "⬇ 有声 MP4" : "⬇ 下载"}</button>
             </div>
@@ -564,11 +630,13 @@ function renderMediaList() {
             <span>${esc(sizeTxt)}</span>
             <span>${esc(host)}</span>
           </div>
-          ${sourcePicker}${inspectHtml}${audioPicker}
+          ${sourcePicker}
+          <div data-options="${idx}">${mediaOptions(m, idx)}</div>
         </div>
       `;
     })
     .join("");
+  scanVisibleStreams();
 }
 
 async function refreshTabMedia() {
@@ -595,6 +663,7 @@ async function loadExtensionSettings() {
   document.getElementById("enabled").checked = !!s.enabled;
   const prefs=await chrome.storage.local.get({dirs:[],qualityPref:""});
   byId("qualityPref").value=prefs.qualityPref;
+  if (detectedMediaItems.length) renderMediaList();
   for(const d of prefs.dirs)byId("recentDirs").add(new Option(d,d));
   document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
   document.getElementById("preClickIntercept").checked = s.preClickIntercept !== false;
@@ -1101,6 +1170,7 @@ for (const tabBtn of document.querySelectorAll(".tab")) {
     document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
     tabBtn.classList.add("active");
     document.getElementById(`tab-${tabBtn.dataset.tab}`).classList.add("active");
+    if (tabBtn.dataset.tab === "media") scanVisibleStreams();
   });
 }
 
@@ -1109,6 +1179,7 @@ document.getElementById("clearMediaBtn").addEventListener("click", async () => {
   if (activeTabId === null) return;
   await sendBg({ type: "CLEAR_TAB_MEDIA", tabId: activeTabId }).catch(() => {});
   hlsInspectCache.clear();
+  mediaChoices.clear();
   refreshTabMedia();
 });
 
@@ -1122,28 +1193,16 @@ async function downloadMedia(btn,batch){
   const item = detectedMediaItems[idx];
   if (!item) return;
 
+  if (btn.dataset.mact === "inspect") return inspectStream(item);
+  if (isStream(item)) {
+    const entry = hlsInspectCache.get(item.url);
+    if (entry?.pending) await entry.pending;
+    else if (!entry && byId("qualityPref").value) await inspectStream(item);
+    if (hlsInspectCache.get(item.url)?.info?.drm_protected) return false;
+  }
   const { variant: selectedTrack, audio, ai } = tracksFor(item);
   const act = btn.dataset.mact === "download" && selectedTrack
     ? (item.kind === "dash" ? "dl-dash-variant" : "dl-variant") : btn.dataset.mact;
-  if (act === "inspect") {
-    hlsInspectCache.set(item.url, { loading: true });
-    renderMediaList();
-    try {
-      const resp = await sendBg({
-        type: item.kind === "dash" ? "INSPECT_DASH" : "INSPECT_HLS",
-        url: item.url,
-        referer: item.referer,
-        extraHeaders: item.extraHeaders,
-        port: currentPort
-      });
-      hlsInspectCache.set(item.url, { loading: false, info: resp.info });
-    } catch (err) {
-      hlsInspectCache.set(item.url, { loading: false, error: String(err.message || err) });
-    }
-    renderMediaList();
-    return;
-  }
-
   let targetUrl = item.url;
   let audioUrl = item.audioUrl || null;
   let variantId = null;
