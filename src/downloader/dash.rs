@@ -684,12 +684,35 @@ fn parse_mpd(
     let mut audio_tracks = Vec::new();
     let mut total_duration = mpd_duration;
 
+    if mpd.attr("type") == Some("dynamic") {
+        return Err("直播尚未结束，请等回放发布后再下载。".into());
+    }
+    // Only concatenate explicitly timed, contiguous transport stream lists.
+    // Independent MP4 tracks need timestamp rebasing and cannot be byte-joined.
+    let multi = mpd.children_named("Period").count() > 1;
+    let unsupported = "此视频分成多个节目段，暂时无法完整保存。请换一个视频来源。";
+    let mut elapsed = 0.0_f64;
+    let mut joined: Option<DashTrack> = None;
     for period in mpd.children_named("Period") {
         let period_base = apply_base_url(manifest_anchor_url, &mpd_base, period)?;
         let period_dur = period
             .attr("duration")
             .and_then(parse_iso8601_duration)
             .unwrap_or(mpd_duration);
+        if multi {
+            let start = match period.attr("start") {
+                None => elapsed,
+                Some("PT0S" | "PT0.0S" | "PT0.000S") => 0.0,
+                Some(value) => parse_iso8601_duration(value).ok_or(unsupported)?,
+            };
+            if period.attr("duration").and_then(parse_iso8601_duration).is_none()
+                || period_dur <= 0.0 || (start - elapsed).abs() > 0.001
+                || period.children_named("AdaptationSet").count() != 1
+            {
+                return Err(unsupported.into());
+            }
+            elapsed += period_dur;
+        }
         if total_duration <= 0.0 && period_dur > 0.0 {
             total_duration = period_dur;
         }
@@ -754,6 +777,10 @@ fn parse_mpd(
                     continue;
                 }
 
+                if multi && (rep.child("SegmentTemplate").or(aset_tmpl).is_some()
+                    || rep.child("SegmentList").or(aset_list).is_none()) {
+                    return Err(unsupported.into());
+                }
                 let source = if let Some(tmpl) = rep.child("SegmentTemplate").or(aset_tmpl) {
                     match build_track_source_from_template(
                         manifest_anchor_url,
@@ -807,10 +834,40 @@ fn parse_mpd(
                 }
             }
         }
-        // Handle first Period cleanly (standard VOD MPD has 1 Period)
-        if !video_tracks.is_empty() || !audio_tracks.is_empty() {
-            break;
+        if multi {
+            if video_tracks.len() != 1 || !audio_tracks.is_empty() {
+                return Err(unsupported.into());
+            }
+            let mut next = video_tracks.pop().ok_or(unsupported)?;
+            let DashTrackSource::Segmented { init_url: None, segments } = &mut next.source else {
+                return Err(unsupported.into());
+            };
+            if segments.is_empty() || segments.iter().any(|s| !s.url.split('?').next().unwrap_or("").ends_with(".ts")) {
+                return Err(unsupported.into());
+            }
+            if let Some(prev) = joined.as_mut() {
+                if prev.width != next.width || prev.height != next.height || prev.codecs != next.codecs
+                    || prev.frame_rate != next.frame_rate {
+                    return Err(unsupported.into());
+                }
+                let DashTrackSource::Segmented { segments: all, .. } = &mut prev.source else {
+                    return Err(unsupported.into());
+                };
+                if all.len() + segments.len() > MAX_MEDIA_SEGMENTS {
+                    return Err(unsupported.into());
+                }
+                all.append(segments);
+            } else {
+                joined = Some(next);
+            }
         }
+    }
+    if let Some(track) = joined {
+        if mpd_duration > 0.0 && (mpd_duration - elapsed).abs() > 0.001 {
+            return Err(unsupported.into());
+        }
+        total_duration = elapsed;
+        video_tracks.push(track);
     }
 
     // Sort video tracks: highest height, then prefer H.264/avc1 on tie, then highest bandwidth
@@ -1242,8 +1299,12 @@ async fn download_segmented_dash_track(
     let out_file = File::create(out_path).map_err(|e| format!("创建轨道文件失败: {}", e))?;
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     let mut buf = vec![0u8; 256 * 1024];
-    let mut append = |src: &Path| -> Result<(), String> {
+    let mut expected_len = 0_u64;
+        let mut append = |src: &Path| -> Result<(), String> {
         let f = File::open(src).map_err(|e| format!("打开分片失败: {}", e))?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        if len == 0 { return Err("视频缺少片段，无法完整保存。请重试。".into()); }
+        expected_len += len;
         let mut r = BufReader::with_capacity(256 * 1024, f);
         loop {
             let n = r
@@ -1268,6 +1329,9 @@ async fn download_segmented_dash_track(
     writer
         .flush()
         .map_err(|e| format!("刷新轨道文件失败: {}", e))?;
+    if expected_len == 0 || fs::metadata(out_path).map_err(|e| e.to_string())?.len() != expected_len {
+        return Err("视频缺少片段，无法完整保存。请重试。".into());
+    }
     Ok(())
 }
 
@@ -1469,7 +1533,14 @@ pub async fn run_dash_download(
 
     // Segmented DASH (SegmentTemplate / SegmentList)
     let audio_only = chosen_video.is_none();
-    let final_filename = resolve_dash_output_name(req.filename.as_deref(), &req.url, audio_only);
+    let mut final_filename = resolve_dash_output_name(req.filename.as_deref(), &req.url, audio_only);
+    if chosen_audio.is_none() {
+        if let Some(DashTrack { source: DashTrackSource::Segmented { init_url: None, segments }, .. }) = &chosen_video {
+            if segments.iter().all(|s| s.url.split('?').next().unwrap_or("").ends_with(".ts")) {
+                final_filename = Path::new(&final_filename).with_extension("ts").to_string_lossy().into_owned();
+            }
+        }
+    }
     let work_dir = req.save_dir.join(format!(".turbodl-dash-{}", task_id));
     super::media::prepare(&work_dir, &task_id)?;
     let manifest_key = super::media::manifest_key(
@@ -1787,6 +1858,9 @@ pub async fn run_dash_download(
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
         return Err("DASH 合并已中断".into());
+    }
+    if fs::metadata(&temp_out).map_err(|e| e.to_string())?.len() == 0 {
+        return Err("视频缺少片段，无法完整保存。请重试。".into());
     }
     let final_done = finalize_file(&temp_out, &final_path)?;
     let _ = fs::remove_dir_all(&work_dir);

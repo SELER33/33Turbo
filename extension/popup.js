@@ -124,6 +124,8 @@ function preferred(items) {
 }
 function friendlyError(raw) {
   const s = String(raw);
+  const mediaTip = s.match(/(?:直播尚未结束|此视频分成多个节目段|视频缺少片段)[^\n]*/);
+  if (mediaTip) return mediaTip[0];
   if(/native messaging|host not found|offline/i.test(s))return "未连接下载服务，请在设置里点「修复连接」。";
   for (const [pattern, tip] of [
     [/文件版本|文件可能已更新|文件总大小|分段偏移|分段不完整/, "网站上的文件可能已变化，请重新下载。"],
@@ -1363,7 +1365,15 @@ async function downloadMedia(btn,batch){
   if (isStream(item)) {
     const entry = hlsInspectCache.get(item.url);
     if (entry?.pending) await entry.pending;
-    else if (!entry && byId("qualityPref").value) await inspectStream(item);
+    const needsChoice = byId("qualityPref").value || mediaChoices.has(item.url);
+    if (!entry && needsChoice) await inspectStream(item);
+    if (hlsInspectCache.get(item.url)?.error && needsChoice) {
+      await inspectStream(item);
+      if (!hlsInspectCache.get(item.url)?.info) {
+        showToast("暂时读不到画质，下载还没开始。请稍后再试。", true);
+        return false;
+      }
+    }
     if (hlsInspectCache.get(item.url)?.info?.drm_protected) {
       showToast("此视频受版权保护，无法下载。"); return false;
     }

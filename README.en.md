@@ -43,6 +43,10 @@ Single-file `33Turbo.exe` (~4 MB, zero runtime / zero FFmpeg dependencies, no co
 
 ---
 
+### v1.6.1 STA
+
+Continuous multi-period DASH presentations with compatible single-video TS segment lists are saved in order. Unsupported combinations and unfinished live playlists stop with a message. When a quality preference is set, failed inspection retries once and stops if the choices remain unavailable.
+
 ### v1.6.0
 
 Compared with v1.5.6, the media tab now follows player events, network responses and embedded frames. Playing videos appear first. Deep scan looks for media links, public player settings, loaded resources and open shadow roots. Capture can be paused per site.

@@ -31,6 +31,8 @@ async function fixture(t){
  }
  const source=http.createServer((req,res)=>{
  const key=req.url.split('?')[0];hits[key]=(hits[key]||0)+1;
+ if(key==='/live.m3u8')return res.end('#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n/s1.ts\n');
+ if(key==='/two.mpd'||key==='/gap.mpd')return res.end('<MPD type="static" mediaPresentationDuration="PT4S">'+[1,2].map(n=>'<Period start="PT'+((n-1)*(key==='/gap.mpd'?3:2))+'S" duration="PT2S"><AdaptationSet mimeType="video/mp2t"><Representation id="v'+n+'" bandwidth="30000" width="640" height="480"><SegmentList timescale="1" duration="2"><SegmentURL media="/s'+n+'.ts"/></SegmentList></Representation></AdaptationSet></Period>').join('')+'</MPD>');
  if(key==='/jump.m3u8'){res.writeHead(302,{Location:'http://127.0.0.1:'+hits.blockedPort+'/blocked'});return res.end();}
  if(key==='/jump'){hits.sourceCredentials=!!req.headers.cookie && !!req.headers.authorization && !req.headers.referer?.includes('private');res.writeHead(302,{Location:'/land'});return res.end();}
  if(key==='/land' && (req.headers.cookie||req.headers.authorization||req.headers.referer))hits.leak=true;
@@ -398,4 +400,21 @@ test('Extensionless HLS and DASH save the actual media bytes with the selected h
    assert.equal(fs.statSync(done.save_path).size,8192);
    assert.deepEqual(fs.readFileSync(done.save_path),Buffer.concat([1,2,3,4].map(i=>Buffer.alloc(2048,i))));
  }
+});
+
+test('complete DASH periods in order, reject gaps and unfinished HLS', {timeout:60000},async t=>{
+ const f=await fixture(t);
+ for(const file of ['two.mpd','gap.mpd','live.m3u8']){
+  const {id}=await f.api('tasks',{url:f.url+'/'+file,threads:1});
+  const done=await until(async()=>{const row=await f.api('tasks/'+id);return ['finished','failed'].includes(row.status)&&row;});
+  if(file==='two.mpd'){
+   assert.equal(done.status,'finished',done.error);
+   assert.deepEqual(fs.readFileSync(done.save_path),Buffer.concat([Buffer.alloc(2048,1),Buffer.alloc(2048,2)]));
+  }else{
+   assert.equal(done.status,'failed');
+   assert.match(done.error,/直播尚未结束|多个节目段/);
+  }
+ }
+ assert.equal(f.hits['/s1.ts'],1);
+ assert.equal(f.hits['/s2.ts'],1);
 });

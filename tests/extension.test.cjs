@@ -318,3 +318,23 @@ test('Cache pressure protects the playing video and active manifests',()=>{
  for(let i=0;i<180;i++)ctx.recordDetectedMedia(1,url+'/'+i+'.jpg','image/jpeg',512000);
  assert.equal(ctx.rows().length,128);assert(ctx.rows().some(m=>m.active&&m.url===url));
 });
+
+test('quality inspection retries once and never dispatches the master on failure',async()=>{
+ for(const recover of [false,true]){
+  const {ctx}=popup(false);
+  ctx.document.getElementById=id=>({value:id==='qualityPref'?'720':''});
+  let tries=0,download;
+  ctx.sendBg=async msg=>{
+   if(msg.type==='DOWNLOAD_MEDIA'){download=msg.url;return {};}
+   tries++;
+   if(!recover)throw Error('HTTP 503');
+   return {info:{variants:[{height:1080,url:'https://example.org/high.m3u8'},{height:720,url:'https://example.org/low.m3u8'}]}};
+  };
+  await vm.runInContext(`renderMediaList=updateStreamRow=showToast=()=>{};
+   detectedMediaItems=[{url:'https://example.org/master.m3u8',filename:'choose.m3u8',kind:'hls'}];
+   hlsInspectCache.set(detectedMediaItems[0].url,{error:'HTTP 503'});
+   downloadMedia({dataset:{idx:0,mact:'download'}},true)`,ctx);
+  assert.equal(tries,1);
+  assert.equal(download,recover?'https://example.org/low.m3u8':undefined);
+ }
+});

@@ -726,6 +726,13 @@ pub(super) async fn run_hls_single_track(
         )?;
     }
 
+    let playlist = String::from_utf8_lossy(&manifest);
+    if !playlist.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") {
+        return Err("直播尚未结束或视频还在更新，请等回放发布后再下载。".into());
+    }
+    if playlist.lines().any(|line| line.trim() == "#EXT-X-GAP" || line.trim().starts_with("#EXT-X-SKIP:")) {
+        return Err("视频缺少片段，无法完整保存。请稍后重试。".into());
+    }
     let (init_map_url, segments, _total_duration, _encrypted, drm_method, is_fmp4) = match parsed {
         ParsedPlaylist::Media {
             init_map_url,
@@ -1215,9 +1222,13 @@ pub(super) async fn run_hls_single_track(
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
         let mut copy_buf = vec![0u8; 256 * 1024];
 
-        let mut append_file = |src: &Path| -> Result<(), String> {
+        let mut expected_len = 0_u64;
+            let mut append_file = |src: &Path| -> Result<(), String> {
             let f =
                 File::open(src).map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
+            let len = f.metadata().map_err(|e| e.to_string())?.len();
+            if len == 0 { return Err("视频缺少片段，无法完整保存。请重试。".into()); }
+            expected_len += len;
             let mut reader = BufReader::with_capacity(256 * 1024, f);
             loop {
                 let n = reader
@@ -1243,10 +1254,16 @@ pub(super) async fn run_hls_single_track(
         writer
             .flush()
             .map_err(|e| format!("刷新合并文件失败: {}", e))?;
+        if expected_len == 0 || fs::metadata(&temp_out).map_err(|e| e.to_string())?.len() != expected_len {
+            return Err("视频缺少片段，无法完整保存。请重试。".into());
+        }
     }
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
         return Err("媒体合并已中断".into());
+    }
+    if fs::metadata(&temp_out).map_err(|e| e.to_string())?.len() == 0 {
+        return Err("视频缺少片段，无法完整保存。请重试。".into());
     }
     let final_done = finalize_file(&temp_out, &final_path)?;
     let _ = fs::remove_dir_all(&seg_dir);
