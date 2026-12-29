@@ -44,6 +44,26 @@ async function fixture(t){
  if(key==='/bad'){res.writeHead(404);return res.end();}
  if(key.startsWith('/s')){return setTimeout(()=>res.end(Buffer.alloc(2048,Number(key[2]))),250);}
  if(key==='/throttle'&&hits[key]===1){res.writeHead(429,{'Retry-After':'2'});return res.end();}
+ if(key==='/repl-orig'||key==='/repl-good'||key==='/repl-noval'){
+  const data=Buffer.alloc(131072,0x33);
+  const range=req.headers.range;
+  const headers={'Accept-Ranges':'bytes'};
+  if(key!=='/repl-noval')headers.ETag='"repl-v1"';
+  if(range&&range.startsWith('bytes=')){
+   const [a,b]=range.slice(6).split('-');
+   const s=Number(a),e=b?Math.min(Number(b),data.length-1):data.length-1;
+   headers['Content-Range']=`bytes ${s}-${e}/${data.length}`;
+   headers['Content-Length']=e-s+1;
+   res.writeHead(206,headers);
+   const end=Math.min(e+1,data.length);
+   if(key==='/repl-orig'&&s===0){res.write(data.subarray(0,16384));return setTimeout(()=>res.end(data.subarray(16384,end)),1500).unref();}
+   return res.end(data.subarray(s,end));
+  }
+  headers['Content-Length']=data.length;
+  res.writeHead(200,headers);
+  if(key==='/repl-orig'){res.write(data.subarray(0,16384));return setTimeout(()=>res.end(data.subarray(16384)),1500).unref();}
+  return res.end(data);
+ }
  const bytes=Buffer.alloc(131072,77);
  res.writeHead(200,{'Content-Length':bytes.length});res.end(bytes);
  });
@@ -417,4 +437,16 @@ test('complete DASH periods in order, reject gaps and unfinished HLS', {timeout:
  }
  assert.equal(f.hits['/s1.ts'],1);
  assert.equal(f.hits['/s2.ts'],1);
+});
+
+test('replace-url rejects missing validator and resumes cleanly with matching strong ETag and bytes', {timeout:30000}, async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/repl-orig',threads:1});
+ await until(async()=> (await f.api('tasks/'+id)).downloaded>=16384);
+ await f.api('tasks/'+id+'/pause',{});
+ await until(async()=> (await f.api('tasks/'+id)).status==='paused');
+ await assert.rejects(f.api('tasks/'+id+'/replace-url',{url:f.url+'/repl-noval'}),/ETag|版本标识/);
+ await f.api('tasks/'+id+'/replace-url',{url:f.url+'/repl-good'});
+ const done=await until(async()=>{const row=await f.api('tasks/'+id);if(row.status==='failed')throw Error(row.error);return row.status==='finished'&&row;});
+ assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(131072,0x33));
 });

@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.4 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **Latest Stable `v1.6.1 STA` is out**: upgraded deep web media discovery (active video prioritized, per-video quality selection, extensionless manifests, continuous multi-period DASH assembly), drag-to-reorder queues, Windows DPAPI encrypted checkpoints, and memory-aware concurrency scheduling. No account required.
+> **Latest Stable `v1.6.2 STB` is out**: strengthens resume URL-replacement integrity (strong ETag / `Last-Modified` validator enforcement + multi-point byte sampling), hardens complex HLS initialization segments (multi `#EXT-X-MAP`, `BYTERANGE`, `#EXT-X-DISCONTINUITY`) with fMP4 box verification, and fixes FFmpeg dual-track muxing compatibility on `.tmp` outputs with explicit `-f mp4`. No account required.
 
 ## ✨ Preview
 

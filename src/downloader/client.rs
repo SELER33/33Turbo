@@ -1,11 +1,16 @@
 use super::storage::percent_decode;
+use super::types::SegmentView;
 use crate::config::{resolve_proxy_url, AppConfig};
 use crate::security::{scope_media_credentials, validate_media_subresource_url_async};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE, COOKIE, LOCATION, RANGE, REFERER, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, ETAG,
+    LAST_MODIFIED, LOCATION, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Client, Proxy, Response, StatusCode};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -409,7 +414,27 @@ pub(super) async fn fetch_media_bytes_safe(
             if !status.is_success() {
                 return Err(format!("HTTP {}", status.as_u16()));
             }
+            if let Some((rs, re)) = byte_range {
+                if status != StatusCode::PARTIAL_CONTENT {
+                    return Err(format!(
+                        "服务器不支持分段读取（返回 HTTP {}）",
+                        status.as_u16()
+                    ));
+                }
+                if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+                    match parse_content_range_bounds(Some(cr)) {
+                        Some((got_s, got_e, _)) if got_s == rs && got_e == re => {}
+                        _ => return Err("服务器返回的分段偏移与请求不一致".to_string()),
+                    }
+                }
+            }
             let body = read_bounded_bytes(resp, max_bytes, timeout_secs.max(15), &lbl).await?;
+            if let Some((rs, re)) = byte_range {
+                let expected_len = re.saturating_sub(rs).saturating_add(1);
+                if body.len() as u64 != expected_len {
+                    return Err("服务器返回的分段长度与预期不一致".to_string());
+                }
+            }
             Ok((body, final_url, proto))
         }
     };
@@ -417,8 +442,13 @@ pub(super) async fn fetch_media_bytes_safe(
     match attempt(client.clone()).await {
         Ok(v) => Ok(v),
         Err(err1) => {
-            // Never fallback to H2 if the request was intentionally blocked by our security/size guard
-            if err1.starts_with("安全拦截") || err1.contains("超过安全上限") {
+            // Never fallback to H2 if the request was intentionally blocked by our security/size/range guard
+            if err1.starts_with("安全拦截")
+                || err1.contains("超过安全上限")
+                || err1.contains("分段偏移")
+                || err1.contains("分段长度")
+                || err1.contains("不支持分段读取")
+            {
                 return Err(err1);
             }
             let should_try_h2 = err1.contains("HTTP 426")
@@ -461,44 +491,130 @@ pub(super) fn is_http2_fallback_error(detail: &str) -> bool {
         || low.contains("protocol error")
 }
 
-/// Probe a replacement URL (e.g. fresh itch.io R2 / GitHub signed URL) using `Range: bytes=0-0`
-/// to verify total file size matches `expected_size` before resuming an existing checkpoint.
-pub async fn probe_replacement_url(
+pub struct ReplacementCheck<'a> {
+    pub expected_size: Option<u64>,
+    pub expected_etag: Option<&'a str>,
+    pub expected_last_modified: Option<&'a str>,
+    pub has_sha256: bool,
+    pub downloaded: u64,
+    pub temp_path: &'a Path,
+    pub segments: &'a [SegmentView],
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplacementProbeResult {
+    pub final_url: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+const REPLACEMENT_SAMPLE_BYTES: u64 = 4096;
+
+fn is_strong_etag(v: &str) -> bool {
+    let t = v.trim();
+    t.len() >= 2 && t.starts_with('"') && t.ends_with('"')
+}
+
+fn is_valid_last_modified(v: &str) -> bool {
+    httpdate::parse_http_date(v.trim()).is_ok()
+}
+
+fn collect_local_samples(
+    temp_path: &Path,
+    segments: &[SegmentView],
+    total_size: Option<u64>,
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut file = File::open(temp_path).map_err(|e| format!("无法打开断点缓存文件: {}", e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("读取断点缓存大小失败: {}", e))?
+        .len();
+    let cap = total_size.unwrap_or(u64::MAX).min(file_len);
+
+    let mut intervals: Vec<(u64, u64)> = segments
+        .iter()
+        .filter(|s| s.done > 0)
+        .filter_map(|s| {
+            let start = s.start;
+            let end = s.start.saturating_add(s.done).min(cap);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    if intervals.is_empty() {
+        return Ok(Vec::new());
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut windows: Vec<(u64, u64)> = Vec::new();
+    let push_unique = |list: &mut Vec<(u64, u64)>, w: (u64, u64)| {
+        if w.0 < w.1 && !list.iter().any(|existing| w.0 < existing.1 && existing.0 < w.1) {
+            list.push(w);
+        }
+    };
+
+    // 1. Head of earliest downloaded interval
+    let first = merged[0];
+    push_unique(
+        &mut windows,
+        (first.0, first.0.saturating_add(REPLACEMENT_SAMPLE_BYTES).min(first.1)),
+    );
+
+    // 2. Tail of latest downloaded interval
+    let last = *merged.last().unwrap();
+    push_unique(
+        &mut windows,
+        (last.1.saturating_sub(REPLACEMENT_SAMPLE_BYTES).max(last.0), last.1),
+    );
+
+    // 3. Middle of total downloaded bytes
+    let total_dl: u64 = merged.iter().map(|(s, e)| e - s).sum();
+    let target = total_dl / 2;
+    let mut acc = 0u64;
+    for &(s, e) in &merged {
+        let len = e - s;
+        if acc + len > target {
+            let center = s + (target - acc);
+            let half = REPLACEMENT_SAMPLE_BYTES / 2;
+            let ws = center.saturating_sub(half).max(s);
+            let we = ws.saturating_add(REPLACEMENT_SAMPLE_BYTES).min(e);
+            push_unique(&mut windows, (ws, we));
+            break;
+        }
+        acc += len;
+    }
+
+    let mut samples = Vec::with_capacity(windows.len());
+    for (ws, we) in windows {
+        let len = (we - ws) as usize;
+        let mut buf = vec![0u8; len];
+        file.seek(SeekFrom::Start(ws))
+            .map_err(|e| format!("定位断点缓存失败: {}", e))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("读取断点缓存校验样本失败: {}", e))?;
+        samples.push((ws, buf));
+    }
+    Ok(samples)
+}
+
+async fn send_replacement_probe_request(
+    client: &mut Client,
     cfg: &AppConfig,
     url: &str,
-    ua: Option<&str>,
-    referer: Option<&str>,
-    cookie: Option<&str>,
-    extra_headers: &HashMap<String, String>,
-    expected_size: Option<u64>,
-) -> Result<String, String> {
-    if cfg.public_only && !crate::security::public_url(url) {
-        return Err("仅允许访问公网下载地址".into());
-    }
-    let client = build_media_http_client(cfg)?;
-    let mut headers = HeaderMap::new();
-    apply_safe_extra_headers(&mut headers, extra_headers);
-    let effective_ua = ua
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&cfg.default_user_agent);
-    if let Ok(v) = HeaderValue::from_str(effective_ua) {
-        headers.insert(USER_AGENT, v);
-    }
-    if let Some(r) = referer.and_then(|v| origin_ref(v, url)) {
-        if let Ok(v) = HeaderValue::from_str(r.trim()) {
-            headers.insert(REFERER, v);
-        }
-    }
-    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
-        if let Ok(v) = HeaderValue::from_str(c.trim()) {
-            headers.insert(COOKIE, v);
-        }
-    }
-    headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
-
+    headers: &HeaderMap,
+) -> Result<Response, String> {
     let mut resp = match tokio::time::timeout(
         Duration::from_secs(12),
-        send_file(&client, url, headers.clone(), cfg.public_only),
+        send_file(client, url, headers.clone(), cfg.public_only),
     )
     .await
     {
@@ -507,13 +623,15 @@ pub async fn probe_replacement_url(
             let detail = format_error_chain(&e);
             if is_http2_fallback_error(&detail) {
                 let h2_client = build_media_http2_client(cfg)?;
-                tokio::time::timeout(
+                let r = tokio::time::timeout(
                     Duration::from_secs(12),
                     send_file(&h2_client, url, headers.clone(), cfg.public_only),
                 )
                 .await
                 .map_err(|_| "探测新链接超时 (12s)".to_string())?
-                .map_err(|e2| format!("无法连接新链接: {}", format_error_chain(&e2)))?
+                .map_err(|e2| format!("无法连接新链接: {}", format_error_chain(&e2)))?;
+                *client = h2_client;
+                r
             } else {
                 return Err(format!("无法连接新链接: {}", detail));
             }
@@ -531,35 +649,111 @@ pub async fn probe_replacement_url(
         if let Ok(h2_client) = build_media_http2_client(cfg) {
             if let Ok(Ok(r2)) = tokio::time::timeout(
                 Duration::from_secs(12),
-                send_file(&h2_client, url, headers, cfg.public_only),
+                send_file(&h2_client, url, headers.clone(), cfg.public_only),
             )
             .await
             {
                 if r2.status().is_success() {
+                    *client = h2_client;
                     resp = r2;
                 }
             }
         }
     }
+    Ok(resp)
+}
 
+/// Probe a replacement URL (e.g. fresh itch.io R2 / GitHub signed URL) to verify total file size,
+/// reliable version validators (strong ETag or consistent Last-Modified), Range support, and
+/// multi-point byte equality against already-downloaded bytes in `temp_path`.
+pub async fn probe_replacement_url(
+    cfg: &AppConfig,
+    url: &str,
+    ua: Option<&str>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    extra_headers: &HashMap<String, String>,
+    check: &ReplacementCheck<'_>,
+) -> Result<ReplacementProbeResult, String> {
+    if cfg.public_only && !crate::security::public_url(url) {
+        return Err("仅允许访问公网下载地址".into());
+    }
+    let has_downloaded = check.downloaded > 0 || check.segments.iter().any(|s| s.done > 0);
+    let samples = if has_downloaded {
+        let collected = collect_local_samples(check.temp_path, check.segments, check.expected_size)?;
+        if collected.is_empty() {
+            return Err("本地断点缓存无可校验内容，为防止损坏已拒绝换链，请重新下载".into());
+        }
+        collected
+    } else {
+        Vec::new()
+    };
+
+    let mut client = build_media_http_client(cfg)?;
+    let mut base_headers = HeaderMap::new();
+    apply_safe_extra_headers(&mut base_headers, extra_headers);
+    let effective_ua = ua
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.default_user_agent);
+    if let Ok(v) = HeaderValue::from_str(effective_ua) {
+        base_headers.insert(USER_AGENT, v);
+    }
+    if let Some(r) = referer.and_then(|v| origin_ref(v, url)) {
+        if let Ok(v) = HeaderValue::from_str(r.trim()) {
+            base_headers.insert(REFERER, v);
+        }
+    }
+    if let Some(c) = cookie.filter(|s| !s.trim().is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(c.trim()) {
+            base_headers.insert(COOKIE, v);
+        }
+    }
+    base_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
+    let (first_start, first_end_incl) = if let Some((s, bytes)) = samples.first() {
+        (*s, s.saturating_add(bytes.len() as u64).saturating_sub(1))
+    } else {
+        (0, 0)
+    };
+    let mut headers = base_headers.clone();
+    headers.insert(
+        RANGE,
+        HeaderValue::from_str(&format!("bytes={}-{}", first_start, first_end_incl))
+            .map_err(|_| "无效的校验 Range 范围".to_string())?,
+    );
+
+    let resp = send_replacement_probe_request(&mut client, cfg, url, &headers).await?;
     if !resp.status().is_success() {
         return Err(format!("新链接返回 HTTP 错误 {}", resp.status()));
     }
+    if has_downloaded && super::flow::html(&resp) {
+        return Err("新链接返回了网页内容，请先登录或重新获取下载链接".into());
+    }
 
-    let remote_total = parse_total_from_content_range(
+    let bounds = parse_content_range_bounds(
         resp.headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok()),
-    )
-    .or_else(|| {
-        if resp.status() == StatusCode::OK {
-            resp.content_length()
-        } else {
-            None
-        }
-    });
+    );
+    let remote_total = bounds
+        .map(|(_, _, t)| t)
+        .or_else(|| parse_total_from_content_range(
+            resp.headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+        ))
+        .or_else(|| {
+            if resp.status() == StatusCode::OK {
+                resp.content_length()
+            } else {
+                None
+            }
+        });
 
-    if let (Some(exp), Some(got)) = (expected_size, remote_total) {
+    if let Some(exp) = check.expected_size {
+        let Some(got) = remote_total else {
+            return Err("新链接未返回文件总大小，无法确认与原任务一致，已拒绝换链".into());
+        };
         if exp != got {
             return Err(format!(
                 "新链接文件大小（{} B）与原任务（{} B）不一致，为防止文件损坏已拒绝换链",
@@ -568,7 +762,181 @@ pub async fn probe_replacement_url(
         }
     }
 
-    Ok(resp.url().to_string())
+    if has_downloaded {
+        if resp.status() != StatusCode::PARTIAL_CONTENT {
+            return Err("新链接不支持断点分段续传（Range），无法换链续传".into());
+        }
+        match bounds {
+            Some((gs, ge, _)) if gs == first_start && ge == first_end_incl => {}
+            _ => {
+                return Err("新链接返回的分段偏移与校验请求不一致，已拒绝换链".into());
+            }
+        }
+    }
+
+    let resp_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resp_last_mod = resp
+        .headers()
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let (Some(old), Some(new)) = (check.expected_etag, resp_etag.as_deref()) {
+        if old.trim() != new {
+            return Err("新链接的 ETag 与原任务不一致，为防止拼接错误内容已拒绝换链".into());
+        }
+    }
+    if let (Some(old), Some(new)) = (check.expected_last_modified, resp_last_mod.as_deref()) {
+        if old.trim() != new {
+            return Err(
+                "新链接的 Last-Modified 与原任务不一致，为防止拼接错误内容已拒绝换链".into(),
+            );
+        }
+    }
+
+    if has_downloaded && !check.has_sha256 {
+        let old_strong_etag = check
+            .expected_etag
+            .filter(|v| is_strong_etag(v))
+            .map(str::trim);
+        let new_strong_etag = resp_etag
+            .as_deref()
+            .filter(|v| is_strong_etag(v))
+            .map(str::trim);
+        let old_valid_lm = check
+            .expected_last_modified
+            .filter(|v| is_valid_last_modified(v))
+            .map(str::trim);
+        let new_valid_lm = resp_last_mod
+            .as_deref()
+            .filter(|v| is_valid_last_modified(v))
+            .map(str::trim);
+
+        if old_strong_etag.is_some() && new_strong_etag.is_none() {
+            return Err(
+                "新链接缺少可靠的强 ETag 版本标识，无法确认与原文件一致，已拒绝换链".into(),
+            );
+        }
+        let reliable_match = (old_strong_etag.is_some() && old_strong_etag == new_strong_etag)
+            || (old_strong_etag.is_none()
+                && old_valid_lm.is_some()
+                && old_valid_lm == new_valid_lm);
+        if !reliable_match {
+            return Err("服务器未提供可靠的文件版本标识（强 ETag 或一致的 Last-Modified），为防止同长度不同内容文件被错误拼接，已拒绝换链，请重新下载".into());
+        }
+    }
+
+    let final_url = resp.url().to_string();
+
+    if has_downloaded {
+        let first_body = read_bounded_bytes(
+            resp,
+            samples[0].1.len().saturating_add(64),
+            12,
+            "换链校验样本",
+        )
+        .await?;
+        if first_body != samples[0].1 {
+            return Err(
+                "新链接文件内容与本地已下载断点缓存不一致，为防止文件损坏已拒绝换链".into(),
+            );
+        }
+
+        for (s_start, expected_bytes) in &samples[1..] {
+            let s_end_incl = s_start
+                .saturating_add(expected_bytes.len() as u64)
+                .saturating_sub(1);
+            let mut sh = base_headers.clone();
+            sh.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={}-{}", s_start, s_end_incl))
+                    .map_err(|_| "无效的校验 Range 范围".to_string())?,
+            );
+            let s_resp = send_replacement_probe_request(&mut client, cfg, &final_url, &sh).await?;
+            if s_resp.status() != StatusCode::PARTIAL_CONTENT {
+                return Err("新链接在分段校验时不支持断点续传，已拒绝换链".into());
+            }
+            if super::flow::html(&s_resp) {
+                return Err("新链接返回了网页内容，已拒绝换链".into());
+            }
+            match parse_content_range_bounds(
+                s_resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+            ) {
+                Some((gs, ge, gt))
+                    if gs == *s_start
+                        && ge == s_end_incl
+                        && check.expected_size.is_none_or(|exp| exp == gt) => {}
+                _ => {
+                    return Err("新链接分段校验偏移或总大小异常，已拒绝换链".into());
+                }
+            }
+            let s_etag = s_resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim());
+            let s_lm = s_resp
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim());
+            if let (Some(a), Some(b)) = (resp_etag.as_deref(), s_etag) {
+                if a != b {
+                    return Err("新链接在校验过程中 ETag 发生变化，已拒绝换链".into());
+                }
+            }
+            if let (Some(a), Some(b)) = (resp_last_mod.as_deref(), s_lm) {
+                if a != b {
+                    return Err("新链接在校验过程中 Last-Modified 发生变化，已拒绝换链".into());
+                }
+            }
+            let body = read_bounded_bytes(
+                s_resp,
+                expected_bytes.len().saturating_add(64),
+                12,
+                "换链校验样本",
+            )
+            .await?;
+            if body != *expected_bytes {
+                return Err(
+                    "新链接文件内容与本地已下载断点缓存不一致，为防止文件损坏已拒绝换链".into(),
+                );
+            }
+        }
+    }
+
+    Ok(ReplacementProbeResult {
+        final_url,
+        etag: resp_etag,
+        last_modified: resp_last_mod,
+    })
+}
+
+pub(super) fn parse_content_range_bounds(header: Option<&str>) -> Option<(u64, u64, u64)> {
+    let h = header?.trim();
+    let rest = if h.len() >= 6 && h[..6].eq_ignore_ascii_case("bytes ") {
+        &h[6..]
+    } else {
+        return None;
+    };
+    let (range_part, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    let total = total_str.trim().parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
 }
 
 pub(super) fn parse_total_from_content_range(header: Option<&str>) -> Option<u64> {

@@ -13,7 +13,8 @@ mod types;
 mod worker;
 
 pub use client::{
-    build_http_client, is_presigned_url_expired, probe_replacement_url, should_use_browser_handover,
+    build_http_client, is_presigned_url_expired, probe_replacement_url,
+    should_use_browser_handover, ReplacementCheck,
 };
 pub use dash::{inspect_dash_mpd, is_dash_url, run_dash_download};
 pub use hls::{inspect_hls_playlist, is_hls_url, run_hls_download};

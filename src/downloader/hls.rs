@@ -56,11 +56,18 @@ pub struct HlsInspectResult {
     pub suggested_ext: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HlsKeyMethod {
     None,
     Aes128 { uri: String, iv: Option<[u8; 16]> },
     UnsupportedDrm(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HlsInitMap {
+    uri: String,
+    byte_range: Option<(u64, u64)>,
+    key: HlsKeyMethod,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +77,8 @@ struct HlsMediaSegment {
     url: String,
     byte_range: Option<(u64, u64)>,
     key: HlsKeyMethod,
+    init_map: Option<usize>,
+    discontinuity_before: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +87,7 @@ enum ParsedPlaylist {
         variants: Vec<HlsVariant>,
     },
     Media {
-        init_map_url: Option<String>,
+        init_maps: Vec<HlsInitMap>,
         segments: Vec<HlsMediaSegment>,
         total_duration_secs: f64,
         encrypted: bool,
@@ -178,6 +187,33 @@ fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
         out[idx] = u8::from_str_radix(&padded[idx * 2..idx * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+fn parse_map_byterange(raw: &str) -> Result<(u64, u64), String> {
+    let parts: Vec<&str> = raw.trim().split('@').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(format!("无效的 #EXT-X-MAP BYTERANGE: {}", raw));
+    }
+    let len = parts[0]
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("无效的 #EXT-X-MAP BYTERANGE 长度: {}", raw))?;
+    if len == 0 {
+        return Err("#EXT-X-MAP BYTERANGE 长度必须大于 0".to_string());
+    }
+    // Per RFC 8216 §4.3.2.5, omitted offset on EXT-X-MAP defaults to 0 and must not advance media segment offsets.
+    let offset = if parts.len() == 2 {
+        parts[1]
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("无效的 #EXT-X-MAP BYTERANGE 偏移: {}", raw))?
+    } else {
+        0
+    };
+    let end = offset
+        .checked_add(len - 1)
+        .ok_or_else(|| "#EXT-X-MAP BYTERANGE 范围溢出".to_string())?;
+    Ok((offset, end))
 }
 
 fn parse_m3u8(
@@ -318,7 +354,9 @@ fn parse_m3u8(
     // 2. Media Playlist
     let mut media_sequence: u64 = 0;
     let mut current_key = HlsKeyMethod::None;
-    let mut init_map_url: Option<String> = None;
+    let mut init_maps: Vec<HlsInitMap> = Vec::new();
+    let mut current_map_idx: Option<usize> = None;
+    let mut pending_discontinuity = false;
     let mut next_duration: f64 = 0.0;
     let mut next_byte_range: Option<(u64, u64)> = None;
     let mut last_byte_range_end: u64 = 0;
@@ -331,7 +369,11 @@ fn parse_m3u8(
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+        if line == "#EXT-X-DISCONTINUITY" {
+            if !segments.is_empty() {
+                pending_discontinuity = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = rest.trim().parse::<u64>().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             let attrs = parse_attribute_list(rest);
@@ -358,10 +400,32 @@ fn parse_m3u8(
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = parse_attribute_list(rest);
-            if let Some(uri_raw) = attrs.get("URI") {
-                let resolved = resolve_hls_url(manifest_anchor_url, base_url, uri_raw)?;
-                init_map_url = Some(resolved);
+            let uri_raw = attrs
+                .get("URI")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "HLS #EXT-X-MAP 缺少 URI 属性".to_string())?;
+            let resolved = resolve_hls_url(manifest_anchor_url, base_url, uri_raw)?;
+            let byte_range = match attrs.get("BYTERANGE") {
+                Some(raw_br) if !raw_br.trim().is_empty() => Some(parse_map_byterange(raw_br)?),
+                _ => None,
+            };
+            if matches!(current_key, HlsKeyMethod::Aes128 { iv: None, .. }) {
+                return Err(
+                    "加密的 HLS 初始化分片（#EXT-X-MAP）缺少显式 IV，无法安全解密".to_string(),
+                );
             }
+            let map = HlsInitMap {
+                uri: resolved,
+                byte_range,
+                key: current_key.clone(),
+            };
+            let idx = if let Some(pos) = init_maps.iter().position(|m| m == &map) {
+                pos
+            } else {
+                init_maps.push(map);
+                init_maps.len() - 1
+            };
+            current_map_idx = Some(idx);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             let parts: Vec<&str> = rest.trim().split('@').collect();
             if let Ok(len) = parts[0].parse::<u64>() {
@@ -398,6 +462,8 @@ fn parse_m3u8(
                 url: seg_url,
                 byte_range: next_byte_range.take(),
                 key: current_key.clone(),
+                init_map: current_map_idx,
+                discontinuity_before: std::mem::take(&mut pending_discontinuity),
             });
             next_duration = 0.0;
         }
@@ -407,7 +473,7 @@ fn parse_m3u8(
         return Err("M3U8 清单中未找到可下载的媒体分片".to_string());
     }
 
-    let is_fmp4 = init_map_url.is_some()
+    let is_fmp4 = !init_maps.is_empty()
         || segments.iter().take(3).any(|s| {
             let p = Url::parse(&s.url)
                 .map(|u| u.path().to_ascii_lowercase())
@@ -416,7 +482,7 @@ fn parse_m3u8(
         });
 
     Ok(ParsedPlaylist::Media {
-        init_map_url,
+        init_maps,
         segments,
         total_duration_secs: total_duration,
         encrypted,
@@ -733,16 +799,16 @@ pub(super) async fn run_hls_single_track(
     if playlist.lines().any(|line| line.trim() == "#EXT-X-GAP" || line.trim().starts_with("#EXT-X-SKIP:")) {
         return Err("视频缺少片段，无法完整保存。请稍后重试。".into());
     }
-    let (init_map_url, segments, _total_duration, _encrypted, drm_method, is_fmp4) = match parsed {
+    let (init_maps, segments, _total_duration, _encrypted, drm_method, is_fmp4) = match parsed {
         ParsedPlaylist::Media {
-            init_map_url,
+            init_maps,
             segments,
             total_duration_secs,
             encrypted,
             drm_method,
             is_fmp4,
         } => (
-            init_map_url,
+            init_maps,
             segments,
             total_duration_secs,
             encrypted,
@@ -765,6 +831,29 @@ pub(super) async fn run_hls_single_track(
         return Err(msg);
     }
 
+    let mut used_map_indices: Vec<usize> = Vec::new();
+    for seg in &segments {
+        if let Some(idx) = seg.init_map {
+            if !used_map_indices.contains(&idx) {
+                used_map_indices.push(idx);
+            }
+        }
+    }
+    if !used_map_indices.is_empty() && segments.iter().any(|s| s.init_map.is_none()) {
+        return Err(
+            "该 HLS 清单混合了有初始化段和无初始化段的分片，无法安全合并为可播放视频，请换一个视频来源。"
+                .into(),
+        );
+    }
+    if (is_fmp4 || !used_map_indices.is_empty())
+        && segments.iter().any(|s| s.discontinuity_before)
+    {
+        return Err(
+            "该 HLS 视频包含编码或时间轴切换（#EXT-X-DISCONTINUITY），直接拼接无法保证完整播放，已停止保存，请换一个视频来源。"
+                .into(),
+        );
+    }
+
     let seg_count = segments.len();
     let final_filename = resolve_hls_output_name(req.filename.as_deref(), &req.url, is_fmp4);
     let seg_dir = req.save_dir.join(format!(".turbodl-hls-{}", task_id));
@@ -780,10 +869,14 @@ pub(super) async fn run_hls_single_track(
         snap.segments = summarize_hls_segment_views(&vec![SegmentState::Pending; seg_count]);
     }
 
-    // 2. Pre-fetch all unique AES-128 keys (16 bytes each, bounded to 1 KiB + SSRF/credential isolated)
+    // 2. Pre-fetch all unique AES-128 keys (from both init maps and media segments, bounded to 1 KiB)
     let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
-    for seg in &segments {
-        if let HlsKeyMethod::Aes128 { uri, .. } = &seg.key {
+    let all_key_refs = used_map_indices
+        .iter()
+        .map(|&idx| &init_maps[idx].key)
+        .chain(segments.iter().map(|s| &s.key));
+    for key_method in all_key_refs {
+        if let HlsKeyMethod::Aes128 { uri, .. } = key_method {
             if !key_cache.contains_key(uri) {
                 let (kbytes, _, _) = fetch_media_bytes_safe(
                     &mut client,
@@ -815,26 +908,64 @@ pub(super) async fn run_hls_single_track(
     }
     let key_cache = Arc::new(key_cache);
 
-    // 3. Download fMP4 init segment (#EXT-X-MAP) if present
-    let init_path = if let Some(ref map_url) = init_map_url {
-        let (ibytes, _, _) = fetch_media_bytes_safe(
+    // 3. Download, decrypt, compare & validate ALL referenced `#EXT-X-MAP` init segments
+    let mut first_init_bytes: Option<Vec<u8>> = None;
+    for &idx in &used_map_indices {
+        let imap = &init_maps[idx];
+        let (raw_init, _, _) = fetch_media_bytes_safe(
             &mut client,
             &cfg,
             &manifest_anchor_url,
-            map_url,
+            &imap.uri,
             &ua,
             req.referer.as_deref(),
             req.cookie.as_deref(),
             &req.extra_headers,
-            None,
+            imap.byte_range,
             15,
             MAX_MEDIA_SEGMENT_BYTES,
             "fMP4 初始化分片",
         )
         .await
         .map_err(|e| format!("拉取 fMP4 初始化分片失败: {}", e))?;
+        let ibytes = match &imap.key {
+            HlsKeyMethod::None => raw_init,
+            HlsKeyMethod::Aes128 { uri, iv } => {
+                let key_bytes = key_cache
+                    .get(uri)
+                    .ok_or_else(|| "缺少初始化分片对应的 AES-128 解密密钥".to_string())?;
+                let iv_bytes = iv.ok_or_else(|| {
+                    "加密的 HLS 初始化分片（#EXT-X-MAP）缺少显式 IV，无法安全解密".to_string()
+                })?;
+                decrypt_aes128_cbc(&raw_init, key_bytes, &iv_bytes)?
+            }
+            HlsKeyMethod::UnsupportedDrm(m) => {
+                return Err(format!("不支持的 DRM 加密方式: {}", m));
+            }
+        };
+        if ibytes.is_empty() {
+            return Err("HLS 初始化分片为空，无法安全合并".to_string());
+        }
+        if let Some(ref prev) = first_init_bytes {
+            if prev != &ibytes {
+                return Err(
+                    "该 HLS 视频包含多个不同的初始化段（#EXT-X-MAP），直接拼接无法保证完整播放，已停止保存，请换一个视频来源。"
+                        .into(),
+                );
+            }
+        } else {
+            first_init_bytes = Some(ibytes);
+        }
+    }
+    let mut is_ts_init = false;
+    let init_path = if let Some(ref ibytes) = first_init_bytes {
+        is_ts_init = ibytes.len() % 188 == 0 && ibytes.first() == Some(&0x47);
+        if !is_ts_init {
+            super::mp4mux::validate_fmp4_init_bytes(ibytes)
+                .map_err(|e| format!("HLS 初始化分片格式异常，无法保证正常播放: {}", e))?;
+        }
         let p = seg_dir.join("init.seg");
-        super::media::atomic(&p, &ibytes).map_err(|e| format!("写入初始化分片失败: {}", e))?;
+        super::media::atomic(&p, ibytes).map_err(|e| format!("写入初始化分片失败: {}", e))?;
         Some(p)
     } else {
         None
@@ -951,6 +1082,32 @@ pub(super) async fn run_hls_single_track(
                             last_err = "网站返回了网页，请回到原网页重新获取视频".into();
                             break;
                         }
+                        if let Some((rs, re)) = seg.byte_range {
+                            if resp.status() != StatusCode::PARTIAL_CONTENT {
+                                last_err = format!(
+                                    "服务器不支持分片分段读取（返回 HTTP {}）",
+                                    resp.status().as_u16()
+                                );
+                                lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
+                                break;
+                            }
+                            if let Some(cr) = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                match super::client::parse_content_range_bounds(Some(cr)) {
+                                    Some((gs, ge, _)) if gs == rs && ge == re => {}
+                                    _ => {
+                                        last_err =
+                                            "服务器返回的分片分段偏移与请求不一致".into();
+                                        lock_or_recover(&states_c)[seg.index] =
+                                            SegmentState::Error;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         _buffer = tokio::select! {
                             permit = super::flow::buffer(&resp) => permit,
                             _ = cancelled.changed() => return,
@@ -959,7 +1116,18 @@ pub(super) async fn run_hls_single_track(
                         match read_bounded_bytes(resp, MAX_MEDIA_SEGMENT_BYTES, 20, "HLS 分片")
                             .await
                         {
-                            Ok(b) => b,
+                            Ok(b) => {
+                                if let Some((rs, re)) = seg.byte_range {
+                                    let expected_len = re.saturating_sub(rs).saturating_add(1);
+                                    if b.len() as u64 != expected_len {
+                                        last_err = "服务器返回的分片分段长度与预期不一致".into();
+                                        lock_or_recover(&states_c)[seg.index] =
+                                            SegmentState::Error;
+                                        break;
+                                    }
+                                }
+                                b
+                            }
                             Err(e) => {
                                 last_err = e;
                                 lock_or_recover(&states_c)[seg.index] = SegmentState::Error;
@@ -1264,6 +1432,12 @@ pub(super) async fn run_hls_single_track(
     }
     if fs::metadata(&temp_out).map_err(|e| e.to_string())?.len() == 0 {
         return Err("视频缺少片段，无法完整保存。请重试。".into());
+    }
+    if init_path.is_some() && !is_ts_init {
+        let check_path = temp_out.clone();
+        tokio::task::spawn_blocking(move || super::mp4mux::validate_assembled_fmp4(&check_path))
+            .await
+            .map_err(|e| format!("校验视频容器结构异常: {}", e))??;
     }
     let final_done = finalize_file(&temp_out, &final_path)?;
     let _ = fs::remove_dir_all(&seg_dir);
@@ -1578,5 +1752,302 @@ mod tests {
             "unexpected err: {}",
             lim_err
         );
+    }
+
+    #[test]
+    fn test_parse_hls_map_byterange_and_missing_iv() {
+        let media = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-VERSION:7\n",
+            "#EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"512@0\"\n",
+            "#EXT-X-BYTERANGE:1024@512\n",
+            "#EXTINF:2.0,\n",
+            "all.mp4\n",
+            "#EXT-X-MAP:URI=\"init2.mp4\",BYTERANGE=\"256\"\n",
+            "#EXT-X-BYTERANGE:1024\n",
+            "#EXTINF:2.0,\n",
+            "all.mp4\n",
+            "#EXT-X-DISCONTINUITY\n",
+            "#EXT-X-BYTERANGE:512\n",
+            "#EXTINF:2.0,\n",
+            "all.mp4\n",
+            "#EXT-X-ENDLIST\n",
+        );
+        let parsed = parse_m3u8(
+            "https://cdn.example.com/v/index.m3u8",
+            "https://cdn.example.com/v/index.m3u8",
+            media,
+        )
+        .unwrap();
+        match parsed {
+            ParsedPlaylist::Media {
+                init_maps,
+                segments,
+                is_fmp4,
+                ..
+            } => {
+                assert!(is_fmp4);
+                assert_eq!(init_maps.len(), 2);
+                assert_eq!(init_maps[0].byte_range, Some((0, 511)));
+                // Omitted offset on #EXT-X-MAP defaults to 0 and must not shift media segments!
+                assert_eq!(init_maps[1].byte_range, Some((0, 255)));
+                assert_eq!(segments.len(), 3);
+                assert_eq!(segments[0].byte_range, Some((512, 1535)));
+                assert_eq!(segments[0].init_map, Some(0));
+                assert!(!segments[0].discontinuity_before);
+                assert_eq!(segments[1].byte_range, Some((1536, 2559)));
+                assert_eq!(segments[1].init_map, Some(1));
+                assert!(!segments[1].discontinuity_before);
+                assert_eq!(segments[2].byte_range, Some((2560, 3071)));
+                assert!(segments[2].discontinuity_before);
+            }
+            _ => panic!("expected Media playlist"),
+        }
+
+        let missing_iv = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+            "#EXT-X-MAP:URI=\"init.mp4\"\n",
+            "#EXTINF:2.0,\n",
+            "seg0.m4s\n",
+            "#EXT-X-ENDLIST\n",
+        );
+        let err = parse_m3u8(
+            "https://cdn.example.com/v/index.m3u8",
+            "https://cdn.example.com/v/index.m3u8",
+            missing_iv,
+        )
+        .unwrap_err();
+        assert!(err.contains("缺少显式 IV"), "unexpected err: {err}");
+    }
+
+    fn make_fmp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_fmp4_init(timescale: u32) -> Vec<u8> {
+        let ftyp = make_fmp4_box(b"ftyp", b"iso5\x00\x00\x00\x01iso5dash");
+        let mut mvhd_p = vec![0u8; 100];
+        mvhd_p[12..16].copy_from_slice(&timescale.to_be_bytes());
+        mvhd_p[96..100].copy_from_slice(&2u32.to_be_bytes());
+        let mvhd = make_fmp4_box(b"mvhd", &mvhd_p);
+        let mut tkhd_p = vec![0u8; 84];
+        tkhd_p[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let tkhd = make_fmp4_box(b"tkhd", &tkhd_p);
+        let mut mdhd_p = vec![0u8; 24];
+        mdhd_p[12..16].copy_from_slice(&timescale.to_be_bytes());
+        let mdhd = make_fmp4_box(b"mdhd", &mdhd_p);
+        let mdia = make_fmp4_box(b"mdia", &mdhd);
+        let mut trak_p = tkhd;
+        trak_p.extend_from_slice(&mdia);
+        let trak = make_fmp4_box(b"trak", &trak_p);
+        let mut moov_p = mvhd;
+        moov_p.extend_from_slice(&trak);
+        let moov = make_fmp4_box(b"moov", &moov_p);
+        let mut out = ftyp;
+        out.extend_from_slice(&moov);
+        out
+    }
+
+    fn make_fmp4_frag(seq: u32, dt: u32, marker: u8) -> Vec<u8> {
+        let mut mfhd_p = vec![0u8; 8];
+        mfhd_p[4..8].copy_from_slice(&seq.to_be_bytes());
+        let mfhd = make_fmp4_box(b"mfhd", &mfhd_p);
+        let mut tfhd_p = vec![0u8; 8];
+        tfhd_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let tfhd = make_fmp4_box(b"tfhd", &tfhd_p);
+        let mut tfdt_p = vec![0u8; 8];
+        tfdt_p[4..8].copy_from_slice(&dt.to_be_bytes());
+        let tfdt = make_fmp4_box(b"tfdt", &tfdt_p);
+        let mut traf_p = tfhd;
+        traf_p.extend_from_slice(&tfdt);
+        let traf = make_fmp4_box(b"traf", &traf_p);
+        let mut moof_p = mfhd;
+        moof_p.extend_from_slice(&traf);
+        let moof = make_fmp4_box(b"moof", &moof_p);
+        let mdat = make_fmp4_box(b"mdat", &[marker; 64]);
+        let mut out = moof;
+        out.extend_from_slice(&mdat);
+        out
+    }
+
+    #[tokio::test]
+    async fn test_hls_multi_map_byterange_discontinuity_and_encrypted_init() {
+        use axum::http::{header, HeaderMap, Response, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let init1 = Arc::new(make_fmp4_init(1000));
+        let init2 = Arc::new(make_fmp4_init(90000));
+        let seg0 = Arc::new(make_fmp4_frag(1, 0, 0xAA));
+        let seg1 = Arc::new(make_fmp4_frag(2, 2000, 0xBB));
+        let mut combined_file = init1.as_ref().clone();
+        let s0_start = combined_file.len();
+        combined_file.extend_from_slice(&seg0);
+        let s0_end = combined_file.len() - 1;
+        let s1_start = combined_file.len();
+        combined_file.extend_from_slice(&seg1);
+        let s1_end = combined_file.len() - 1;
+        let init_len = init1.len();
+        let combined = Arc::new(combined_file);
+
+        let key: [u8; 16] = *b"hls-init-aes-key";
+        let init_iv: [u8; 16] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ];
+        let encrypt_with_iv = |data: &[u8], iv: &[u8; 16]| -> Vec<u8> {
+            let mut buf = vec![0u8; data.len() + 16];
+            buf[..data.len()].copy_from_slice(data);
+            Aes128CbcEnc::new(&key.into(), iv.into())
+                .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+                .unwrap()
+                .to_vec()
+        };
+        let enc_init = Arc::new(encrypt_with_iv(&init1, &init_iv));
+        let enc_seg0 = Arc::new(encrypt_with_iv(&seg0, &sequence_iv(0)));
+        let key_arc = Arc::new(key.to_vec());
+
+        let m_ok = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"/combo.mp4?t=1\",BYTERANGE=\"{}@0\"\n#EXT-X-BYTERANGE:{}@{}\n#EXTINF:2.0,\n/combo.mp4\n#EXT-X-MAP:URI=\"/combo.mp4?t=2\",BYTERANGE=\"{}@0\"\n#EXT-X-BYTERANGE:{}@{}\n#EXTINF:2.0,\n/combo.mp4\n#EXT-X-ENDLIST\n",
+            init_len,
+            s0_end - s0_start + 1,
+            s0_start,
+            init_len,
+            s1_end - s1_start + 1,
+            s1_start
+        );
+        let m_diff = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"/init1.mp4\"\n#EXTINF:2.0,\n/s0.m4s\n#EXT-X-MAP:URI=\"/init2.mp4\"\n#EXTINF:2.0,\n/s1.m4s\n#EXT-X-ENDLIST\n".to_string();
+        let m_disc = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"/init1.mp4\"\n#EXTINF:2.0,\n/s0.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:2.0,\n/s1.m4s\n#EXT-X-ENDLIST\n".to_string();
+        let m_enc = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"/k.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n#EXT-X-MAP:URI=\"/enc_init.mp4\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"/k.bin\"\n#EXTINF:2.0,\n/enc_s0.m4s\n#EXT-X-ENDLIST\n".to_string();
+
+        let combo_c = combined.clone();
+        let init1_c = init1.clone();
+        let init2_c = init2.clone();
+        let seg0_c = seg0.clone();
+        let seg1_c = seg1.clone();
+        let enc_init_c = enc_init.clone();
+        let enc_seg0_c = enc_seg0.clone();
+        let key_c = key_arc.clone();
+
+        let app = Router::new()
+            .route("/ok.m3u8", get(move || { let m = m_ok.clone(); async move { m } }))
+            .route("/diff.m3u8", get(move || { let m = m_diff.clone(); async move { m } }))
+            .route("/disc.m3u8", get(move || { let m = m_disc.clone(); async move { m } }))
+            .route("/enc.m3u8", get(move || { let m = m_enc.clone(); async move { m } }))
+            .route(
+                "/combo.mp4",
+                get(move |headers: HeaderMap| {
+                    let data = combo_c.clone();
+                    async move {
+                        let total = data.len();
+                        if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                            let (a, b) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                            let s: usize = a.parse().unwrap();
+                            let e: usize = b.parse().unwrap();
+                            Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}"))
+                                .header(header::CONTENT_LENGTH, (e - s + 1).to_string())
+                                .body(axum::body::Body::from(data[s..=e].to_vec()))
+                                .unwrap()
+                        } else {
+                            data.as_ref().clone().into_response()
+                        }
+                    }
+                }),
+            )
+            .route("/init1.mp4", get(move || { let b = init1_c.clone(); async move { b.as_ref().clone().into_response() } }))
+            .route("/init2.mp4", get(move || { let b = init2_c.clone(); async move { b.as_ref().clone().into_response() } }))
+            .route("/s0.m4s", get(move || { let b = seg0_c.clone(); async move { b.as_ref().clone().into_response() } }))
+            .route("/s1.m4s", get(move || { let b = seg1_c.clone(); async move { b.as_ref().clone().into_response() } }))
+            .route("/enc_init.mp4", get(move || { let b = enc_init_c.clone(); async move { b.as_ref().clone().into_response() } }))
+            .route("/enc_s0.m4s", get(move || { let b = enc_seg0_c.clone(); async move { b.as_ref().clone().into_response() } }))
+            .route("/k.bin", get(move || { let b = key_c.clone(); async move { b.as_ref().clone().into_response() } }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_hls_map_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = "none".to_string();
+
+        let make_req = |name: &str| DownloadRequest {
+            url: format!("http://{addr}/{name}"),
+            original_url: None,
+            audio_url: None,
+            mcp_owner: None,
+            manifest_kind: None,
+            variant_id: None,
+            sha256: None,
+            mirrors: Vec::new(),
+            filename: Some(format!("test_{name}.mp4")),
+            save_dir: tmp_dir.clone(),
+            max_threads: 2,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+            extra_headers: HashMap::new(),
+            speed_limit_bps: 0,
+            browser_handover: false,
+            handover_max_bytes: 0,
+        };
+
+        // 1. Valid BYTERANGE + repeated identical init map -> succeeds & exact bytes
+        let req_ok = make_req("ok.m3u8");
+        let snap_ok = Arc::new(Mutex::new(ProgressSnapshot::new("map-ok".into(), &req_ok)));
+        let (_tx1, rx1) = watch::channel(ControlSignal::Run);
+        let out_ok = run_hls_download("map-ok".into(), req_ok, cfg.clone(), snap_ok, rx1)
+            .await
+            .expect("identical repeated #EXT-X-MAP with BYTERANGE should succeed");
+        if let DownloadOutcome::Completed { path, .. } = out_ok {
+            assert_eq!(fs::read(&path).unwrap(), *combined);
+        } else {
+            panic!("unexpected pause");
+        }
+
+        // 2. Different init maps -> rejected
+        let req_diff = make_req("diff.m3u8");
+        let snap_diff = Arc::new(Mutex::new(ProgressSnapshot::new("map-diff".into(), &req_diff)));
+        let (_tx2, rx2) = watch::channel(ControlSignal::Run);
+        let err_diff = run_hls_download("map-diff".into(), req_diff, cfg.clone(), snap_diff, rx2)
+            .await
+            .unwrap_err();
+        assert!(err_diff.contains("多个不同的初始化段"), "unexpected err: {err_diff}");
+
+        // 3. Discontinuity on fMP4 -> rejected
+        let req_disc = make_req("disc.m3u8");
+        let snap_disc = Arc::new(Mutex::new(ProgressSnapshot::new("map-disc".into(), &req_disc)));
+        let (_tx3, rx3) = watch::channel(ControlSignal::Run);
+        let err_disc = run_hls_download("map-disc".into(), req_disc, cfg.clone(), snap_disc, rx3)
+            .await
+            .unwrap_err();
+        assert!(err_disc.contains("DISCONTINUITY"), "unexpected err: {err_disc}");
+
+        // 4. Encrypted #EXT-X-MAP with explicit IV -> decrypts and validates cleanly
+        let req_enc = make_req("enc.m3u8");
+        let snap_enc = Arc::new(Mutex::new(ProgressSnapshot::new("map-enc".into(), &req_enc)));
+        let (_tx4, rx4) = watch::channel(ControlSignal::Run);
+        let out_enc = run_hls_download("map-enc".into(), req_enc, cfg, snap_enc, rx4)
+            .await
+            .expect("encrypted #EXT-X-MAP with explicit IV should succeed");
+        if let DownloadOutcome::Completed { path, .. } = out_enc {
+            let mut expected = init1.as_ref().clone();
+            expected.extend_from_slice(&seg0);
+            assert_eq!(fs::read(&path).unwrap(), expected);
+        } else {
+            panic!("unexpected pause");
+        }
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

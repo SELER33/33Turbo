@@ -4,7 +4,7 @@ use crate::downloader::{
     apply_crash_rollback, checkpoint_file_path, checkpoints_dir, delete_checkpoint_disk,
     is_presigned_url_expired, probe_replacement_url, run_download, sanitize_filename,
     save_checkpoint_disk, unique_target_path, ControlSignal, DownloadOutcome, DownloadRequest,
-    ProgressSnapshot, ResumeCheckpoint, TaskStatus,
+    ProgressSnapshot, ReplacementCheck, ResumeCheckpoint, TaskStatus,
 };
 use crate::security::{
     constant_time_eq, generate_random_hex_token, is_dangerous_executable_path, lock_or_recover,
@@ -938,7 +938,16 @@ impl DownloadManager {
                 }
             }
         }
-        let (expected_size, fallback_ua) = {
+        let (
+            expected_size,
+            expected_etag,
+            expected_last_modified,
+            has_sha256,
+            downloaded,
+            temp_path,
+            segments,
+            fallback_ua,
+        ) = {
             let map = lock_or_recover(&self.tasks);
             let entry = map.get(id).ok_or_else(|| "任务不存在".to_string())?;
             let snap = lock_or_recover(&entry.snapshot);
@@ -952,24 +961,43 @@ impl DownloadManager {
             if !cp.temp_path.is_file() {
                 return Err("断点缓存文件 .turbodl 已丢失，无法换链续传".to_string());
             }
-            (cp.total_size, entry.req.user_agent.clone())
+            (
+                cp.total_size,
+                cp.etag.clone(),
+                cp.last_modified.clone(),
+                cp.sha256.is_some() || entry.req.sha256.is_some(),
+                cp.downloaded,
+                cp.temp_path.clone(),
+                cp.segments.clone(),
+                entry.req.user_agent.clone(),
+            )
         };
 
         let ua_to_use = new_ua.clone().or(fallback_ua);
         let ref_to_use = new_referer.clone();
         let extra_to_use = new_extra_headers.unwrap_or_default();
 
-        // Probe new URL & verify remote file size matches existing checkpoint before overwriting!
-        let probed_final_url = probe_replacement_url(
+        // Probe new URL & verify remote size, reliable validators, Range support and sampled bytes!
+        let check = ReplacementCheck {
+            expected_size,
+            expected_etag: expected_etag.as_deref(),
+            expected_last_modified: expected_last_modified.as_deref(),
+            has_sha256,
+            downloaded,
+            temp_path: &temp_path,
+            segments: &segments,
+        };
+        let probed = probe_replacement_url(
             &cfg,
             &trimmed,
             ua_to_use.as_deref(),
             ref_to_use.as_deref(),
             new_cookie.as_deref(),
             &extra_to_use,
-            expected_size,
+            &check,
         )
         .await?;
+        let probed_final_url = probed.final_url;
 
         let (req, snapshot, cp, ctrl_rx) = {
             let mut map = lock_or_recover(&self.tasks);
@@ -983,6 +1011,12 @@ impl DownloadManager {
             cp.original_url = new_original_url.clone();
             cp.effective_url = probed_final_url.clone();
             cp.referer = ref_to_use.clone();
+            if cp.etag.is_none() {
+                cp.etag = probed.etag;
+            }
+            if cp.last_modified.is_none() {
+                cp.last_modified = probed.last_modified;
+            }
             cp.extra_headers.clear();
             if let Some(ref u) = ua_to_use {
                 cp.user_agent = Some(u.clone());

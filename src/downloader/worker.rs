@@ -525,6 +525,11 @@ async fn worker_run(
                             .etag
                             .as_ref()
                             .zip(resp_etag.as_ref())
+                            .is_some_and(|(a, b)| a != b)
+                        || st
+                            .last_modified
+                            .as_ref()
+                            .zip(resp_last_mod.as_ref())
                             .is_some_and(|(a, b)| a != b))
                 {
                     st.fatal_error = Some("远端文件版本或分段偏移变化，已停止合并".into());

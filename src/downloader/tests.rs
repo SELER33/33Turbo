@@ -3,6 +3,7 @@ use super::client::{
     parse_compact_iso8601_utc, parse_extended_iso8601_utc, parse_presigned_url_expiry,
 };
 use super::storage::{available_disk_space, check_disk_space_against};
+use super::types::SegmentView;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Mutex;
@@ -545,6 +546,163 @@ use tokio::sync::watch;
         assert_eq!(fs::read(&out_path).unwrap(), *payload);
         assert_eq!(seen_origin.lock().unwrap().as_str(), "https://cdn-site.example");
         assert_eq!(seen_sec_fetch.lock().unwrap().as_str(), "same-origin");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_probe_replacement_url_identity_and_sampling() {
+        let size = 64 * 1024usize;
+        let orig: Vec<u8> = (0..size).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let mut diff_all = orig.clone();
+        for b in &mut diff_all {
+            *b ^= 0x55;
+        }
+        // Same head (0..16 KiB) and middle, but different tail (last 4 KiB)
+        let mut same_head_diff_tail = orig.clone();
+        for b in &mut same_head_diff_tail[size - 1024..] {
+            *b ^= 0xAA;
+        }
+        // Same head (0..4 KiB) and tail (last 4 KiB), different middle (around 32 KiB)
+        let mut diff_mid = orig.clone();
+        diff_mid[32 * 1024] ^= 0xFF;
+
+        let make_route = |data: Vec<u8>, etag: Option<&'static str>, lm: Option<&'static str>| {
+            let d = Arc::new(data);
+            get(move |headers: HeaderMap| {
+                let bytes = d.clone();
+                async move {
+                    let total = bytes.len();
+                    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let (a, b) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let s: usize = a.parse().unwrap();
+                    let e: usize = b.parse::<usize>().unwrap().min(total - 1);
+                    let mut resp = Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}"))
+                        .header(header::CONTENT_LENGTH, (e - s + 1).to_string());
+                    if let Some(et) = etag {
+                        resp = resp.header(header::ETAG, et);
+                    }
+                    if let Some(l) = lm {
+                        resp = resp.header(header::LAST_MODIFIED, l);
+                    }
+                    resp.body(Body::from(bytes[s..=e].to_vec())).unwrap()
+                }
+            })
+        };
+
+        let lm = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let app = Router::new()
+            .route("/no_val_diff", make_route(diff_all.clone(), None, None))
+            .route("/no_val_same_prefix", make_route(same_head_diff_tail.clone(), None, None))
+            .route("/no_val_same", make_route(orig.clone(), None, None))
+            .route("/weak_etag", make_route(orig.clone(), Some("W/\"1\""), None))
+            .route("/strong_same_bad_mid", make_route(diff_mid.clone(), Some("\"v1\""), Some(lm)))
+            .route("/strong_mismatch", make_route(orig.clone(), Some("\"v2\""), Some(lm)))
+            .route("/strong_ok", make_route(orig.clone(), Some("\"v1\""), Some(lm)))
+            .route("/lm_ok", make_route(orig.clone(), None, Some(lm)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_dl_repl_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let temp_file = tmp_dir.join("part.turbodl");
+        fs::write(&temp_file, &orig).unwrap();
+
+        let cfg = AppConfig {
+            proxy_mode: "none".to_string(),
+            ..Default::default()
+        };
+        let segs_full = vec![SegmentView {
+            id: 0,
+            start: 0,
+            end: size as u64 - 1,
+            done: size as u64,
+            state: SegmentState::Error,
+        }];
+        let segs_head = vec![SegmentView {
+            id: 0,
+            start: 0,
+            end: size as u64 - 1,
+            done: 16 * 1024,
+            state: SegmentState::Error,
+        }];
+        let no_hdrs = HashMap::new();
+
+        // 1. No validator + same-length different content -> rejected
+        let c1 = ReplacementCheck {
+            expected_size: Some(size as u64),
+            expected_etag: None,
+            expected_last_modified: None,
+            has_sha256: false,
+            downloaded: 16 * 1024,
+            temp_path: &temp_file,
+            segments: &segs_head,
+        };
+        assert!(probe_replacement_url(&cfg, &format!("http://{addr}/no_val_diff"), None, None, None, &no_hdrs, &c1).await.is_err());
+
+        // 2. No validator + same prefix + no sha256 -> rejected (missing reliable validator)
+        let err2 = probe_replacement_url(&cfg, &format!("http://{addr}/no_val_same_prefix"), None, None, None, &no_hdrs, &c1)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("版本标识"), "unexpected err2: {err2}");
+
+        // 3. Weak ETag only + no sha256 -> rejected
+        let c3 = ReplacementCheck {
+            expected_etag: Some("W/\"1\""),
+            ..c1
+        };
+        let err3 = probe_replacement_url(&cfg, &format!("http://{addr}/weak_etag"), None, None, None, &no_hdrs, &c3)
+            .await
+            .unwrap_err();
+        assert!(err3.contains("版本标识"), "unexpected err3: {err3}");
+
+        // 4. Matching strong ETag but corrupted middle byte -> caught by multi-point sample check!
+        let c4 = ReplacementCheck {
+            expected_size: Some(size as u64),
+            expected_etag: Some("\"v1\""),
+            expected_last_modified: Some(lm),
+            has_sha256: false,
+            downloaded: size as u64,
+            temp_path: &temp_file,
+            segments: &segs_full,
+        };
+        let err4 = probe_replacement_url(&cfg, &format!("http://{addr}/strong_same_bad_mid"), None, None, None, &no_hdrs, &c4)
+            .await
+            .unwrap_err();
+        assert!(err4.contains("不一致"), "unexpected err4: {err4}");
+
+        // 5. Mismatched strong ETag -> rejected
+        let err5 = probe_replacement_url(&cfg, &format!("http://{addr}/strong_mismatch"), None, None, None, &no_hdrs, &c4)
+            .await
+            .unwrap_err();
+        assert!(err5.contains("ETag"), "unexpected err5: {err5}");
+
+        // 6. Matching strong ETag + matching content -> accepted
+        let ok = probe_replacement_url(&cfg, &format!("http://{addr}/strong_ok"), None, None, None, &no_hdrs, &c4)
+            .await
+            .expect("matching strong ETag and sampled bytes should pass");
+        assert_eq!(ok.etag.as_deref(), Some("\"v1\""));
+
+        // 7. Consistent Last-Modified (no ETag) + matching content -> accepted
+        let c7 = ReplacementCheck {
+            expected_etag: None,
+            expected_last_modified: Some(lm),
+            ..c4
+        };
+        assert!(probe_replacement_url(&cfg, &format!("http://{addr}/lm_ok"), None, None, None, &no_hdrs, &c7).await.is_ok());
+
+        // 8. No validator + has_sha256 = true: matching samples pass, mismatching content fails immediately
+        let c8 = ReplacementCheck {
+            has_sha256: true,
+            ..c1
+        };
+        assert!(probe_replacement_url(&cfg, &format!("http://{addr}/no_val_same"), None, None, None, &no_hdrs, &c8).await.is_ok());
+        assert!(probe_replacement_url(&cfg, &format!("http://{addr}/no_val_diff"), None, None, None, &no_hdrs, &c8).await.is_err());
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp_dir);

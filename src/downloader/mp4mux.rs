@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -82,6 +84,12 @@ fn scan_top_boxes(file: &mut File, file_len: u64) -> Result<Vec<BoxSpan>, String
             size,
         });
         pos += size;
+    }
+    if pos != file_len {
+        return Err(format!(
+            "MP4 末尾存在 {} 字节未对齐残缺数据",
+            file_len - pos
+        ));
     }
     Ok(boxes)
 }
@@ -357,6 +365,10 @@ fn inspect_fmp4(file: &mut File) -> Result<ParsedFmp4, String> {
         .ok_or_else(|| "输入流缺少 ftyp 头（不是标准 fMP4/m4s）".to_string())?;
     let ftyp = read_box_bytes(file, ftyp_span.offset, ftyp_span.size)?;
 
+    let moov_count = top.iter().filter(|b| &b.kind == b"moov").count();
+    if moov_count > 1 {
+        return Err("输入流包含多个 moov 初始化段，无法安全无损合流".to_string());
+    }
     let moov_span = top
         .iter()
         .find(|b| &b.kind == b"moov")
@@ -435,6 +447,192 @@ fn inspect_fmp4(file: &mut File) -> Result<ParsedFmp4, String> {
         trex,
         fragments,
     })
+}
+
+/// Validate a standalone fMP4 initialization segment (`#EXT-X-MAP`).
+/// Rejects empty payloads, truncated/unaligned boxes, multiple `moov` boxes, or malformed `moov` children.
+pub(super) fn validate_fmp4_init_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("初始化段为空".to_string());
+    }
+    let mut pos = 0usize;
+    let mut moov_slice: Option<&[u8]> = None;
+    let mut moov_count = 0usize;
+
+    while pos + 8 <= bytes.len() {
+        let size32 = read_u32_be(&bytes[pos..pos + 4]) as u64;
+        let kind = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
+        let (size, header_len) = if size32 == 1 {
+            if pos + 16 > bytes.len() {
+                return Err("MP4 64位 box 头截断".to_string());
+            }
+            (read_u64_be(&bytes[pos + 8..pos + 16]), 16u64)
+        } else if size32 == 0 {
+            ((bytes.len() - pos) as u64, 8u64)
+        } else {
+            (size32, 8u64)
+        };
+        if size < header_len || pos as u64 + size > bytes.len() as u64 {
+            return Err(format!(
+                "无效 MP4 box ({}) size={} offset={} len={}",
+                String::from_utf8_lossy(&kind),
+                size,
+                pos,
+                bytes.len()
+            ));
+        }
+        let end = pos + size as usize;
+        if &kind == b"moov" {
+            moov_count += 1;
+            moov_slice = Some(&bytes[pos..end]);
+        }
+        pos = end;
+    }
+    if pos != bytes.len() {
+        return Err(format!(
+            "初始化段末尾存在 {} 字节未对齐残缺数据",
+            bytes.len() - pos
+        ));
+    }
+    if moov_count == 0 {
+        return Err("初始化段缺少 moov 元数据".to_string());
+    }
+    if moov_count > 1 {
+        return Err("初始化段包含多个 moov，无法安全合并".to_string());
+    }
+    let moov = moov_slice.ok_or_else(|| "初始化段缺少 moov 元数据".to_string())?;
+    let hlen = box_header_len(moov);
+    let children = parse_child_boxes(&moov[hlen..])?;
+    let has_mvhd = children.iter().any(|(k, _, _)| k == b"mvhd");
+    let has_trak = children.iter().any(|(k, _, _)| k == b"trak");
+    if !has_mvhd || !has_trak {
+        return Err("初始化段 moov 缺少必要的 mvhd 或 trak 结构".to_string());
+    }
+    Ok(())
+}
+
+/// Extract `(track_ID, Option<base_media_decode_time>)` for each `traf` inside a `moof`.
+fn extract_moof_track_dts(moof: &[u8]) -> Result<Vec<(u32, Option<u64>)>, String> {
+    let hlen = box_header_len(moof);
+    let children = parse_child_boxes(&moof[hlen..])?;
+    let mut out = Vec::new();
+    for (k, s, e) in children {
+        if &k != b"traf" {
+            continue;
+        }
+        let traf = &moof[hlen + s..hlen + e];
+        let th = box_header_len(traf);
+        let tchildren = parse_child_boxes(&traf[th..])?;
+        let mut track_id: Option<u32> = None;
+        let mut dt: Option<u64> = None;
+        for (tk, ts, te) in tchildren {
+            let sub = &traf[th + ts..th + te];
+            let sh = box_header_len(sub);
+            let p = &sub[sh..];
+            if &tk == b"tfhd" && p.len() >= 8 {
+                track_id = Some(read_u32_be(&p[4..8]));
+            } else if &tk == b"tfdt" && p.len() >= 8 {
+                let ver = p[0];
+                dt = if ver == 1 && p.len() >= 12 {
+                    Some(read_u64_be(&p[4..12]))
+                } else {
+                    Some(read_u32_be(&p[4..8]) as u64)
+                };
+            }
+        }
+        if let Some(tid) = track_id {
+            out.push((tid, dt));
+        }
+    }
+    Ok(out)
+}
+
+/// Validate an assembled fMP4 file before finalizing it to the user's download folder.
+/// Ensures aligned top-level boxes, exactly one `moov` placed before all `moof` fragments,
+/// valid `mvhd`/`trak` inside `moov`, paired `moof`+`mdat` fragments, and no `tfdt` timeline reset to 0.
+pub(super) fn validate_assembled_fmp4(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("无法打开待校验的视频文件: {}", e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("读取文件大小失败: {}", e))?
+        .len();
+    if file_len == 0 {
+        return Err("合并后的视频文件为空".to_string());
+    }
+    let top = scan_top_boxes(&mut file, file_len)?;
+
+    let mut moov_idx: Option<usize> = None;
+    let mut moov_count = 0usize;
+    let mut first_moof_idx: Option<usize> = None;
+    for (idx, b) in top.iter().enumerate() {
+        if &b.kind == b"moov" {
+            moov_count += 1;
+            if moov_idx.is_none() {
+                moov_idx = Some(idx);
+            }
+        } else if &b.kind == b"moof" && first_moof_idx.is_none() {
+            first_moof_idx = Some(idx);
+        }
+    }
+    if moov_count == 0 {
+        return Err("合并后的视频缺少初始化元数据（moov）".to_string());
+    }
+    if moov_count > 1 {
+        return Err("合并后的视频包含多个初始化段（moov），无法保证完整播放".to_string());
+    }
+    let moov_i = moov_idx.unwrap();
+    if let Some(moof_i) = first_moof_idx {
+        if moov_i > moof_i {
+            return Err("合并后的视频初始化段（moov）位置异常，无法保证完整播放".to_string());
+        }
+    }
+    let moov_bytes = read_box_bytes(&mut file, top[moov_i].offset, top[moov_i].size)?;
+    let moov_hlen = box_header_len(&moov_bytes);
+    let moov_children = parse_child_boxes(&moov_bytes[moov_hlen..])?;
+    if !moov_children.iter().any(|(k, _, _)| k == b"mvhd")
+        || !moov_children.iter().any(|(k, _, _)| k == b"trak")
+    {
+        return Err("合并后的视频 moov 缺少必要的 mvhd 或 trak 结构".to_string());
+    }
+
+    let mut moof_pairs = 0usize;
+    let mut last_dt_by_track: HashMap<u32, u64> = HashMap::new();
+    let mut i = 0usize;
+    while i < top.len() {
+        if &top[i].kind == b"moof" {
+            if i + 1 >= top.len() || &top[i + 1].kind != b"mdat" {
+                return Err("合并后的视频存在未配对的 moof 片段，无法保证完整播放".to_string());
+            }
+            let moof_bytes = read_box_bytes(&mut file, top[i].offset, top[i].size)?;
+            for (tid, dt_opt) in extract_moof_track_dts(&moof_bytes)? {
+                if let Some(cur_dt) = dt_opt {
+                    if let Some(&prev_dt) = last_dt_by_track.get(&tid) {
+                        if prev_dt > 0 && cur_dt == 0 {
+                            return Err(
+                                "合并后的视频时间轴发生重置，无法保证完整播放，请换一个视频来源。"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    last_dt_by_track.insert(tid, cur_dt);
+                }
+            }
+            moof_pairs += 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if moof_pairs == 0 {
+        return Err("合并后的视频未包含任何有效媒体片段（moof/mdat）".to_string());
+    }
+    Ok(())
 }
 
 fn copy_file_range<W: Write>(
@@ -546,22 +744,38 @@ pub fn mux_fmp4_av(video_path: &Path, audio_path: &Path, output_path: &Path) -> 
     Ok(())
 }
 
-/// Optional accelerator: if user already has `ffmpeg.exe` in PATH or beside `turbo-dl.exe`,
-/// use `-c copy -movflags +faststart` (zero console window); otherwise fall back cleanly to pure-Rust `mux_fmp4_av`.
-pub fn mux_av_to_mp4(video_path: &Path, audio_path: &Path, output_path: &Path) -> Result<&'static str, String> {
-    if let Some(ffmpeg_bin) = find_local_ffmpeg() {
-        let mut cmd = std::process::Command::new(&ffmpeg_bin);
-        cmd.args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-        ])
-        .arg(video_path)
-        .arg("-i")
-        .arg(audio_path)
-        .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(output_path);
+fn build_ffmpeg_mp4_mux_args(
+    video_path: &Path,
+    audio_path: &Path,
+    output_path: &Path,
+) -> Vec<OsString> {
+    vec![
+        OsString::from("-y"),
+        OsString::from("-loglevel"),
+        OsString::from("error"),
+        OsString::from("-i"),
+        video_path.as_os_str().to_os_string(),
+        OsString::from("-i"),
+        audio_path.as_os_str().to_os_string(),
+        OsString::from("-c"),
+        OsString::from("copy"),
+        OsString::from("-movflags"),
+        OsString::from("+faststart"),
+        OsString::from("-f"),
+        OsString::from("mp4"),
+        output_path.as_os_str().to_os_string(),
+    ]
+}
+
+fn mux_av_to_mp4_with_bin(
+    ffmpeg_bin: Option<&Path>,
+    video_path: &Path,
+    audio_path: &Path,
+    output_path: &Path,
+) -> Result<&'static str, String> {
+    if let Some(ffmpeg_bin) = ffmpeg_bin {
+        let mut cmd = std::process::Command::new(ffmpeg_bin);
+        cmd.args(build_ffmpeg_mp4_mux_args(video_path, audio_path, output_path));
 
         #[cfg(windows)]
         {
@@ -571,15 +785,25 @@ pub fn mux_av_to_mp4(video_path: &Path, audio_path: &Path, output_path: &Path) -
         }
 
         if let Ok(status) = cmd.status() {
-            if status.success() && output_path.is_file() {
+            let non_empty = std::fs::metadata(output_path)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if status.success() && non_empty {
                 return Ok("ffmpeg");
             }
         }
+        let _ = std::fs::remove_file(output_path);
     }
 
     // Zero-dependency pure Rust fMP4 dual-track muxer!
     mux_fmp4_av(video_path, audio_path, output_path)?;
     Ok("rust-fmp4")
+}
+
+/// Optional accelerator: if user already has `ffmpeg.exe` in PATH or beside `turbo-dl.exe`,
+/// use `-c copy -movflags +faststart -f mp4` (zero console window); otherwise fall back cleanly to pure-Rust `mux_fmp4_av`.
+pub fn mux_av_to_mp4(video_path: &Path, audio_path: &Path, output_path: &Path) -> Result<&'static str, String> {
+    mux_av_to_mp4_with_bin(find_local_ffmpeg().as_deref(), video_path, audio_path, output_path)
 }
 
 fn find_local_ffmpeg() -> Option<std::path::PathBuf> {
@@ -721,6 +945,106 @@ mod tests {
             let db = read_box_bytes(&mut f, mdats[i].offset, mdats[i].size).unwrap();
             assert_eq!(db[8], expected_markers[i]);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ffmpeg_mux_args_specify_mp4_for_tmp_output() {
+        let vp = Path::new("video.m4s");
+        let ap = Path::new("audio.m4s");
+        let out = Path::new("output.550e8400-e29b-41d4-a716-446655440000.tmp");
+        let args: Vec<String> = build_ffmpeg_mp4_mux_args(vp, ap, out)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let f_pos = args.iter().position(|a| a == "-f").expect("missing -f flag");
+        assert_eq!(args.get(f_pos + 1).map(String::as_str), Some("mp4"));
+        assert_eq!(args.last().map(String::as_str), Some("output.550e8400-e29b-41d4-a716-446655440000.tmp"));
+        assert!(f_pos + 1 < args.len() - 1, "-f mp4 must appear before output path");
+        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_mux_av_to_mp4_with_fake_ffmpeg_tmp_and_fallback() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_ffmux_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let vp = tmp.join("video.m4s");
+        let ap = tmp.join("audio.m4s");
+        let out_tmp = tmp.join(format!("output.{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&vp, make_synthetic_fmp4(1000, &[0, 2000], 0xAA)).unwrap();
+        fs::write(&ap, make_synthetic_fmp4(48000, &[0, 96000], 0xBB)).unwrap();
+
+        // Fake FFmpeg that strictly requires `-f mp4` before writing output.
+        let good_cmd = tmp.join("fake_ffmpeg_ok.cmd");
+        fs::write(
+            &good_cmd,
+            "@echo off\r\nsetlocal enabledelayedexpansion\r\nset \"FOUND=\"\r\nset \"LAST=\"\r\nset \"PREV=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"!PREV!\"==\"-f\" if \"%~1\"==\"mp4\" set \"FOUND=1\"\r\nset \"PREV=%~1\"\r\nset \"LAST=%~1\"\r\nshift\r\ngoto loop\r\n:done\r\nif not defined FOUND exit /b 1\r\necho FFMPEG_MP4_OK>\"!LAST!\"\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+
+        let eng = mux_av_to_mp4_with_bin(Some(&good_cmd), &vp, &ap, &out_tmp)
+            .expect("fake ffmpeg should accept -f mp4 with .tmp output");
+        assert_eq!(eng, "ffmpeg");
+        assert!(fs::read_to_string(&out_tmp).unwrap().contains("FFMPEG_MP4_OK"));
+
+        // Fake FFmpeg that creates a 0-byte .tmp and fails -> must fall back cleanly to rust-fmp4.
+        let bad_cmd = tmp.join("fake_ffmpeg_empty.cmd");
+        fs::write(
+            &bad_cmd,
+            "@echo off\r\nsetlocal enabledelayedexpansion\r\nset \"LAST=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nset \"LAST=%~1\"\r\nshift\r\ngoto loop\r\n:done\r\ntype nul >\"!LAST!\"\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        let _ = fs::remove_file(&out_tmp);
+        let eng2 = mux_av_to_mp4_with_bin(Some(&bad_cmd), &vp, &ap, &out_tmp)
+            .expect("should fall back to pure-Rust muxer");
+        assert_eq!(eng2, "rust-fmp4");
+        validate_assembled_fmp4(&out_tmp).expect("fallback output must be valid fMP4");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_validate_assembled_fmp4_rejects_dual_moov_and_tfdt_reset() {
+        let tmp = std::env::temp_dir().join(format!("turbo_dl_val_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let valid = make_synthetic_fmp4(1000, &[0, 2000], 0x11);
+        let valid_p = tmp.join("valid.mp4");
+        fs::write(&valid_p, &valid).unwrap();
+        validate_assembled_fmp4(&valid_p).expect("valid single-moov fMP4 should pass");
+
+        // Dual moov (concatenating two complete init+segment streams) must be rejected.
+        let mut dual = valid.clone();
+        dual.extend_from_slice(&make_synthetic_fmp4(1000, &[2000], 0x22));
+        let dual_p = tmp.join("dual.mp4");
+        fs::write(&dual_p, &dual).unwrap();
+        let err = validate_assembled_fmp4(&dual_p).unwrap_err();
+        assert!(err.contains("多个初始化段"), "unexpected err: {err}");
+
+        // tfdt reset to 0 after > 0 must be rejected.
+        let reset = make_synthetic_fmp4(1000, &[0, 2000, 0], 0x33);
+        let reset_p = tmp.join("reset.mp4");
+        fs::write(&reset_p, &reset).unwrap();
+        let err2 = validate_assembled_fmp4(&reset_p).unwrap_err();
+        assert!(err2.contains("时间轴"), "unexpected err: {err2}");
+
+        // Init-only validation
+        let mut init_only = make_synthetic_fmp4(1000, &[0], 0x44);
+        // Strip moof+mdat at end
+        let mut cur = 0usize;
+        while cur + 8 <= init_only.len() {
+            let sz = read_u32_be(&init_only[cur..cur + 4]) as usize;
+            if &init_only[cur + 4..cur + 8] == b"moof" {
+                init_only.truncate(cur);
+                break;
+            }
+            cur += sz;
+        }
+        validate_fmp4_init_bytes(&init_only).expect("valid init bytes should pass");
+        assert!(validate_fmp4_init_bytes(&dual).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
