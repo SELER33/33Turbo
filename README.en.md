@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.4 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **Latest Stable `v1.6.2 STB` is out**: strengthens resume URL-replacement integrity (strong ETag / `Last-Modified` validator enforcement + multi-point byte sampling), hardens complex HLS initialization segments (multi `#EXT-X-MAP`, `BYTERANGE`, `#EXT-X-DISCONTINUITY`) with fMP4 box verification, and fixes FFmpeg dual-track muxing compatibility on `.tmp` outputs with explicit `-f mp4`. No account required.
+> **v1.6.3 STB (stable)** saves directly to the local download folder by default. The extension waits for slow servers and confirms that queued jobs have been saved. You can leave files under 1 MB in the browser. Open a completed task’s folder to bring Explorer to the front and select the file.
 
 ## ✨ Preview
 
@@ -40,7 +40,7 @@ Single-file `33Turbo.exe` (~4.4 MB, zero runtime / zero FFmpeg dependencies, no 
 | **🎬 Deep Web Media & Muxer** | Combines network responses, player events, and embedded frames (putting **currently playing videos first**), plus on-demand **Deep Scan** and extensionless HLS/DASH support; shows thumbnails, duration, resolution, FPS, codecs & size, with filtering, sorting, **per-video quality overrides**, continuous multi-period DASH assembly, AES-128 decryption, and pure-Rust lossless MP4 muxing (no FFmpeg required) |
 | **♻️ Encrypted Resume & Refresh** | Persists resume data encrypted via **Windows DPAPI**, validates with `If-Range`, pauses safely on low disk space, and reuses verified media fragments across restarts ([Streaming Resume](STREAMING-RESUME.md)); one-click **Refresh URL** recovers expired pre-signed links |
 | **📋 Queue Ordering & Clean UI** | Popup adapts to the browser's light/dark theme; supports **Pause all / Start all**, **drag-to-reorder (`⠿`) or move-to-front** across paused and waiting tasks (persisted across restarts), batch/wildcard URL import (`part_[01-10].zip`), up to 8 backup mirrors + SHA-256 verification right in the popup, 6-second speed test, and one-click standard error code copy |
-| **🛡️ Zero-Shortcut Takeover** | Pre-click direct link interception, **probe-before-cancel** browser fallback, automatic `POST` pass-through, one-click per-site exclusion, and configurable **1 GB browser-handover / direct-write** cutoff |
+| **🛡️ Download takeover** | Direct links can be captured before navigation. The browser copy stays paused until the engine receives data or confirms a durable queue entry. Supports per-site exclusions, a small-file exception, manual browser retry and optional browser list synchronization. |
 | **🔄 Shared Engine & Signed Updates** | One per-user silent engine shared across browser windows and AI clients; checks GitHub Releases every 6h with **signature verification, idle install, automatic rollback**, and one-click connection repair |
 | **🤖 Optional AI Workbench MCP** | Built-in zero-dependency **`stdio` MCP Server** + `setup-ai` for **Antigravity / DeepSeek Harness / Codex CLI**; MCP is scoped to public URLs and isolates tasks created by the active connection ([AI Integrations](ai-integrations/README.md)) |
 
@@ -66,7 +66,9 @@ Download **`33Turbo.exe`** from [GitHub Releases](https://github.com/SELER33/33T
 
 ### 3. Start Downloading
 Click the **⚡ 33Turbo** toolbar icon and confirm the status shows **Running**:
-- Click download links to accelerate automatically (anti-bot rejections and `POST` forms hand back cleanly to the browser);
+- Browser-only URLs, form submissions and excluded sites stay in the browser. When the engine status cannot be confirmed, the original stays paused to prevent duplicate transfers.
+
+Upgrading resets browser list synchronization to off. Re-enable it in Settings if desired. The optional small-file rule applies to automatically captured site downloads with a known size below 1,048,576 bytes. Larger files, unknown sizes and tasks started explicitly inside the extension still prefer the engine.
 - Open the **Media** tab on video pages to pick per-video qualities, filter/sort, or click **Deep Scan** when a stream isn't listed yet;
 - The popup automatically hides the installer button once the host is detected or downloaded; open **Settings → Download latest engine** anytime if needed.
 

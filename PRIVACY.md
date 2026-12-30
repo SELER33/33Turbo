@@ -81,6 +81,12 @@ The popup reads the browser’s color preference locally. Copy error code writes
 
 With the engine online, opening the media tab requests playlists or manifests for visible HLS and DASH videos from their media servers. Existing referrer and cookie restrictions apply. Per-video choices last only for the current popup session.
 
+## v1.6.3 STB
+
+接管统计只在扩展本地按原因累计次数，不包含网址、文件名、请求头或登录信息。选择「用浏览器下载」会让浏览器使用原网址重新获取文件，浏览器可能保存下载记录。点击「文件夹」时，Windows 在本机定位对应的资源管理器窗口并短暂前置。
+
+Takeover counts are stored locally by category without URLs, filenames, request headers or credentials. Manual browser retry sends the original URL to the browser, which may retain download history. Opening a folder uses Windows locally to locate and briefly raise the matching Explorer window.
+
 ## v1.6.0
 
 「本页媒体」在浏览器允许访问的网页和嵌入页面中观察播放器和请求。可用时在本机从视频帧生成缩略图。页面来源、媒体地址及元数据可能包含临时参数，仅在本地会话使用。会话缓存不保存画面和请求头。可暂停本站嗅探并清空该页列表，暂停选择保存在扩展本地设置。

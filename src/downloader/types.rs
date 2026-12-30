@@ -152,6 +152,8 @@ pub struct SegmentView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
     #[serde(default)]
+    pub browser_retry_allowed: bool,
+    #[serde(default)]
     pub expected_sha256: Option<String>,
     #[serde(default)]
     pub retry_seconds: u64,
@@ -207,6 +209,9 @@ impl ProgressSnapshot {
             id,
             url: req.url.clone(),
             effective_url: req.url.clone(),
+            browser_retry_allowed: req.mcp_owner.is_none() && req.sha256.is_none()
+                && req.mirrors.is_empty() && !super::media::is_media(req)
+                && !req.extra_headers.keys().any(|h| h.eq_ignore_ascii_case("authorization")),
             expected_sha256: req.sha256.clone(),
             filename: initial_name,
             save_path: String::new(),

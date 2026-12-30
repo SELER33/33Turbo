@@ -55,7 +55,7 @@ let handoverPollTimer = null;
 let cachedSessionToken = "";
 let enginePort = 0;
 
-const SETTINGS_VERSION = 5;
+const SETTINGS_VERSION = 6;
 
 const DEFAULT_SETTINGS = {
   completion: true,
@@ -63,10 +63,12 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   autoStartOnDownload: true,
   preClickIntercept: true,
-  syncToBrowserDownloads: true,
+  syncToBrowserDownloads: false,
+  browserFallback: true,
+  smallFilesInBrowser: false,
   directWriteOver1GB: true,
   port: 17890,
-  interceptMode: "all", // "all" (大文件类型，默认) | "domains"
+  interceptMode: "all",
   domains: [
     "github.com",
     "githubusercontent.com",
@@ -76,7 +78,6 @@ const DEFAULT_SETTINGS = {
   ],
   blacklistDomains: [],
   excludeExtensions: [".torrent", ".html", ".htm", ".m3u8"],
-  minSizeBytes: 1024 * 1024, // 1 MiB (used in "all" mode)
   threads: 32
 };
 
@@ -620,13 +621,10 @@ function pruneRecentRequests(now = Date.now()) {
   }
 }
 
-function recordRequestMethod(url, method) {
+function recordRequestMethod(url, method, tabId) {
   if (!url || isLocalhostUrl(url)) return;
   const now = Date.now();
-  const prev = recentRequestMeta.get(url) || { method: "GET", extraHeaders: {}, referer: null, ts: now };
-  prev.method = (method || "GET").toUpperCase();
-  prev.ts = now;
-  recentRequestMeta.set(url, prev);
+  recentRequestMeta.set(url, {method:(method || "GET").toUpperCase(), tabId, extraHeaders:{}, referer:null, ts:now});
   if (recentRequestMeta.size > 320) pruneRecentRequests(now);
 }
 
@@ -653,14 +651,18 @@ function recordRequestHeaders(url, requestHeaders, tabId) {
 
 function getCapturedRequestContext(url, fallbackUrl, tabId) {
   const now = Date.now();
-  const hit = recentRequestMeta.get(url) || (fallbackUrl ? recentRequestMeta.get(fallbackUrl) : null);
-  if (!hit || now - hit.ts > 30_000 || (tabId!=null && hit.tabId!==tabId)) {
-    return { isPost: false, extraHeaders: {}, referer: null };
-  }
+  const fresh = key => {
+    const hit = recentRequestMeta.get(key);
+    return hit && now-hit.ts <= 30000 && (tabId==null || hit.tabId===tabId) ? hit : null;
+  };
+  const hit = fresh(url), original = fallbackUrl && fresh(fallbackUrl);
+  // Do not replay a form submission or borrow credentials from a redirect's origin.
   return {
-    isPost: hit.method && hit.method !== "GET" && hit.method !== "HEAD",
-    extraHeaders: hit.extraHeaders || {},
-    referer: hit.referer || null
+    isPost: [hit,original].some(r=>r && r.method !== "GET" && r.method !== "HEAD"),
+    extraHeaders: hit?.extraHeaders || {},
+    referer: hit?.referer || null,
+    size: hit?.size || 0,
+    attachment: !!hit?.attachment
   };
 }
 
@@ -818,7 +820,9 @@ async function isEngineOnline(port) {
 
 function callNativeHost(payload) {
   return new Promise((resolve, reject) => {
+    const timer = setTimeout(()=>reject(Error("连接本机下载服务超时")),12000);
     chrome.runtime.sendNativeMessage(NATIVE_HOST, payload, (response) => {
+      clearTimeout(timer);
       if (chrome.runtime.lastError) {
         reject(new Error(chrome.runtime.lastError.message));
         return;
@@ -917,7 +921,7 @@ async function dispatchToEngine({
   handoverMaxBytes
 }) {
   const cookie = await buildCookieHeader(url);
-  const res = await authFetch(port, "/api/tasks", {
+  const res = await submitTask(port, "/api/tasks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -940,41 +944,162 @@ async function dispatchToEngine({
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `HTTP ${res.status}`);
   }
-  const task = await res.json();
+  const task = await res.json().catch(uncertainSubmission);
   task.reused = res.status === 200;
   startHandoverWatcher(port);
   return task;
 }
 
-// Wait briefly (<= 1.8s) to verify the engine's first packet succeeds before cancelling Chrome's download.
-// If the site rejects the engine (e.g. WAF 403 / one-time token 410), returns "failed" so we can seamlessly resume Chrome!
-async function verifyEngineTakeover(port, taskId, timeoutMs = 1800, initialBytes = 0) {
-  const deadline = Date.now() + timeoutMs;
+// Store only aggregate reason counts. Never persist request URLs, names or headers here.
+let statsWrite = Promise.resolve();
+function countTakeover(reason) {
+  if (!chrome.storage?.local?.set) return;
+  statsWrite = statsWrite.then(async () => {
+    const {takeoverCounts = {}} = await chrome.storage.local.get("takeoverCounts");
+    takeoverCounts[reason] = (Number(takeoverCounts[reason]) || 0) + 1;
+    await chrome.storage.local.set({takeoverCounts});
+  }).catch(()=>{});
+}
+
+function uncertainSubmission() {
+  throw Object.assign(Error("暂时无法确认任务状态，请先查看任务列表。"),{uncertain:true});
+}
+async function submitTask(port,route,opts) {
+  const timeout = route.endsWith("/replace-url") ? 90000 : 15000;
+  return authFetch(port,route,{...opts,signal:globalThis.AbortSignal?.timeout(timeout)}).catch(uncertainSubmission);
+}
+const delayProbe = ms => new Promise(resolve=>setTimeout(resolve,ms));
+async function readyForDownload(settings) {
+  const port = settings.port;
+  if (await isEngineOnline(port)) return true;
+  if (!settings.autoStartOnDownload) return false;
+  if (await ensureEngineRunning(port).catch(()=>false)) return true;
+  for (const ms of [250,600,1100]) {
+    await delayProbe(ms);
+    if (await isEngineOnline(port)) return true;
+  }
+  return false;
+}
+
+// Keep the original paused while first-byte, protocol and server retries are in flight.
+// Only a verified queue write can substitute for received payload bytes.
+async function verifyEngineTakeover(port, taskId, timeoutMs = 10000, initialBytes = 0) {
+  const path = "/api/tasks/"+encodeURIComponent(taskId);
+  const start = Date.now();
+  let deadline = start + timeoutMs, failures = 0, polls = 0;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 120));
+    await delayProbe(++polls <= 4 ? 120 : 400);
     try {
-      const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}`, { signal: globalThis.AbortSignal?.timeout(Math.max(1, deadline - Date.now())) });
-      if (!res.ok) return "failed";
+      const res = await authFetch(port,path,{signal:globalThis.AbortSignal?.timeout(2400)});
+      if (!res.ok) throw Error("status unavailable");
       const t = await res.json();
-      if (t.status === "queued") return "waiting";
-      if (t.status === "failed" || t.status === "cancelled" || t.status === "paused") return "failed";
-      if (
-        t.downloaded > initialBytes ||
-        t.status === "finished" ||
-        t.status === "handover"
-      ) {
-        return "ok";
+      if (t.status === "finished" || t.status === "handover") return "ok";
+      if (t.status === "paused" || t.status === "cancelled") return "stopped";
+      if (t.status === "failed") return t.resumable || t.downloaded>initialBytes ? "partial" : "failed";
+      if (t.downloaded > initialBytes) return "ok";
+      if (t.status === "queued" || t.retry_seconds > 0) {
+        const saved = await authFetch(port,path+"/confirm-queue",{method:"POST",signal:globalThis.AbortSignal?.timeout(2500)});
+        if (saved.ok && (await saved.json()).saved === true) return "saved";
+        deadline = Math.max(deadline,start+25000);
       }
+      failures = 0;
     } catch {
-      return "failed";
+      if (++failures >= 4) return "unknown";
     }
   }
   return "timeout";
 }
 
+function accepted(verdict) { return verdict==="ok" || verdict==="saved"; }
+
+// A first byte may arrive between the last poll and the timeout. Pause first
+// and wait for the final byte count before removing any unconfirmed new job.
+async function settleTimeout(port,id) {
+  const path = "/api/tasks/"+encodeURIComponent(id);
+  const request = (suffix="",method="GET") => authFetch(port,path+suffix,{
+    method, signal:globalThis.AbortSignal?.timeout(2000)
+  });
+  try {
+    const stopped = await request("/pause","POST");
+    for(let n=0;n<10;n++){
+      await delayProbe(180);
+      const res = await request();
+      if(!res.ok) return "unknown";
+      const t = await res.json();
+      if(t.status==="finished" || t.status==="handover") return "ok";
+      if(t.status==="failed") return t.downloaded || t.resumable ? "partial" : "timeout";
+      if(t.status==="paused" && stopped.ok){
+        if(!t.downloaded && !t.resumable) return "timeout";
+        if(t.downloaded>0 && (await request("/resume","POST")).ok) return "ok";
+        return "partial";
+      }
+    }
+  } catch {}
+  return "unknown";
+}
+
+function rememberNative(url) {
+  if (nativeFallback.size >= 100) nativeFallback.delete(nativeFallback.keys().next().value);
+  nativeFallback.set(url,Date.now()+30000);
+}
+
+async function handleDirectClick(msg, sender, settings) {
+  const url = typeof msg.url==="string" ? msg.url.trim() : "";
+  const tabId=sender?.tab?.id;
+  const pass = {ok:true,handled:false};
+  if (!Number.isInteger(tabId) || tabId<0 || !/^https?:\/\//i.test(url) || !settings.enabled ||
+      !settings.preClickIntercept || settings.smallFilesInBrowser || isLocalhostUrl(url) ||
+      isBlacklisted(url,sender.url,settings.blacklistDomains) ||
+      isExcludedExtension(url,msg.filename,settings.excludeExtensions) ||
+      (settings.interceptMode==="domains" && !matchesDomain(url,settings.domains))) return pass;
+  // URL replacement must see the actual redirected response, never create a new job here.
+  if (await getPendingUrlRefresh()) return pass;
+  const ctx = getCapturedRequestContext(url,null,tabId);
+  if (ctx.isPost) return pass;
+  const keep = {ok:true,handled:true};
+  const fallback = reason => {
+    countTakeover(reason);
+    if (!settings.browserFallback) {
+      notify("下载还没开始","请检查下载服务，或在扩展设置中允许浏览器继续下载。");
+      return keep;
+    }
+    rememberNative(url);
+    return pass;
+  };
+  if (!await readyForDownload(settings)) return fallback("offline");
+  let task;
+  try {
+    task = await dispatchToEngine({
+      url, originalUrl:url, filename:msg.filename || null, referer:sender.url || null,
+      extraHeaders:ctx.extraHeaders, threads:settings.threads,port:settings.port,
+      browserHandover:settings.syncToBrowserDownloads===true,
+      handoverMaxBytes:settings.directWriteOver1GB!==false ? ONE_GIB : 0
+    });
+  } catch (err) {
+    if (err.uncertain) {
+      notify("正在确认下载","请先查看扩展任务列表，避免重复下载。");
+      countTakeover("unknown");return keep;
+    }
+    return fallback("rejected");
+  }
+  let verdict = await verifyEngineTakeover(settings.port,task.id);
+  if (verdict==="timeout" && !task.reused && settings.browserFallback) verdict=await settleTimeout(settings.port,task.id);
+  if (accepted(verdict) || task.reused || verdict==="stopped") {
+    countTakeover(task.reused?"reused":verdict);
+    if (verdict!=="stopped") notify(task.reused?"已在任务列表中":"33Turbo 已接管下载",task.filename || "请在扩展中查看进度。");
+    return {...keep,taskId:task.id};
+  }
+  if (!settings.browserFallback || verdict==="unknown" || verdict==="partial" || !await removeProbe(settings.port,task.id)) {
+    countTakeover(verdict);
+    notify("请查看扩展里的任务","下载未确认，已保留任务。请在扩展中查看进度或重试。");
+    return keep;
+  }
+  return fallback(verdict);
+}
+
 async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, extraHeaders, port }) {
   const cookie = await buildCookieHeader(url);
-  const res = await authFetch(port, `/api/tasks/${encodeURIComponent(taskId)}/replace-url`, {
+  const res = await submitTask(port, `/api/tasks/${encodeURIComponent(taskId)}/replace-url`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -990,7 +1115,7 @@ async function replaceTaskUrlInEngine({ taskId, url, originalUrl, referer, extra
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `HTTP ${res.status}`);
   }
-  const task = await res.json();
+  const task = await res.json().catch(uncertainSubmission);
   startHandoverWatcher(port);
   return task;
 }
@@ -1150,7 +1275,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         if (details.type === "main_frame" && details.tabId >= 0) {
           siteChanged(details.tabId,details.url,true);
         }
-        recordRequestMethod(details.url, details.method);
+        recordRequestMethod(details.url, details.method, details.tabId);
       },
       { urls: ["http://*/*", "https://*/*"] }
     );
@@ -1173,7 +1298,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     }
     chrome.webRequest.onHeadersReceived.addListener(
       (details) => {
-        if (details.tabId < 0 || !details.responseHeaders) return;
+        if (!details.responseHeaders) return;
         let ct = "";
         let cl = 0;
         let crTotal = 0;
@@ -1186,6 +1311,12 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         }
         if (details.method !== "GET" || (details.statusCode>=300 && details.statusCode<400 && details.statusCode!==304)) return;
         const disposition = details.responseHeaders.find(h=>h.name?.toLowerCase()==="content-disposition")?.value;
+        const request = recentRequestMeta.get(details.url);
+        if (request && request.tabId === details.tabId && [200,206].includes(details.statusCode)) {
+          request.size = crTotal || (details.statusCode === 200 ? cl : 0);
+          request.attachment = /^\s*attachment\b/i.test(disposition || "");
+        }
+        if (details.tabId < 0) return;
         const id = details.tabId;
         const meta = {frame:details.frameId,type:details.type,status:details.statusCode,
           page:details.initiator,disposition,get:true,time:Date.now()};
@@ -1242,7 +1373,9 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         interceptMode: (cur.settingsVersion || 0) < 2 ? "all" : (cur.interceptMode || "all"),
         autoStartOnDownload: cur.autoStartOnDownload !== false,
         preClickIntercept: cur.preClickIntercept !== false,
-        syncToBrowserDownloads: cur.syncToBrowserDownloads !== false,
+        syncToBrowserDownloads: false,
+        browserFallback: cur.browserFallback !== false,
+        smallFilesInBrowser: cur.smallFilesInBrowser === true,
         directWriteOver1GB: cur.directWriteOver1GB !== false,
         blacklistDomains: Array.isArray(cur.blacklistDomains) ? cur.blacklistDomains : [],
         excludeExtensions: Array.isArray(cur.excludeExtensions)
@@ -1421,61 +1554,16 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         );
         sendResponse({ ok: true, task });
       } else if (msg.type === "PRE_INTERCEPT_CLICK") {
-        // Zero-consumption pre-click takeover from content.js for static direct file links
-        const url = typeof msg.url === "string" ? msg.url.trim() : "";
-        const validSenderTab = !!(sender && sender.tab && typeof sender.tab.id === "number" && sender.tab.id >= 0);
-        const validScheme = url.startsWith("http://") || url.startsWith("https://");
-        if (
-          !validSenderTab ||
-          !validScheme ||
-          !settings.enabled ||
-          settings.preClickIntercept === false ||
-          isLocalhostUrl(url) ||
-          isBlacklisted(url, msg.referer, settings.blacklistDomains) ||
-          isExcludedExtension(url, msg.filename, settings.excludeExtensions)
-        ) {
-          sendResponse({ ok: true, handled: false });
-          return;
-        }
-        let online = await isEngineOnline(port);
-        if (!online && settings.autoStartOnDownload) {
-          online = await ensureEngineRunning(port).catch(() => false);
-        }
-        if (!online) {
-          sendResponse({ ok: true, handled: false });
-          return;
-        }
-        try {
-          const useHandover = settings.syncToBrowserDownloads !== false;
-          const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
-          const task = await dispatchToEngine({
-            url,
-            originalUrl: url,
-            filename: msg.filename || null,
-            referer: msg.referer || null,
-            extraHeaders: {},
-            threads: settings.threads,
-            port,
-            browserHandover: useHandover,
-            handoverMaxBytes: maxBytes
-          });
-          const verdict = await verifyEngineTakeover(port, task.id, 1800);
-          if (verdict !== "ok") {
-            if (!task.reused && !await removeProbe(port, task.id)) {
-              const outcome=await verifyEngineTakeover(port,task.id,1500);
-              if(outcome==="ok"||outcome==="waiting"){sendResponse({ok:true,handled:true,taskId:task.id});return;}
-              nativeFallback.set(url,Date.now()+5000);
-              sendResponse({ok:true,handled:false});return;
-            }
-            nativeFallback.set(url, Date.now() + 5000);
-            sendResponse({ ok: true, handled: false });
-            return;
-          }
-          notify("33Turbo 已直连接管高速下载", `${task.filename}（零二次消耗）`);
-          sendResponse({ ok: true, handled: true, taskId: task.id });
-        } catch {
-          sendResponse({ ok: true, handled: false });
-        }
+        sendResponse(await handleDirectClick(msg, _sender, settings));
+      } else if (msg.type==="BROWSER_RETRY") {
+        if (_sender.url!==chrome.runtime.getURL("popup.html")) throw Error("请从扩展面板重试");
+        const res = await authFetch(settings.port,"/api/tasks/"+encodeURIComponent(msg.taskId)+"/browser-retry",{method:"POST"});
+        if (!res.ok) throw Error("此任务需要本机下载，请点重试或回到原网页。");
+        const {url} = await res.json();
+        if (!/^https?:\/\//i.test(url) || isLocalhostUrl(url)) throw Error("请回到原网页重新下载。");
+        await chrome.downloads.download({url,conflictAction:"uniquify",saveAs:false});
+        countTakeover("manual");
+        sendResponse({ok:true});
       } else {
         sendResponse({ ok: false, error: "未知消息类型" });
       }
@@ -1533,132 +1621,80 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
     const settings = await getSettings();
     const reqCtx = getCapturedRequestContext(targetUrl, item.url);
 
-    // Priority 0: Check if user clicked「🔄 换链续传」and we are waiting to capture a fresh signed URL!
-    const pendingRefresh = await getPendingUrlRefresh();
+    const pending = await getPendingUrlRefresh();
     const source = item.referrer || reqCtx.referer;
-    if (pendingRefresh && !reqCtx.isPost && (!pendingRefresh.origin ||
-        (source && URL.canParse(source) && pendingRefresh.origin === new URL(source).origin))) {
-      handledDownloadIds.add(item.id);
-      await chrome.storage.local.remove("pendingUrlRefresh");
-      try {
-        const online = await ensureEngineRunning(pendingRefresh.port || settings.port);
-        if (!online) throw new Error("本地下载引擎未就绪");
-        const resumed = await replaceTaskUrlInEngine({
-          taskId: pendingRefresh.taskId,
-          url: targetUrl,
-          originalUrl: item.url || null,
-          referer: item.referrer || reqCtx.referer || null,
-          extraHeaders: reqCtx.extraHeaders,
-          port: pendingRefresh.port || settings.port
-        });
-        const refreshPort = pendingRefresh.port || settings.port;
-        const verdict = await verifyEngineTakeover(refreshPort, resumed.id, 1800, resumed.downloaded || 0);
-        if (verdict !== "ok") {
-          await authFetch(refreshPort, "/api/tasks/" + encodeURIComponent(resumed.id) + "/pause", { method: "POST" });
-          notify("换链未确认", "浏览器继续下载，原任务保留。");
-          return;
-        }
-        await chrome.downloads.cancel(item.id);
-        await chrome.downloads.erase({ id: item.id }).catch(() => {});
-        notify(
-          "33Turbo 换链续传已启动",
-          `已捕获新链接，正在接着原断点继续下载「${resumed.filename}」！`
-        );
-        return;
-      } catch (err) {
-        notify("33Turbo 换链续传失败", String(err.message || err));
-        return;
-      }
+    const refresh = pending && (!pending.origin || (source && URL.canParse(source) && pending.origin===new URL(source).origin));
+    if (!settings.enabled && !refresh) return;
+    if (reqCtx.isPost || (item.canResume===false && item.bytesReceived>0)) {
+      countTakeover("protected");return;
     }
-
-    if (!settings.enabled) return;
-
-    // Respect site blacklist, excluded file extensions, and POST-form downloads seamlessly
-    if (isBlacklisted(targetUrl, item.referrer || reqCtx.referer, settings.blacklistDomains)) {
-      return;
+    if (isBlacklisted(targetUrl,source,settings.blacklistDomains) ||
+        isExcludedExtension(targetUrl,extractBaseName(item.filename),settings.excludeExtensions) ||
+        (!refresh && settings.interceptMode==="domains" && !matchesDomain(targetUrl,settings.domains))) {
+      countTakeover("excluded");return;
     }
-    if (isExcludedExtension(targetUrl, extractBaseName(item.filename), settings.excludeExtensions)) {
-      return;
+    const size = [item.totalBytes,item.fileSize,reqCtx.size].find(v=>v>0);
+    if (!refresh && settings.smallFilesInBrowser && size && size<1024*1024) {
+      countTakeover("small");return;
     }
-    if (reqCtx.isPost || (item.canResume === false && item.bytesReceived > 0)) {
-      // POST form downloads cannot be replayed safely as GET; let Chrome finish natively without error.
-      return;
-    }
-
-    // 探测到任何新下载时，直接自动静默启动下载引擎
-    let online = await isEngineOnline(settings.port);
-    if (!online && settings.autoStartOnDownload) {
-      try {
-        online = await ensureEngineRunning(settings.port);
-      } catch (err) {
-        console.warn("[33Turbo] 自动拉起引擎失败，回退浏览器下载:");
-        return;
-      }
-    }
-
-    const shouldTakeOver =
-      settings.interceptMode === "all"
-        ? item.fileSize <= 0 || item.fileSize >= settings.minSizeBytes
-        : matchesDomain(targetUrl, settings.domains);
-
-    if (!shouldTakeOver) return;
-
     handledDownloadIds.add(item.id);
-    if (handledDownloadIds.size > 500) {
-      const oldest = handledDownloadIds.values().next().value;
-      handledDownloadIds.delete(oldest);
-    }
-
-    if (!online) return;
-
-    // Probe-before-cancel: pause Chrome's download first, let TurboDL verify first packet,
-    // and seamlessly resume Chrome if the server rejects TurboDL (anti-bot 403 / one-time token 410).
-    try { await chrome.downloads.pause(item.id); } catch { return; }
-
+    if (handledDownloadIds.size>500) handledDownloadIds.delete(handledDownloadIds.values().next().value);
+    // Pause before native-host startup and URL validation. Keep the original for rollback.
+    try { await chrome.downloads.pause(item.id); } catch { countTakeover("unpausable");return; }
+    const port = refresh ? pending.port || settings.port : settings.port;
+    const fallback = async reason => {
+      countTakeover(reason);
+      if (settings.browserFallback) return resumeOriginal(item.id);
+      notify("已保留浏览器中的任务","请在扩展查看下载进度，或到浏览器下载列表点继续。");
+    };
+    let task;
     try {
-      const useHandover = settings.syncToBrowserDownloads !== false;
-      const maxBytes = settings.directWriteOver1GB !== false ? ONE_GIB : 0;
-      const task = await dispatchToEngine({
-        url: targetUrl,
-        originalUrl: item.url || null,
-        filename: extractBaseName(item.filename),
-        referer: item.referrer || reqCtx.referer || null,
-        extraHeaders: reqCtx.extraHeaders,
-        threads: settings.threads,
-        port: settings.port,
-        browserHandover: useHandover,
-        handoverMaxBytes: maxBytes
-      });
-
-      const verdict = await verifyEngineTakeover(settings.port, task.id, 1800);
-      if (verdict !== "ok") {
-        if (!task.reused && !await removeProbe(settings.port, task.id)) {
-          await recoverProbe(settings.port,task.id,item.id); return;
-        }
-        await resumeOriginal(item.id);
+      if (!await readyForDownload({...settings,port})) return fallback("offline");
+      const params = {url:targetUrl,originalUrl:item.url || null,referer:source || null,
+        extraHeaders:reqCtx.extraHeaders,port};
+      if (refresh) {
+        await chrome.storage.local.remove("pendingUrlRefresh");
+        task=await replaceTaskUrlInEngine({...params,taskId:pending.taskId});
+      } else {
+        task=await dispatchToEngine({...params,
+          filename:extractBaseName(item.filename),threads:settings.threads,
+          browserHandover:settings.syncToBrowserDownloads===true,
+          handoverMaxBytes:settings.directWriteOver1GB!==false?ONE_GIB:0
+        });
+      }
+    } catch(err) {
+      if (err.uncertain) {
+        countTakeover("unknown");
+        notify("下载状态暂时无法确认","已暂停浏览器任务，请先查看扩展中的进度。");
         return;
       }
-
-      try {
-        await chrome.downloads.cancel(item.id);
-      } catch {
-        if (!task.reused && !await removeProbe(settings.port, task.id)) {
-          await recoverProbe(settings.port,task.id,item.id); return;
-        }
-        await resumeOriginal(item.id);
-        return;
-      }
-      await chrome.downloads.erase({ id: item.id }).catch(() => {});
-      const hint = !useHandover
-        ? "完成后直接落盘到下载目录"
-        : maxBytes > 0
-          ? "≤1GB 同步浏览器列表，>1GB 直接落盘"
-          : "完成后同步到浏览器下载列表";
-      notify("33Turbo 已接管高速下载", `${task.filename}（${hint}）`);
-    } catch (err) {
-      console.warn("[33Turbo] 接管失败，自动恢复浏览器下载:");
-      await resumeOriginal(item.id);
+      return fallback(refresh?"refresh":"rejected");
     }
+    let verdict=await verifyEngineTakeover(port,task.id,refresh?25000:10000,refresh?task.downloaded||0:0);
+    if (verdict==="timeout" && !refresh && !task.reused && settings.browserFallback) verdict=await settleTimeout(port,task.id);
+    if (accepted(verdict)) {
+      try { await chrome.downloads.cancel(item.id); }
+      catch {
+        countTakeover("cancel");
+        notify("已由本机处理","请不要重复启动浏览器中的任务。");return;
+      }
+      await chrome.downloads.erase({id:item.id}).catch(()=>{});
+      countTakeover(task.reused?"reused":verdict);
+      if (reqCtx.attachment) countTakeover("attachment");
+      notify(refresh?"已继续原来的下载":task.reused?"已有相同的下载":verdict==="saved"?"已加入本机队列":"33Turbo 已接管下载",
+        task.filename || "请在扩展中查看进度。");
+      return;
+    }
+    if (verdict==="unknown" || verdict==="stopped" || verdict==="partial" || task.reused || !settings.browserFallback) {
+      countTakeover(task.reused?"reused":verdict);
+      notify("浏览器任务已暂停","请先查看扩展中的下载进度，避免重复下载。");return;
+    }
+    if (refresh) {
+      countTakeover("refresh");
+      return recoverProbe(port,task.id,item.id);
+    }
+    if (!await removeProbe(port,task.id)) return recoverProbe(port,task.id,item.id);
+    return fallback(verdict);
   });
 }
 

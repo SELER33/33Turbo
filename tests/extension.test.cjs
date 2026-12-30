@@ -69,12 +69,12 @@ test('POST, installer, local, paused and stale downloads stay in Chrome', async(
 test('A confirmed takeover cancels Chrome once, after the probe',async()=>{
   const w=worker({downloaded:1});
   await w.run(); await w.run();
-  assert.deepEqual(w.log,['online','pause','dispatch','probe','cancel','erase']);
+  assert.deepEqual(w.log,['pause','online','dispatch','probe','cancel','erase']);
 });
 test('A failed probe deletes the engine task and resumes Chrome',async()=>{
   const w=worker({status:'failed'});
   await w.run();
-  assert.deepEqual(w.log,['online','pause','dispatch','probe','DELETE','resume']);
+  assert.deepEqual(w.log,['pause','online','dispatch','probe','DELETE','resume']);
 });
 
 function popup(fail) {
@@ -118,27 +118,125 @@ test('Content script ignores untrusted clicks and falls back on failed handoff',
 
 test('An unconfirmed probe must never erase the native download',async()=>{
  const w=worker({status:'running',total_size:4096,downloaded:0});
+ let paused=false;
+ w.ctx.authFetch=async(_p,route)=>{
+  if(route.endsWith('/pause'))paused=true;
+  return {ok:true,json:async()=>({status:paused?'paused':'running',downloaded:0})};
+ };
+ let tick=0;w.ctx.Date={now:()=>tick+=500,parse:Date.parse};
+ w.ctx.setTimeout=fn=>fn();
  await w.run();
  assert.equal(w.log.at(-1),'resume');
  assert.ok(!w.log.includes('cancel')&&!w.log.includes('erase'));
 });
 
-test('Queued work never cancels Chrome or deletes a reused engine task', async () => {
-  const first = worker({status:'queued', downloaded:0});
-  await first.run();
-  assert.deepEqual(first.log, ['online','pause','dispatch','probe','DELETE','resume']);
-  const reused = worker({status:'queued'});
-  reused.ctx.dispatchToEngine = async () => ({id:'prior', reused:true});
-  await reused.run();
-  assert.deepEqual(reused.log, ['online','pause','probe','resume']);
+test('Late bytes at timeout preserve the engine job and never start a second download',async()=>{
+ const w=worker({});w.ctx.setTimeout=fn=>fn();
+ w.ctx.verifyEngineTakeover=async()=>'timeout';
+ w.ctx.authFetch=async(_p,route,opts)=>{
+  w.log.push(route);assert.notEqual(opts.method,'DELETE');
+  return {ok:true,json:async()=>({status:'paused',downloaded:1024,resumable:true})};
+ };
+ await w.run();
+ assert.deepEqual(w.log.slice(-3),['/api/tasks/t/resume','cancel','erase']);
+ assert.ok(!w.log.includes('resume'));
 });
 
-test('Cancellation failure retains the browser record', async () => {
+test('Queued and rate-limited work needs a durable acknowledgement, including reused tasks',async()=>{
+ for(const state of [{status:'queued'},{status:'running',retry_seconds:5}]){
+  for(const reused of [true,false]){
+   const w=worker(state);
+   w.ctx.dispatchToEngine=async()=>({id:'prior',reused});
+   w.ctx.authFetch=async(_p,route,opts)=>{
+    w.log.push(route);
+    if(opts?.method==='POST')assert.equal(route,'/api/tasks/prior/confirm-queue');
+    return {ok:true,json:async()=>route.endsWith('/confirm-queue')?{saved:true}:state};
+   };
+   await w.run();
+   assert.deepEqual(w.log,['pause','online','/api/tasks/prior','/api/tasks/prior/confirm-queue','cancel','erase']);
+  }
+ }
+});
+test('Unconfirmed queue persistence never cancels the original or deletes a reused task',async()=>{
+ const w=worker({status:'queued'});
+ let tick=0;w.ctx.Date={now:()=>tick+=1000};w.ctx.setTimeout=fn=>fn();
+ w.ctx.dispatchToEngine=async()=>({id:'prior',reused:true});
+ await w.run();
+ assert.ok(w.log.includes('POST'));
+ assert.ok(!w.log.some(v=>['cancel','resume','DELETE','erase'].includes(v)));
+});
+test('First bytes after 2.5s and intermittent poll failures stay in the engine',async()=>{
+ const w=worker({});let tick=0,attempts=0;
+ w.ctx.Date={now:()=>tick};w.ctx.setTimeout=(fn,ms)=>{tick+=ms;fn()};
+ w.ctx.authFetch=async()=>{
+  if(++attempts<=2)throw Error('unavailable');
+  return {ok:true,json:async()=>({status:'running',downloaded:tick>=2500?100:0})};
+ };
+ await w.run();assert.ok(tick>=2500);assert.deepEqual(w.log.slice(-2),['cancel','erase']);
+});
+test('A trusted static link is dispatched before the browser with the actual sender',async()=>{
+ const w=worker({downloaded:1});
+ let params;w.ctx.dispatchToEngine=async p=>{params=p;return {id:'t'}};
+ const reply=await new Promise(resolve=>w.ctx.chrome.runtime.onMessage.fire(
+  {type:'PRE_INTERCEPT_CLICK',url},{tab:{id:3},url:'https://example.org/'},resolve));
+ assert.equal(reply.handled,true);
+ assert.equal(params.browserHandover,false);assert.equal(params.referer,'https://example.org/');
+});
+test('Small file exception honors the strict 1 MiB boundary and unknown sizes',async()=>{
+ for(const [size,enabled,take] of [[1023,true,false],[1048575,true,false],[1048576,true,true],[-1,true,true],[10,false,true]]){
+  const w=worker({downloaded:1});
+  w.ctx.chrome.storage.local.get=async()=>({smallFilesInBrowser:enabled});
+  await w.run({fileSize:-1,totalBytes:size,url:'https://example.org/download?id=3'});
+  assert.equal(w.log.includes('dispatch'),take);
+ }
+});
+test('The pre-click option defers to the actual browser response for size and URL refresh',async()=>{
+ for(const small of [true,false]){
+  const w=worker({downloaded:1});
+  w.ctx.chrome.storage.local.get=async()=>({smallFilesInBrowser:small,pendingUrlRefresh:small?null:{expiresAt:Date.now()+10000}});
+  const response=await new Promise(resolve=>w.ctx.chrome.runtime.onMessage.fire(
+    {type:'PRE_INTERCEPT_CLICK',url},{tab:{id:1},url:'https://example.org/'},resolve));
+  assert.equal(response.handled,false);assert.deepEqual(w.log,[]);
+ }
+});
+test('Cold start pauses first, transient offline health and status recover without native fallback',async()=>{
+ const w=worker({downloaded:1});let count=0;
+ w.ctx.setTimeout=fn=>fn();
+ w.ctx.isEngineOnline=async()=>++count===3;
+ w.ctx.ensureEngineRunning=async()=>{w.log.push('starting');return false};
+ await w.run();
+ assert.deepEqual(w.log,['pause','starting','dispatch','probe','cancel','erase']);
+});
+test('A signed replacement waits for new bytes, not the previous progress',async()=>{
+ const w=worker({});let tick=0;
+ w.ctx.Date={now:()=>tick};w.ctx.setTimeout=(fn,ms)=>{tick+=ms;fn()};
+ w.ctx.authFetch=async()=>({ok:true,json:async()=>({status:'running',downloaded:tick<12000?512:513})});
+ assert.equal(await w.ctx.verifyEngineTakeover(1,'t',25000,512),'ok');assert.ok(tick>=12000);
+});
+test('A POST redirect stays native and cross-origin credentials are not reused',async()=>{
+ const w=worker({downloaded:1}),target='https://other.example.org/object';
+ w.ctx.recordRequestMethod(url,'POST',3);
+ w.ctx.recordRequestHeaders(url,[{name:'Authorization',value:'private'}],3);
+ w.ctx.recordRequestMethod(target,'GET',3);
+ await w.run({finalUrl:target});assert.deepEqual(w.log,[]);
+ assert.deepEqual(Object.keys(w.ctx.getCapturedRequestContext(target,url).extraHeaders),[]);
+});
+test('Disabled fallback, interrupted status checks and partial downloads never start a second copy',async()=>{
+ for(const mode of ['disabled','poll','partial','stopped']){
+  const w=worker({status:mode==='stopped'?'paused':'failed',resumable:mode==='partial'});
+  if(mode==='poll')w.ctx.authFetch=async()=>{throw Error('offline')};
+  if(mode==='disabled')w.ctx.chrome.storage.local.get=async()=>({browserFallback:false});
+  await w.run();
+  assert.ok(!w.log.some(x=>['resume','DELETE','erase'].includes(x)));
+ }
+});
+
+test('Cancellation failure retains the paused record without restarting a second transfer', async () => {
   const w = worker({downloaded:1});
   w.ctx.chrome.downloads.cancel = async () => { throw Error('refused'); };
   await w.run();
-  assert.deepEqual(w.log.slice(-2), ['DELETE','resume']);
-  assert.ok(!w.log.includes('erase'));
+  assert.ok(w.log.includes('probe'));
+  assert.ok(!w.log.some(op=>['DELETE','resume','erase'].includes(op)));
 });
 
 test('A restarted worker acknowledges a completed browser delivery without re-downloading', async () => {

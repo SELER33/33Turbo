@@ -14,6 +14,7 @@
   let cfg = {
     enabled: true,
     preClickIntercept: true,
+    smallFilesInBrowser: false,
     interceptMode: "all",
     domains: [],
     blacklistDomains: [],
@@ -107,7 +108,8 @@
     (e) => {
       // Security: ignore synthetic script-dispatched clicks (e.g. malicious page calling a.click())
       if (!e.isTrusted) return;
-      if (!cfg.enabled || !cfg.preClickIntercept) return;
+      // Let the original request reveal its size without a second GET or HEAD.
+      if (!cfg.enabled || !cfg.preClickIntercept || cfg.smallFilesInBrowser) return;
       if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) {
         return;
       }

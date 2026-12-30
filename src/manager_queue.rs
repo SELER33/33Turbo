@@ -19,6 +19,21 @@ struct Row {
 }
 
 impl DownloadManager {
+    // A browser may discard its paused copy only after a durable queue write.
+    pub(crate) fn confirm_queue(&self, id: &str) -> bool {
+        let waiting = || {
+            let tasks = lock_or_recover(&self.tasks);
+            tasks.get(id).is_some_and(|e| {
+                let s = lock_or_recover(&e.snapshot);
+                let pending = (s.status == TaskStatus::Queued && !e.running_spawned)
+                    || (s.status == TaskStatus::Running && s.retry_seconds > 0 && !media::is_media(&e.req));
+                pending && !s.resumable
+                    && e.req.mcp_owner.is_none() && e.checkpoint.is_none()
+            })
+        };
+        self.queue_file.is_some() && waiting() && self.save_queue().is_ok() && waiting()
+    }
+
     // Serialize writers before taking the snapshot so an older save cannot
     // replace the latest drag. No task lock is held during encryption or I/O.
     pub(super) fn save_queue(&self) -> std::io::Result<()> {

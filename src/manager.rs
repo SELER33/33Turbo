@@ -285,6 +285,7 @@ impl DownloadManager {
                 && is_presigned_url_expired(&cp.effective_url);
 
             let snap = ProgressSnapshot {
+                browser_retry_allowed: false,
                 expected_sha256: cp.sha256.clone(),
                 id: cp.task_id.clone(),
                 url: cp.url.clone(),
@@ -1403,6 +1404,22 @@ impl DownloadManager {
         count
     }
 
+    pub(crate) fn browser_retry_url(&self, id: &str) -> Option<String> {
+        let map = lock_or_recover(&self.tasks);
+        let e = map.get(id)?;
+        let s = lock_or_recover(&e.snapshot);
+        let req = &e.req;
+        if !s.browser_retry_allowed || s.status != TaskStatus::Failed || e.running_spawned || s.url_expired
+            || req.mcp_owner.is_some() || req.sha256.is_some() || !req.mirrors.is_empty()
+            || media::is_media(req) || req.extra_headers.keys().any(|h| h.eq_ignore_ascii_case("authorization"))
+        {
+            return None;
+        }
+        let url = url::Url::parse(&req.url).ok()?;
+        (matches!(url.scheme(), "http" | "https") && url.username().is_empty()
+            && url.password().is_none()).then(|| req.url.clone())
+    }
+
     pub fn open_folder(&self, id: &str) -> Result<(), String> {
         let save_path = {
             let map = lock_or_recover(&self.tasks);
@@ -1418,15 +1435,7 @@ impl DownloadManager {
         #[cfg(windows)]
         {
             let p = PathBuf::from(&save_path);
-            let mut cmd = std::process::Command::new("explorer.exe");
-            if p.is_file() {
-                cmd.arg(format!("/select,{}", save_path));
-            } else {
-                cmd.arg(&save_path);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("打开资源管理器失败: {}", e))?;
-            Ok(())
+            reveal_in_explorer(&p)
         }
         #[cfg(not(windows))]
         {
@@ -1455,7 +1464,7 @@ impl DownloadManager {
             // Never directly execute executables/scripts/shortcuts via API; reveal in Explorer instead.
             let mut cmd = std::process::Command::new("explorer.exe");
             if is_dangerous_executable_path(&p) {
-                cmd.arg(format!("/select,{}", save_path));
+                return reveal_in_explorer(&p);
             } else {
                 cmd.arg(&save_path);
             }
@@ -1467,6 +1476,32 @@ impl DownloadManager {
             Err("当前系统暂不支持自动打开文件".to_string())
         }
     }
+}
+
+#[cfg(windows)]
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let folder = if path.is_dir() { path } else { path.parent().ok_or("找不到保存目录")? };
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err("保存目录已移动或不存在".into());
+    }
+    let windows = PathBuf::from(std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录")?);
+    let mut cmd = std::process::Command::new(windows.join("explorer.exe"));
+    if path.is_file() {
+        // Explorer requires /select, outside the quotes around a path with spaces.
+        cmd.arg("/select,").arg(path);
+    } else {
+        cmd.arg(folder);
+    }
+    cmd.spawn().map_err(|e| format!("打开资源管理器失败: {}", e))?;
+    // Explorer can reuse an existing minimized window. Match its actual directory,
+    // never its title. Keep the path out of the script and command line.
+    let _ = std::process::Command::new(windows.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("focus-folder.ps1")])
+        .env("TURBO_REVEAL_FOLDER", folder)
+        .creation_flags(0x08000000)
+        .spawn();
+    Ok(())
 }
 
 fn cleanup_staging_file(staged: &Path) {

@@ -159,6 +159,8 @@ pub fn build_router(state: ServerState) -> Router {
             get(get_task_handler).delete(delete_task_handler),
         )
         .route("/api/tasks/:id/pause", post(pause_task_handler))
+        .route("/api/tasks/:id/confirm-queue", post(confirm_queue_handler))
+        .route("/api/tasks/:id/browser-retry", post(browser_retry_handler))
         .route("/api/tasks/:id/resume", post(resume_task_handler))
         .route("/api/tasks/:id/start-now", post(start_task_now_handler))
         .route("/api/tasks/:id/replace-url", post(replace_url_handler))
@@ -730,6 +732,17 @@ async fn start_task_now_handler(State(st): State<ServerState>, Path(id): Path<St
     match st.manager.start_task_now(&id) {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn confirm_queue_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    Json(serde_json::json!({"saved": st.manager.confirm_queue(&id)})).into_response()
+}
+
+async fn browser_retry_handler(State(st): State<ServerState>, Path(id): Path<String>) -> Response {
+    match st.manager.browser_retry_url(&id) {
+        Some(url) => Json(serde_json::json!({"url": url})).into_response(),
+        None => StatusCode::CONFLICT.into_response(),
     }
 }
 

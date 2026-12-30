@@ -189,35 +189,50 @@
     <div class="card">
       <div class="card-title">浏览器接管设置</div>
       <div class="row between item">
-        <span>自动接管浏览器下载</span>
+        <span>优先使用 33Turbo 下载</span>
         <label class="switch">
           <input type="checkbox" id="enabled" />
           <span class="slider"></span>
         </label>
       </div>
       <div class="row between item">
-        <span>探测到任何下载自动静默启动引擎</span>
+        <span>开始下载时自动启动本机下载服务</span>
         <label class="switch">
           <input type="checkbox" id="autoStartOnDownload" />
           <span class="slider"></span>
         </label>
       </div>
       <div class="row between item">
-        <span>点击静态直链前直接接管（防一次性链接失效）</span>
+        <span>点击文件链接时立即接管</span>
         <label class="switch">
           <input type="checkbox" id="preClickIntercept" />
           <span class="slider"></span>
         </label>
       </div>
       <div class="row between item">
-        <span>回环同步到浏览器列表 (Ctrl+J)（关=直接落盘）</span>
+        <span>小于 1 MB 的文件用浏览器下载</span>
+        <label class="switch">
+          <input type="checkbox" id="smallFilesInBrowser" aria-label="小于 1 MB 的文件用浏览器下载" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <small>开启后先等网站返回文件大小。大小未知时优先用 33Turbo。</small>
+      <div class="row between item">
+        <span>接管失败时允许浏览器继续下载</span>
+        <label class="switch">
+          <input type="checkbox" id="browserFallback" aria-label="接管失败时允许浏览器继续下载" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row between item">
+        <span>下载完成后同步到浏览器下载列表</span>
         <label class="switch">
           <input type="checkbox" id="syncToBrowserDownloads" />
           <span class="slider"></span>
         </label>
       </div>
       <div class="row between item" id="directOver1GBRow">
-        <span>超过 1 GB 大文件跳过回环直接落盘</span>
+        <span>超过 1 GB 的文件直接保存，不同步</span>
         <label class="switch">
           <input type="checkbox" id="directWriteOver1GB" />
           <span class="slider"></span>
@@ -226,16 +241,16 @@
       <div class="row between item">
         <span>接管范围</span>
         <select id="interceptMode">
-          <option value="all">全部大文件 (≥ 1 MB，默认)</option>
+          <option value="all">所有网站（默认）</option>
           <option value="domains">仅指定域名（GitHub 等）</option>
         </select>
       </div>
       <div class="field">
-        <label>接管域名白名单（仅指定域名模式生效，每行一个）</label>
+        <label>只接管这些网站（仅指定网站时生效，每行一个）</label>
         <textarea id="domains" rows="3"></textarea>
       </div>
       <div class="field">
-        <label>不接管域名黑名单（走浏览器原生下载，每行一个）</label>
+        <label>这些网站始终用浏览器下载（每行一个）</label>
         <textarea id="blacklistDomains" rows="2" placeholder="例如 pan.example.com（也可在主面板一键拉黑当前网站）"></textarea>
       </div>
       <div class="field">
@@ -243,14 +258,14 @@
         <input id="excludeExtensions" placeholder=".torrent, .html, .htm, .m3u8" />
       </div>
       <div class="row between item">
-        <span>本地 RPC 端口</span>
+        <span title="本地 RPC 端口">下载服务端口</span>
         <input id="extPort" type="number" min="1024" max="65535" value="17890" style="width:88px" />
       </div>
     </div>
 
     <div class="card">
       <div class="row between" style="margin-bottom:6px">
-        <div class="card-title" style="margin:0">Rust 下载引擎设置</div>
+        <div class="card-title" style="margin:0">本机下载设置</div>
         <span id="cfgEngineHint" class="muted-small">引擎在线时可编辑</span>
       </div>
       <div class="field">
@@ -291,6 +306,10 @@
 
     <div class="tools"><label><input type="checkbox" id="completion">完成后通知</label>
     <button class="btn-mini control" id="defaults">恢复默认偏好</button></div>
+    <details class="more"><summary>查看下载接管情况</summary>
+      <p id="takeoverStats" class="muted-small"></p>
+      <small>只在本机统计次数，不记录网址和文件名。</small>
+    </details>
     <button id="saveAllBtn" class="btn-primary" style="width:100%;padding:9px">保存全部设置</button>
     <div id="extIdInfo" class="ext-meta"></div>
     <div class="ext-meta">🔒 本地 API 启用每会话随机 Bearer 令牌鉴权；登录信息仅用于对应网站下载。无需注册 33Turbo 账号。</div>

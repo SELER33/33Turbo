@@ -41,6 +41,12 @@ async function fixture(t){
  if(key==='/a.m4s')return res.end(track(48000,34));
  if(key==='/v.m4s')return setTimeout(()=>res.end(track(1000,17)),1300);
  if(key==='/order-hold')return setTimeout(()=>res.end('hold'),6000).unref();
+ if(key==='/no-range'){
+  const n=8*1024*1024;
+  res.writeHead(200,{'Accept-Ranges':'none','Content-Length':n});
+  res.write(Buffer.alloc(n/2,1));
+  return setTimeout(()=>res.end(Buffer.alloc(n/2,2)),1100);
+ }
  if(key==='/bad'){res.writeHead(404);return res.end();}
  if(key.startsWith('/s')){return setTimeout(()=>res.end(Buffer.alloc(2048,Number(key[2]))),250);}
  if(key==='/throttle'&&hits[key]===1){res.writeHead(429,{'Retry-After':'2'});return res.end();}
@@ -268,6 +274,7 @@ test('Verified mirrors deliver exact bytes and reject corrupted files before com
  assert(!fs.existsSync(path.join(f.out,'wrong.bin')));
  await delay(250);await f.stop();await f.start();
  assert.equal((await f.api('tasks/'+bad.id)).expected_sha256,'0'.repeat(64));
+ await assert.rejects(f.api('tasks/'+bad.id+'/browser-retry',{}),/409/);
  assert(fs.readdirSync(f.out).some(n=>n.endsWith('.invalid')));
 });
 test('Real native host frames reach the shared test service',async t=>{
@@ -288,12 +295,76 @@ test('Classified downloads land in a local folder and share the reported memory 
  assert.deepEqual(fs.readFileSync(path.join(f.out,'压缩包','sample.zip')),Buffer.alloc(131072,77));
 });
 
+test('Extension waits for durable queue acknowledgement, deduplicates and delivers the actual file',{timeout:25000},async t=>{
+ const f=await fixture(t);
+ const vm=require('node:vm'),log=[],event=()=>({addListener(fn){this.fire=fn;}});
+ const downloads={onCreated:event(),onChanged:event()};
+ for(const op of ['pause','cancel','resume','erase']) downloads[op]=async()=>log.push(op);
+ const chrome={downloads,runtime:{id:'self',onMessage:event(),onInstalled:event()},
+  contextMenus:{onClicked:event()},notifications:{create(){}},storage:{
+   local:{get:async()=>({port:f.port})},
+   session:{get:async()=>({engineSessionToken:fs.readFileSync(path.join(f.root,'session.token'),'utf8').trim()})}
+  }};
+ const ctx=vm.createContext({chrome,URL,console,setTimeout,clearTimeout,AbortSignal,AbortController,navigator:{userAgent:'Test'},
+  fetch:async(url,opts)=>{
+    const target=new URL(url);
+    assert.equal(target.origin,'http://127.0.0.1:'+f.port);
+    if(target.pathname==='/api/tasks' && opts.method==='POST'){
+     const data=JSON.parse(opts.body);
+     assert.equal(data.browser_handover,false);
+     assert.equal(data.url,'https://cdn.example.org/attachment?id=1');
+     data.url=f.url+'/plain';opts={...opts,body:JSON.stringify(data)};
+    }
+    const r=await fetch(url,opts);
+    if(target.pathname.endsWith('/confirm-queue') && (await r.clone().json()).saved) log.push('saved');
+    return r;
+  }});
+ vm.runInContext(fs.readFileSync(path.resolve(__dirname,'../extension/background.js'),'utf8'),ctx);
+ ctx.startHandoverWatcher=()=>{};
+ await f.api('config',{...await f.api('config'),max_concurrent_tasks:1});
+ const hold=await f.api('tasks',{url:f.url+'/order-hold'});
+ for(const id of [88,89])await downloads.onCreated.fire({id,state:'in_progress',url:'https://cdn.example.org/attachment?id=1',filename:'payload.bin',totalBytes:131072});
+ assert.deepEqual(log,['pause','saved','cancel','erase','pause','saved','cancel','erase']);
+ const pending=(await f.api('tasks')).filter(t=>t.status==='queued');
+ assert.equal(pending.length,1);
+ await f.api('tasks/'+hold.id+'/cancel',{});
+ const done=await until(async()=>{const row=await f.api('tasks/'+pending[0].id);return row.status==='finished'&&row});
+ assert.equal(f.hits['/plain'],1);assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(131072,77));
+});
+
+test('Non-range server keeps a single transfer and direct output, browser retry requires failed HTTP', {timeout:25000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/no-range',threads:32});
+ const done=await until(async()=>{const row=await f.api('tasks/'+id);return row.status==='finished'&&row});
+ assert.equal(done.supports_range,false);
+ assert.equal(f.hits['/no-range'],1);
+ assert.equal(done.handover_pending,false);
+ assert.deepEqual(fs.readFileSync(done.save_path),Buffer.concat([Buffer.alloc(4194304,1),Buffer.alloc(4194304,2)]));
+ await assert.rejects(f.api('tasks/'+id+'/browser-retry',{}),/409/);
+ const failed=await f.api('tasks',{url:f.url+'/bad'});
+ await until(async()=> (await f.api('tasks/'+failed.id)).status==='failed');
+ assert.equal((await f.api('tasks/'+failed.id+'/browser-retry',{})).url,f.url+'/bad');
+});
+
+test('Confirm a real HTTP 429 wait and verify the resumed payload', {timeout:25000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/throttle',threads:4});
+ await until(async()=> (await f.api('tasks/'+id)).retry_seconds>0);
+ assert.equal((await f.api('tasks/'+id+'/confirm-queue',{})).saved,true);
+ const done=await until(async()=>{const row=await f.api('tasks/'+id);return row.status==='finished'&&row});
+ assert.equal(f.hits['/throttle'],2);
+ assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(131072,77));
+});
+
 test('Queue moves alter actual start order and reject stale targets', {timeout:25000},async t=>{
  const f=await fixture(t);
  await f.api('config',{...await f.api('config'),max_concurrent_tasks:1});
  const ids=[];
  for(const key of ['hold','a','b','c'])ids.push((await f.api('tasks',{url:f.url+'/order-'+key})).id);
  const [hold,a,b,c]=ids;
+ assert.equal((await f.api('tasks/'+hold+'/confirm-queue',{})).saved,false);
+ assert.equal((await f.api('tasks/'+a+'/confirm-queue',{})).saved,true);
+ await assert.rejects(f.api('tasks/'+a+'/browser-retry',{}),/409/);
  const move=(id,target,after)=>f.api('tasks/'+id+'/move',{target,after});
  const order=async()=> (await f.api('tasks')).filter(x=>x.status==='queued').map(x=>x.id);
  await move(c,a,false);
@@ -368,6 +439,7 @@ test('Paused and waiting jobs share one persistent order, resume-all starts in o
  await f.api('config',{...await f.api('config'),max_concurrent_tasks:1});
  const add=async key=>(await f.api('tasks',{url:f.url+'/order-'+key+'?signature=PRIVATE_QUEUE_VALUE',cookie:'sid=PRIVATE_QUEUE_VALUE'})).id;
  const hold=await add('hold'),a=await add('a'),b=await add('b'),c=await add('c');
+ assert.equal((await f.api('tasks/'+b+'/confirm-queue',{})).saved,true);
  const removed=await add('removed');
  await f.api('tasks/'+removed+'/pause',{});
  await f.api('tasks/'+removed,null,'DELETE');

@@ -420,6 +420,14 @@ async fn worker_run(
         }
 
         if is_first && st.file.is_none() {
+            // A host explicitly refusing byte ranges must keep its original stream.
+            if resp.headers().get("accept-ranges").and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+            {
+                st.supports_range = Some(false);
+                st.split_locked = true;
+                st.dynamic_limit = 1;
+            }
             st.total_size = content_length;
             st.etag = resp_etag;
             st.last_modified = resp_last_mod;

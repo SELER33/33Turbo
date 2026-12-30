@@ -1,4 +1,4 @@
-const SETTINGS_VERSION = 5;
+const SETTINGS_VERSION = 6;
 const ONE_GIB = 1024 * 1024 * 1024;
 
 const DEFAULTS = {
@@ -7,7 +7,10 @@ const DEFAULTS = {
   enabled: true,
   autoStartOnDownload: true,
   preClickIntercept: true,
-  syncToBrowserDownloads: true,
+  syncToBrowserDownloads: false,
+  smallFilesInBrowser: false,
+  browserFallback: true,
+  takeoverCounts: {},
   directWriteOver1GB: true,
   port: 17890,
   interceptMode: "all",
@@ -834,7 +837,15 @@ async function loadExtensionSettings() {
   for(const d of prefs.dirs)byId("recentDirs").add(new Option(d,d));
   document.getElementById("autoStartOnDownload").checked = s.autoStartOnDownload !== false;
   document.getElementById("preClickIntercept").checked = s.preClickIntercept !== false;
-  document.getElementById("syncToBrowserDownloads").checked = s.syncToBrowserDownloads !== false;
+  byId("syncToBrowserDownloads").checked = s.syncToBrowserDownloads === true;
+  byId("smallFilesInBrowser").checked = !!s.smallFilesInBrowser;
+  byId("browserFallback").checked = s.browserFallback !== false;
+  const labels={ok:"本机已接管",saved:"队列已保存",reused:"已有相同任务",small:"小文件",protected:"需要浏览器处理",
+    excluded:"按设置跳过",offline:"下载服务未连接",timeout:"等待超时",unknown:"状态待确认",failed:"接管失败",
+    refresh:"换链接未成功",partial:"保留了下载进度",manual:"手动改用浏览器",stopped:"已停止",rejected:"未接受任务",
+    cancel:"浏览器未能取消",unpausable:"浏览器无法暂停",attachment:"其中网站指定为附件"};
+  byId("takeoverStats").textContent=Object.entries(labels).filter(([key])=>s.takeoverCounts[key])
+    .map(([key,label])=>label+" "+s.takeoverCounts[key]+" 次").join(" · ") || "还没有接管记录。";
   document.getElementById("directWriteOver1GB").checked = s.directWriteOver1GB !== false;
   updateHandoverSubToggle();
   document.getElementById("interceptMode").value = s.interceptMode;
@@ -1185,7 +1196,8 @@ async function refresh() {
                 ${safeStatus === "paused" ? `<button class="btn-mini danger" data-act="cancel" data-id="${safeId}">取消</button>` : ""}
                 ${(safeStatus === "failed" || safeStatus === "cancelled") && !canReplace && hasReferer && t.url_expired ? `<button class="btn-mini primary" data-act="open-referer" data-url="${esc(t.referer)}">来源页</button>` : ""}
                 ${(safeStatus === "failed" || safeStatus === "cancelled") && !t.url_expired ? `<button class="btn-mini" data-act="retry" data-id="${safeId}">重试</button>` : ""}
-                ${safeStatus === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${safeId}">打开</button><button class="btn-mini" data-act="hash" data-id="${safeId}">校验</button>` : ""}<button class="btn-mini" data-act="open" data-id="${safeId}">目录</button>` : ""}
+                ${safeStatus === "failed" && !t.url_expired && t.browser_retry_allowed ? `<button class="btn-mini" data-act="browser-retry" data-id="${safeId}">用浏览器下载</button>` : ""}
+                ${safeStatus === "finished" ? `${t.file_exists !== false ? `<button class="btn-mini" data-act="open-file" data-id="${safeId}">打开</button><button class="btn-mini" data-act="hash" data-id="${safeId}">校验</button>` : ""}<button class="btn-mini" data-act="open" data-id="${safeId}" title="打开保存位置并把文件夹带到最前面">文件夹</button>` : ""}
                 <button class="btn-mini" data-act="delete" data-id="${safeId}">删除</button>
               </div>
             </div>
@@ -1757,6 +1769,14 @@ document.getElementById("taskList").addEventListener("click", async (e) => {
   }
   try {
     let res = null;
+    if (act === "browser-retry") {
+      btn.disabled = true;
+      try {
+        await sendBg({type:"BROWSER_RETRY",taskId:id});
+        showToast("已交给浏览器重新下载，原任务仍保留。");
+      } finally { btn.disabled = false; }
+      return;
+    }
     if (act === "pause") res = await apiFetch(`/api/tasks/${id}/pause`, { method: "POST" });
     else if (act === "start-now") {
       res = await apiFetch(`/api/tasks/${id}/start-now`, { method: "POST" });
@@ -1826,6 +1846,8 @@ document.getElementById("saveAllBtn").addEventListener("click", async () => {
     enabled,
     autoStartOnDownload,
     preClickIntercept,
+    smallFilesInBrowser: byId("smallFilesInBrowser").checked,
+    browserFallback: byId("browserFallback").checked,
     syncToBrowserDownloads,
     directWriteOver1GB,
     interceptMode,
