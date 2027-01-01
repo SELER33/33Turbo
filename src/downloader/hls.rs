@@ -21,12 +21,13 @@ use reqwest::StatusCode;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use url::Url;
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
@@ -978,27 +979,14 @@ pub(super) async fn run_hls_single_track(
             .lines()
             .any(|l| l.trim() == "#EXT-X-ENDLIST"),
     )?;
-    // 4. Download all media segments concurrently using Semaphore-bounded workers
+    // 4. Keep at most one window of segment workers, including completed handles.
     let seg_states = Arc::new(Mutex::new(vec![SegmentState::Pending; seg_count]));
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_segs = Arc::new(AtomicUsize::new(0));
-    let active_workers = Arc::new(AtomicUsize::new(0));
     let first_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let sem = Arc::new(Semaphore::new(concurrency));
 
     let client_arc = Arc::new(client);
-    let mut handles = Vec::with_capacity(seg_count);
-
-    for seg in segments {
-        let permit = match sem.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => break,
-        };
-        if *ctrl_rx.borrow() != ControlSignal::Run || lock_or_recover(&first_fatal).is_some() {
-            drop(permit);
-            break;
-        }
-
+    let launch = |seg: HlsMediaSegment, handles: &mut JoinSet<()>| {
         let seg_path = seg_dir.join(format!("{:06}.seg", seg.index));
         let cache_key = super::media::hash(
             format!(
@@ -1017,7 +1005,7 @@ pub(super) async fn run_hls_single_track(
             downloaded_bytes.fetch_add(len, Ordering::Relaxed);
             completed_segs.fetch_add(1, Ordering::Relaxed);
             lock_or_recover(&seg_states)[seg.index] = SegmentState::Finished;
-            continue;
+            return;
         }
         let c_ref = client_arc.clone();
         let req_c = req.clone();
@@ -1027,22 +1015,11 @@ pub(super) async fn run_hls_single_track(
         let states_c = seg_states.clone();
         let bytes_c = downloaded_bytes.clone();
         let done_c = completed_segs.clone();
-        let active_c = active_workers.clone();
         let fatal_c = first_fatal.clone();
         let limiter_c = limiter.clone();
         let ctrl_c = ctrl_rx.clone();
 
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            active_c.fetch_add(1, Ordering::Relaxed);
-            struct Dec(Arc<AtomicUsize>);
-            impl Drop for Dec {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            let _dec = Dec(active_c);
-
+        handles.spawn(async move {
             let mut last_err = String::new();
             for attempt in 0..5u32 {
                 if *ctrl_c.borrow() != ControlSignal::Run || lock_or_recover(&fatal_c).is_some() {
@@ -1227,20 +1204,48 @@ pub(super) async fn run_hls_single_track(
                     last_err
                 });
             }
-        }));
-    }
+        });
+    };
 
-    // 5. Monitor progress & handle Pause / Cancel while segment workers finish
+    // 5. Refill on completion. UI ticks never delay the last segment or dispatch.
+    let mut handles = JoinSet::new();
+    let mut todo = segments.into_iter();
+    let mut control = ctrl_rx.clone();
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_tick = Instant::now();
     let mut last_bytes: u64 = 0;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(24);
 
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        while handles.len() < concurrency
+            && *ctrl_rx.borrow() == ControlSignal::Run
+            && lock_or_recover(&first_fatal).is_none()
+        {
+            let Some(seg) = todo.next() else { break };
+            launch(seg, &mut handles);
+        }
+        if !handles.is_empty()
+            && *ctrl_rx.borrow() == ControlSignal::Run
+            && lock_or_recover(&first_fatal).is_none()
+        {
+            tokio::select! {
+                biased;
+                Ok(()) = control.changed() => {},
+                _ = ticker.tick() => {},
+                result = handles.join_next() => {
+                    if let Some(Err(_)) = result {
+                        *lock_or_recover(&first_fatal) = Some("视频片段下载中断，请重试".into());
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        }
         let ctrl = *ctrl_rx.borrow();
         let done_n = completed_segs.load(Ordering::Relaxed);
         let cur_bytes = downloaded_bytes.load(Ordering::Relaxed);
-        let cur_active = active_workers.load(Ordering::Relaxed);
+        let cur_active = handles.len();
 
         let now = Instant::now();
         let dt = now.duration_since(last_tick).as_secs_f64();
@@ -1276,12 +1281,7 @@ pub(super) async fn run_hls_single_track(
         }
 
         if ctrl == ControlSignal::Cancel {
-            for h in &handles {
-                h.abort();
-            }
-            for h in handles {
-                let _ = h.await;
-            }
+            handles.shutdown().await;
             let _ = fs::remove_dir_all(&seg_dir);
             delete_checkpoint_disk(&task_id);
             let mut snap = lock_or_recover(&snapshot_lock);
@@ -1293,12 +1293,7 @@ pub(super) async fn run_hls_single_track(
         }
 
         if ctrl == ControlSignal::Pause {
-            for h in &handles {
-                h.abort();
-            }
-            for h in handles {
-                let _ = h.await;
-            }
+            handles.shutdown().await;
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.status = TaskStatus::Paused;
             snap.active_threads = 0;
@@ -1335,12 +1330,7 @@ pub(super) async fn run_hls_single_track(
 
         let failure = lock_or_recover(&first_fatal).clone();
         if let Some(err) = failure {
-            for h in &handles {
-                h.abort();
-            }
-            for h in handles {
-                let _ = h.await;
-            }
+            handles.shutdown().await;
             let mut snap = lock_or_recover(&snapshot_lock);
             snap.status = TaskStatus::Failed;
             snap.active_threads = 0;
@@ -1349,13 +1339,12 @@ pub(super) async fn run_hls_single_track(
             return Err(err);
         }
 
-        if done_n >= seg_count && cur_active == 0 {
+        if cur_active == 0 && todo.len() == 0 {
+            if done_n != seg_count {
+                return Err("视频缺少片段，请重试。".into());
+            }
             break;
         }
-    }
-
-    for h in handles {
-        let _ = h.await;
     }
 
     // 6. Losslessly assemble all segments in exact order into final `.ts` or `.mp4`!
@@ -1391,13 +1380,13 @@ pub(super) async fn run_hls_single_track(
         let mut copy_buf = vec![0u8; 256 * 1024];
 
         let mut expected_len = 0_u64;
-            let mut append_file = |src: &Path| -> Result<(), String> {
+        let mut append_file = |src: &Path| -> Result<(), String> {
             let f =
                 File::open(src).map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
             let len = f.metadata().map_err(|e| e.to_string())?.len();
             if len == 0 { return Err("视频缺少片段，无法完整保存。请重试。".into()); }
             expected_len += len;
-            let mut reader = BufReader::with_capacity(256 * 1024, f);
+            let mut reader = f;
             loop {
                 let n = reader
                     .read(&mut copy_buf)

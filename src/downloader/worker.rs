@@ -72,6 +72,7 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.shared.lock() {
             st.active_workers = st.active_workers.saturating_sub(1);
+            st.wake.notify_one();
         }
     }
 }
@@ -88,17 +89,23 @@ async fn worker_run(
     limiter: Arc<SpeedLimiter>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<(), String> {
-    let (url, start_offset, timeout_ms) = {
+    let (url, start_offset, range_end, timeout_ms) = {
         let st = lock_or_recover(&shared);
         let idx = match st.find_segment_index(seg_id, gen) {
             Some(i) => i,
             None => return Ok(()),
         };
         let seg = &st.segments[idx];
-        let connect_ms = st.avg_connect_ms();
+        let connect_ms = st.connect_timeout_ms();
         let timeout = (connect_ms.saturating_mul(1 + seg.fail_count as u64))
             .clamp(BASE_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS);
-        (st.effective_url.clone(), seg.start + seg.done, timeout)
+        // Bound interior ranges so the response can finish cleanly and its
+        // connection can be reused. Keep signed streams open for 403 recovery.
+        let range_end = (st.supports_range == Some(true)
+            && st.url_expires_at.is_none()
+            && idx + 1 < st.segments.len())
+            .then(|| st.segment_end(idx));
+        (st.effective_url.clone(), seg.start + seg.done, range_end, timeout)
     };
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
@@ -136,7 +143,10 @@ async fn worker_run(
         if let Some(v) = validator.and_then(|s| HeaderValue::from_str(s).ok()) {
             headers.insert("if-range", v);
         }
-        let range_val = format!("bytes={}-", start_offset);
+        let range_val = match range_end {
+            Some(end) => format!("bytes={start_offset}-{end}"),
+            None => format!("bytes={start_offset}-"),
+        };
         if let Ok(v) = HeaderValue::from_str(&range_val) {
             headers.insert(RANGE, v);
         }
@@ -519,14 +529,17 @@ async fn worker_run(
                 }
             }
             if start_offset > 0 || status == StatusCode::PARTIAL_CONTENT {
-                let offset_ok = resp
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.strip_prefix("bytes "))
-                    .and_then(|s| s.split_once("-"))
-                    .and_then(|(n, _)| n.parse::<u64>().ok())
-                    == Some(start_offset);
+                let bounds = super::client::parse_file_range(
+                    resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+                    st.total_size,
+                );
+                // Some CDNs honor the start but return the entire remainder.
+                // Only accept the requested span or that full tail.
+                let offset_ok = bounds.is_some_and(|(start, end, total)| {
+                    start == start_offset
+                        && (range_end == Some(end) || end + 1 == total)
+                        && content_length.is_none_or(|len| end - start + 1 == len)
+                });
                 if status == StatusCode::PARTIAL_CONTENT
                     && (!offset_ok
                         || st
@@ -543,12 +556,7 @@ async fn worker_run(
                     st.fatal_error = Some("远端文件版本或分段偏移变化，已停止合并".into());
                     return Err("range identity changed".into());
                 }
-                let expected = st.total_size.map(|t| t.saturating_sub(start_offset));
-                let range_rejected = status != StatusCode::PARTIAL_CONTENT
-                    || match (expected, content_length) {
-                        (Some(exp), Some(cl)) => cl != exp,
-                        _ => false,
-                    };
+                let range_rejected = status != StatusCode::PARTIAL_CONTENT;
                 if range_rejected {
                     st.supports_range = Some(false);
                     // Reclaim this zero-done segment back to the preceding segment so Segment 0 finishes seamlessly.
@@ -574,12 +582,12 @@ async fn worker_run(
         }
     };
 
-    {
+    let mut is_locked = {
         let mut st = lock_or_recover(&shared);
-        if let Some(idx) = st.find_segment_index(seg_id, gen) {
-            st.segments[idx].state = SegmentState::Downloading;
-        }
-    }
+        let Some(idx) = st.find_segment_index(seg_id, gen) else { return Ok(()) };
+        st.segments[idx].state = SegmentState::Downloading;
+        st.split_locked
+    };
 
     let mut stream = resp.bytes_stream();
     let mut last_recv = Instant::now();
@@ -588,19 +596,6 @@ async fn worker_run(
         if *ctrl_rx.borrow() != ControlSignal::Run {
             return Ok(());
         }
-
-        // Check if this segment was already completed or overtaken, and read current split_locked status.
-        let is_locked = {
-            let st = lock_or_recover(&shared);
-            let idx = match st.find_segment_index(seg_id, gen) {
-                Some(i) => i,
-                None => return Ok(()),
-            };
-            if st.total_size.is_some() && st.segment_undone(idx) == 0 {
-                return Ok(());
-            }
-            st.split_locked
-        };
 
         // When URL is expired/split-locked, protect irreplaceable live TCP connections with a generous 30s read timeout.
         let read_timeout_ms = if is_locked {
@@ -665,14 +660,10 @@ async fn worker_run(
         }
 
         let elapsed_ms = last_recv.elapsed().as_millis() as u64;
-        let mut cancelled = ctrl_rx.clone();
-        tokio::select! {
-            _=limiter.acquire(chunk.len())=>{},
-            _=cancelled.changed()=>return Ok(()),
+        // The outer select in spawn_worker already handles cancellation.
+        if !limiter.unlimited() {
+            limiter.acquire(chunk.len()).await;
         }
-
-        // PCL2 slow-connection circuit breaker: >1500ms and throughput < 1 KB/s (elapsed_ms > bytes).
-        last_recv = Instant::now();
 
         let write_plan = {
             let mut st = lock_or_recover(&shared);
@@ -688,11 +679,11 @@ async fn worker_run(
             }
             let take = (chunk.len() as u64).min(undone) as usize;
             let offset = st.segments[idx].start + st.segments[idx].done;
-            let will_finish = st.total_size.is_some() && (take as u64) >= undone;
-            (offset, take, will_finish)
+            st.segments[idx].in_flight = take as u64;
+            (offset, take)
         };
 
-        let (offset, take, will_finish) = write_plan;
+        let (offset, take) = write_plan;
         if let Err(e) = write_all_at(&file_handle, &chunk[..take], offset) {
             let mut st = lock_or_recover(&shared);
             st.fatal_error = Some(if matches!(e.raw_os_error(), Some(112 | 39)) {
@@ -705,12 +696,18 @@ async fn worker_run(
 
         {
             let mut st = lock_or_recover(&shared);
+            is_locked = st.split_locked;
             if let Some(idx) = st.find_segment_index(seg_id, gen) {
-                let take = (take as u64).min(st.segment_undone(idx));
+                st.segments[idx].in_flight = 0;
+                let take = take as u64;
+                debug_assert!(take <= st.segment_undone(idx));
+                if st.segments[idx].done == 0 {
+                    st.wake.notify_one();
+                }
                 st.segments[idx].done += take;
                 st.segments[idx].fail_count = 0;
                 st.downloaded += take;
-                if will_finish || (st.total_size.is_some() && st.segment_undone(idx) == 0) {
+                if st.total_size.is_some() && st.segment_undone(idx) == 0 {
                     st.segments[idx].state = SegmentState::Finished;
                     return Ok(());
                 }
@@ -719,6 +716,8 @@ async fn worker_run(
             }
         }
 
+        // Time only the next network read, excluding disk writes and local throttling.
+        last_recv = Instant::now();
         // Trigger slow-stream circuit breaker AFTER persisting the already-received bytes so nothing is wasted!
         // Skip aggressive slow-stream disconnects when split_locked (URL expired -> reconnecting would fail with 403!).
         if !is_locked && elapsed_ms > SLOW_CIRCUIT_MIN_MS && elapsed_ms > take as u64 {

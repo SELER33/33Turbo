@@ -2,10 +2,11 @@ pub(crate) mod budget;
 mod client;
 mod dash;
 mod dual;
-mod flow;
+pub(crate) mod flow;
 mod hls;
 pub(crate) mod media;
 mod mp4mux;
+mod ramp;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -43,8 +44,6 @@ use worker::spawn_worker;
 
 /// PCL2 ModNet minimum split chunk size (256 KiB).
 pub const MIN_SPLIT_SIZE: u64 = 256 * 1024;
-/// Initial adaptive speed threshold (256 KiB/s), dynamically raised to 85% of recent average.
-const INITIAL_SPEED_LOW: u64 = 256 * 1024;
 /// Base connect/header timeout (6s) and max adaptive timeout (25s), matching PCL2 ModNet.
 pub(super) const BASE_CONNECT_TIMEOUT_MS: u64 = 6_000;
 pub(super) const MAX_CONNECT_TIMEOUT_MS: u64 = 25_000;
@@ -156,6 +155,7 @@ pub(super) async fn run_http_download(
         .unwrap_or_else(|| req.url.clone());
 
     let created_at = lock_or_recover(&snapshot_lock).created_at;
+    let wake = Arc::new(tokio::sync::Notify::new());
     let (shared, spawn_initial_seg0) = if let Some(cp) =
         resume_from.filter(|c| c.temp_path.is_file() && c.total_size.is_some())
     {
@@ -182,6 +182,7 @@ pub(super) async fn run_http_download(
                 id: sv.id,
                 start: sv.start,
                 done: sv.done,
+                in_flight: 0,
                 state: seg_state,
                 fail_count: 0,
                 next_retry_at: None,
@@ -193,6 +194,7 @@ pub(super) async fn run_http_download(
             should_use_browser_handover(cp.browser_handover, cp.handover_max_bytes, cp.total_size)
                 && cp.final_path.to_string_lossy().contains(".turbodl-staging");
         let st = SharedTask {
+            wake: wake.clone(),
             original_url,
             effective_url: cp.effective_url,
             url_expires_at: exp,
@@ -235,6 +237,7 @@ pub(super) async fn run_http_download(
             .unwrap_or_else(|| infer_filename_from_url(&req.url));
         let initial_expiry = parse_presigned_url_expiry(&req.url);
         let st = SharedTask {
+            wake: wake.clone(),
             original_url,
             effective_url: req.url.clone(),
             url_expires_at: initial_expiry,
@@ -257,6 +260,7 @@ pub(super) async fn run_http_download(
                 id: 0,
                 start: 0,
                 done: 0,
+                in_flight: 0,
                 state: SegmentState::Pending,
                 fail_count: 0,
                 next_retry_at: None,
@@ -303,15 +307,16 @@ pub(super) async fn run_http_download(
         );
     }
 
-    // PCL2-style scheduler loop (50ms tick) + weighted moving average speed & periodic checkpoint persistence.
+    // Header/completion notifications also wake the scheduler between progress ticks.
     let mut last_tick = Instant::now();
     let mut last_checkpoint_save = Instant::now();
     let mut last_saved_bytes = 0;
     let mut last_downloaded: u64 = lock_or_recover(&shared).downloaded;
     let initial_bytes = last_downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
-    let mut speed_limit_low: u64 = INITIAL_SPEED_LOW;
-    let mut last_split_spawn_at: Option<Instant> = None;
+    let mut ramp = ramp::Ramp::default();
+    let rate_cap = [req.speed_limit_bps, cfg.speed_limit_bps]
+        .into_iter().filter(|&v| v != 0).min();
     let max_failures = (max_threads * 2).max(16);
 
     let build_checkpoint = |st: &SharedTask| -> Option<ResumeCheckpoint> {
@@ -348,8 +353,14 @@ pub(super) async fn run_http_download(
         })
     };
 
+    if !spawn_initial_seg0 {
+        wake.notify_one();
+    }
     loop {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::select! {
+            _ = wake.notified() => {},
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+        }
 
         let mut ctrl = *ctrl_rx.borrow();
         let mut low_space = lock_or_recover(&shared)
@@ -471,14 +482,6 @@ pub(super) async fn run_http_download(
                 if speed_samples.len() > 30 {
                     speed_samples.pop_back();
                 }
-                // Raise adaptive low-speed watermark to 85% of recent 10-sample average (PCL2 algorithm).
-                if speed_samples.len() >= 10 {
-                    let avg10: u64 = speed_samples.iter().take(10).sum::<u64>() / 10;
-                    let candidate = ((avg10 as f64) * 0.85).round() as u64;
-                    if candidate > speed_limit_low {
-                        speed_limit_low = candidate;
-                    }
-                }
             }
             weighted_speed(&speed_samples)
         };
@@ -590,7 +593,7 @@ pub(super) async fn run_http_download(
                 // Let existing ranges finish, but stop adding connections during recovery.
                 if st.throttled_until.is_none()
                     && st.active_workers >= 3
-                    && req.speed_limit_bps == 0
+                    && rate_cap.is_none()
                     && speed_samples.len() >= 20
                 {
                     let recent: u64 = speed_samples.iter().take(10).sum();
@@ -598,7 +601,7 @@ pub(super) async fn run_http_download(
                     if recent > 0 && recent < prior / 2 {
                         st.dynamic_limit = st.active_workers.div_ceil(2).max(1);
                         st.throttled_until = Some(now + Duration::from_secs(10));
-                        speed_limit_low = recent / 10;
+                        ramp = ramp::Ramp::default();
                     }
                 }
                 if st.throttled_until.is_some_and(|t| Instant::now() >= t) {
@@ -636,9 +639,13 @@ pub(super) async fn run_http_download(
                     }
                 } else {
                     // 1) Priority 1: Resume any errored segment with undone > 0 (respecting exponential backoff & retry cap)
+                    let connecting = st.segments.iter()
+                        .filter(|s| s.state == SegmentState::Connecting)
+                        .count();
                     let mut idx = 0;
                     while idx < st.segments.len()
                         && st.active_workers + to_spawn.len() < max_threads
+                        && connecting + to_spawn.len() < 4
                     {
                         let retry_ready = st.segments[idx]
                             .next_retry_at
@@ -674,6 +681,7 @@ pub(super) async fn run_http_download(
                                         id: new_id,
                                         start: resume_start,
                                         done: 0,
+                                        in_flight: 0,
                                         state: SegmentState::Pending,
                                         fail_count: prev_fails,
                                         next_retry_at: None,
@@ -687,7 +695,7 @@ pub(super) async fn run_http_download(
                         idx += 1;
                     }
 
-                    // 2) Priority 2: PCL2 adaptive 40% tail work-stealing (frozen once pre-signed URL nears expiry or hits 403)
+                    // 2) Split only live transfers after retries, respecting signed URLs.
                     let near_expiry = st
                         .url_expires_at
                         .map(|exp| now + Duration::from_secs(EXPIRY_SPLIT_MARGIN_SECS) >= exp)
@@ -700,99 +708,15 @@ pub(super) async fn run_http_download(
                         ));
                     }
 
-                    let cooled_from_split_err =
-                        st.split_cooldown_until.map(|t| now >= t).unwrap_or(true);
-                    let pace_ok = last_split_spawn_at
-                        .map(|t| now.duration_since(t) >= Duration::from_millis(100))
-                        .unwrap_or(true);
-
-                    // Avoid opening another connection for less than about two round trips of work.
-                    let split_floor =
-                        (current_speed.saturating_mul(st.avg_connect_ms().clamp(50, 1000)) / 500)
-                            .clamp(MIN_SPLIT_SIZE, 8 * 1024 * 1024);
-                    let can_split = !st.split_locked
-                        && cooled_from_split_err
-                        && pace_ok
+                    if !st.split_locked
                         && st.supports_range != Some(false)
-                        && st.total_size.map(|t| t >= 1024 * 1024).unwrap_or(false)
-                        && (st.active_workers + to_spawn.len()) < max_threads;
-
-                    if can_split {
-                        let connecting = st
-                            .segments
-                            .iter()
-                            .filter(|s| {
-                                matches!(s.state, SegmentState::Pending | SegmentState::Connecting)
-                            })
-                            .count();
-                        let downloading = st
-                            .segments
-                            .iter()
-                            .filter(|s| s.state == SegmentState::Downloading)
-                            .count();
-
-                        // If URL is a short-lived pre-signed link (<= 15 min remaining), ramp up smoothly before it expires!
-                        let eager_ramp = st
-                            .url_expires_at
-                            .map(|exp| {
-                                exp.saturating_duration_since(now) <= Duration::from_secs(900)
-                            })
-                            .unwrap_or(false);
-
-                        // Limit concurrent in-flight TLS handshakes to <= 4 to prevent Cloudflare R2 / CDN handshake resets!
-                        let should_ramp =
-                            (eager_ramp || downloading <= 1 || current_speed < speed_limit_low)
-                                && connecting < 4
-                                && connecting <= downloading.max(2);
-
-                        if should_ramp {
-                            let mut best: Option<(usize, u64)> = None;
-                            for i in 0..st.segments.len() {
-                                if matches!(
-                                    st.segments[i].state,
-                                    SegmentState::Downloading
-                                        | SegmentState::Connecting
-                                        | SegmentState::Pending
-                                ) {
-                                    let undone = st.segment_undone(i);
-                                    if undone >= split_floor
-                                        && best.map(|(_, b)| undone > b).unwrap_or(true)
-                                    {
-                                        best = Some((i, undone));
-                                    }
-                                }
-                            }
-
-                            if let Some((best_idx, undone)) = best {
-                                let end = st.segment_end(best_idx);
-                                let fraction = if undone < 2 * 1024 * 1024 { 0.5 } else { 0.4 };
-                                let steal = ((undone as f64) * fraction)
-                                    .round()
-                                    .clamp(1.0, (undone - 1) as f64)
-                                    as u64;
-                                let split_start = end + 1 - steal;
-                                let seg_pos =
-                                    st.segments[best_idx].start + st.segments[best_idx].done;
-                                if split_start > seg_pos && split_start <= end {
-                                    let new_id = st.next_segment_id;
-                                    st.next_segment_id += 1;
-                                    st.segments.insert(
-                                        best_idx + 1,
-                                        Segment {
-                                            id: new_id,
-                                            start: split_start,
-                                            done: 0,
-                                            state: SegmentState::Pending,
-                                            fail_count: 0,
-                                            next_retry_at: None,
-                                            generation: 0,
-                                        },
-                                    );
-                                    to_spawn.push((new_id, 0, false));
-                                    last_split_spawn_at = Some(now);
-                                }
-                            }
-                        }
+                        && st.total_size.is_some_and(|t| t >= 1024 * 1024)
+                        && st.active_workers < max_threads
+                        && to_spawn.is_empty()
+                        && st.split_cooldown_until.is_none_or(|t| now >= t)
+                        && !st.segments.iter().any(|s| s.state == SegmentState::Error)
+                    {
+                        ramp.schedule(&mut st, now, max_threads, rate_cap, &mut to_spawn);
                     }
                 }
                 None

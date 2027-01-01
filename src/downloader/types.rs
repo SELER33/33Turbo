@@ -245,6 +245,8 @@ pub(super) struct Segment {
     pub(super) id: usize,
     pub(super) start: u64,
     pub(super) done: u64,
+    // Reserved by write_all_at, not yet acknowledged to checkpoints.
+    pub(super) in_flight: u64,
     pub(super) state: SegmentState,
     pub(super) fail_count: u32,
     pub(super) next_retry_at: Option<Instant>,
@@ -252,6 +254,7 @@ pub(super) struct Segment {
 }
 
 pub(super) struct SharedTask {
+    pub(super) wake: Arc<tokio::sync::Notify>,
     pub(super) original_url: String,
     pub(super) effective_url: String,
     pub(super) url_expires_at: Option<Instant>,
@@ -311,12 +314,16 @@ impl SharedTask {
         }
     }
 
-    pub(super) fn avg_connect_ms(&self) -> u64 {
+    pub(super) fn setup_ms(&self) -> u64 {
         if self.connect_count == 0 {
-            BASE_CONNECT_TIMEOUT_MS
+            100
         } else {
-            (self.connect_total_ms / self.connect_count).max(BASE_CONNECT_TIMEOUT_MS)
+            self.connect_total_ms / self.connect_count
         }
+    }
+
+    pub(super) fn connect_timeout_ms(&self) -> u64 {
+        self.setup_ms().max(BASE_CONNECT_TIMEOUT_MS)
     }
 
     pub(super) fn find_segment_index(&self, seg_id: usize, gen: u64) -> Option<usize> {
@@ -401,6 +408,9 @@ impl SpeedLimiter {
             local: Bucket::new(local),
             global,
         }
+    }
+    pub(super) fn unlimited(&self) -> bool {
+        self.global.is_none() && self.local.rate == 0
     }
     pub(super) async fn acquire(&self, mut bytes: usize) {
         if self.global.is_none() && self.local.rate == 0 {

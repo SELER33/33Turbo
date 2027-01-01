@@ -23,7 +23,7 @@ use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1081,7 +1081,7 @@ async fn download_segmented_dash_track(
     out_path: &Path,
     req: &DownloadRequest,
     ua: &str,
-    concurrency: usize,
+    sem: Arc<Semaphore>,
     limiter: Arc<SpeedLimiter>,
     downloaded_bytes: Arc<AtomicU64>,
     completed_segs: Arc<AtomicUsize>,
@@ -1089,6 +1089,7 @@ async fn download_segmented_dash_track(
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<(), String> {
     let init_path = if let Some(ref iu) = init_url {
+        let _track = sem.acquire().await.map_err(|e| e.to_string())?;
         let _slot = super::budget::permit().await;
         let (resp, _) = send_media_request_safe(
             &client,
@@ -1120,15 +1121,17 @@ async fn download_segmented_dash_track(
     let track_key =
         super::media::manifest_key(manifest_key.as_bytes(), init_path.as_deref(), true)?;
     let seg_count = segments.len();
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut handles = Vec::with_capacity(seg_count);
+    let mut handles = tokio::task::JoinSet::new();
 
     for (idx, seg) in segments.into_iter().enumerate() {
         let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
         };
+        while let Some(result) = handles.try_join_next() {
+            result.map_err(|_| "视频片段下载中断，请重试".to_string())?;
+        }
         if *ctrl_rx.borrow() != ControlSignal::Run || lock_or_recover(&first_err).is_some() {
             drop(permit);
             break;
@@ -1157,7 +1160,7 @@ async fn download_segmented_dash_track(
         let err_c = first_err.clone();
         let ctrl_c = ctrl_rx.clone();
 
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let _permit = permit;
             act_c.fetch_add(1, Ordering::Relaxed);
             struct Dec(Arc<AtomicUsize>);
@@ -1278,11 +1281,11 @@ async fn download_segmented_dash_track(
                     last_err
                 });
             }
-        }));
+        });
     }
 
-    for h in handles {
-        let _ = h.await;
+    while let Some(result) = handles.join_next().await {
+        result.map_err(|_| "视频片段下载中断，请重试".to_string())?;
     }
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
@@ -1300,12 +1303,12 @@ async fn download_segmented_dash_track(
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     let mut buf = vec![0u8; 256 * 1024];
     let mut expected_len = 0_u64;
-        let mut append = |src: &Path| -> Result<(), String> {
+    let mut append = |src: &Path| -> Result<(), String> {
         let f = File::open(src).map_err(|e| format!("打开分片失败: {}", e))?;
         let len = f.metadata().map_err(|e| e.to_string())?.len();
         if len == 0 { return Err("视频缺少片段，无法完整保存。请重试。".into()); }
         expected_len += len;
-        let mut r = BufReader::with_capacity(256 * 1024, f);
+        let mut r = f;
         loop {
             let n = r
                 .read(&mut buf)
@@ -1569,6 +1572,8 @@ pub async fn run_dash_download(
     }
 
     let concurrency = req.max_threads.clamp(1, 16).min(super::budget::share());
+    // Let either track borrow idle slots while preserving the combined task limit.
+    let track_slots = Arc::new(Semaphore::new(concurrency));
     let limiter = Arc::new(SpeedLimiter::new(req.speed_limit_bps, cfg.speed_limit_bps));
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let completed_segs = Arc::new(AtomicUsize::new(0));
@@ -1651,7 +1656,7 @@ pub async fn run_dash_download(
                     &video_out,
                     &req,
                     &ua,
-                    (concurrency * 3 / 4).max(1),
+                    track_slots.clone(),
                     limiter.clone(),
                     downloaded_bytes.clone(),
                     completed_segs.clone(),
@@ -1680,7 +1685,7 @@ pub async fn run_dash_download(
                     &video_out,
                     &req,
                     &ua,
-                    1,
+                    track_slots.clone(),
                     limiter.clone(),
                     downloaded_bytes.clone(),
                     completed_segs.clone(),
@@ -1712,7 +1717,7 @@ pub async fn run_dash_download(
                     &audio_out,
                     &req,
                     &ua,
-                    (concurrency / 4).clamp(1, 6),
+                    track_slots.clone(),
                     limiter.clone(),
                     downloaded_bytes.clone(),
                     completed_segs.clone(),
@@ -1741,7 +1746,7 @@ pub async fn run_dash_download(
                     &audio_out,
                     &req,
                     &ua,
-                    1,
+                    track_slots.clone(),
                     limiter.clone(),
                     downloaded_bytes.clone(),
                     completed_segs.clone(),

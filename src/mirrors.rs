@@ -2,6 +2,7 @@ use crate::{
     downloader::{self, ControlSignal, DownloadOutcome, DownloadRequest, ProgressSnapshot},
     AppConfig,
 };
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -44,10 +45,12 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
         return Err("仅允许访问公网下载地址".into());
     }
     let client = downloader::build_http_client(cfg)?;
-    let mut probes = Vec::new();
-    for url in urls {
+    let mut probes = FuturesUnordered::new();
+    let mut scores = vec![None; urls.len()];
+    for (index, url) in urls.iter().cloned().enumerate() {
         let c = client.clone();
         probes.push(async move {
+            downloader::flow::wait(&url, cfg.public_only).await;
             let _slot = downloader::budget::permit().await;
             let t = Instant::now();
             let sample = tokio::time::timeout(Duration::from_secs(4), async {
@@ -57,6 +60,9 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
                     .send()
                     .await
                     .ok()?;
+                if matches!(r.status().as_u16(), 429 | 503) {
+                    downloader::flow::defer(&r, cfg.public_only, 0);
+                }
                 if r.headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok())
@@ -84,12 +90,29 @@ pub(crate) async fn rank(cfg: &AppConfig, urls: Vec<String>) -> Result<Vec<Strin
             } else {
                 0.
             };
-            (score, url)
+            (index, score)
         });
     }
-    let mut results = futures_util::future::join_all(probes).await;
-    results.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(results.into_iter().map(|(_, u)| u).collect())
+    // Give other mirrors a short chance to report after the first usable
+    // sample. Dropping the remaining probes releases their sockets and permits.
+    let start = tokio::time::Instant::now();
+    let mut deadline = start + Duration::from_secs(4);
+    let mut usable = false;
+    while let Ok(Some((index, score))) = tokio::time::timeout_at(deadline, probes.next()).await {
+        scores[index] = Some(score);
+        if !usable && score > 0.0 {
+            usable = true;
+            let grace = start.elapsed().clamp(Duration::from_millis(100), Duration::from_millis(350));
+            deadline = deadline.min(tokio::time::Instant::now() + grace);
+        }
+    }
+    // Preserve unmeasured fallback URLs ahead of known failures.
+    let mut results: Vec<_> = urls.into_iter().zip(scores).collect();
+    results.sort_by(|a, b| {
+        b.1.unwrap_or(f64::MIN_POSITIVE)
+            .total_cmp(&a.1.unwrap_or(f64::MIN_POSITIVE))
+    });
+    Ok(results.into_iter().map(|(u, _)| u).collect())
 }
 pub async fn transfer(
     req: DownloadRequest,

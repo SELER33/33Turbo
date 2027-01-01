@@ -1,5 +1,30 @@
 # 33Turbo 回归验证
 
+## 下载速度对照测试
+
+[查看基于 v1.6.3 STB 的三轮对照结果](docs/download-performance.md)
+
+在 Windows 上单独编译对照组和候选引擎，保持 Rust 版本、Cargo.lock、优化选项、磁盘和线程上限一致。先运行正确性测试。测速时关闭其他编译和大流量任务，以免互相影响。此脚本只访问本机临时 HTTP 服务，不需要任何网站账号。
+
+在两份代码各自的项目目录中，使用以下 PowerShell 命令编译。开启调试断言是为了让引擎采用隔离的测试配置。两份测试程序都不要用于日常安装和发布。
+
+```powershell
+$env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
+cargo build --release --locked --offline
+Remove-Item Env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
+```
+
+将两次构建得到的 `target/release/Turbo-DL.exe` 分别复制到候选项目的 `target/base.exe` 和 `target/candidate.exe`。如果已配置 `CARGO_TARGET_DIR`，请从对应的构建目录取文件。然后在候选项目目录中运行以下命令。
+
+```powershell
+$env:ROUNDS = '3'
+node tests/throughput.cjs target/base.exe target/candidate.exe | Tee-Object target/comparison.jsonl
+```
+
+每轮交换先后顺序。默认覆盖单连接限速、快慢混合、大文件、长延迟、共享带宽、拒绝分段、本机不限速、小文件、HLS、DASH 和慢镜像。可以用 `$env:CASES='perStream,shared'` 选择部分场景。每项启动一次真实 CLI 下载，线程上限为 32。由引擎完成文件写入和交付，进程退出后停止计时，再由脚本独立核对长度和 SHA-256。任何失败都会让脚本报错退出。媒体用例使用合成字节检查分片顺序和拼接，不验证播放器解码。
+
+按场景、程序分别统计 `ms` 的中位数。每行同时记录文件请求数 `requests`、同时打开的文件请求峰值 `peak` 和模拟服务写入响应的数据量 `sentMiB`。后者包含被舍弃的预读数据，媒体清单和没有响应的镜像请求不计入。服务端写入量不能当作实际网络计费流量。比较时同时检查流量成本、连接峰值与文件正确性，不能把本地模拟结果外推到所有公网下载。
+
 Windows 安装 Rust stable、MSVC 工具链和 Node.js 22+。在仓库根目录运行 `.\test-local.ps1`，依赖已缓存时可附加 `-Offline`。构建使用 Cargo.lock，无需额外 npm 包。
 
 - Rust 测试覆盖下载调度、安全、音视频解析、缓存完整性和 AI 配置备份还原。

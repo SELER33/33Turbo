@@ -16,7 +16,7 @@ fn delays() -> &'static Mutex<HashMap<Key, Instant>> {
     static DELAYS: OnceLock<Mutex<HashMap<Key, Instant>>> = OnceLock::new();
     DELAYS.get_or_init(Default::default)
 }
-pub(super) fn defer(resp: &Response, public: bool, attempt: u32) -> Instant {
+pub(crate) fn defer(resp: &Response, public: bool, attempt: u32) -> Instant {
     let now = Instant::now();
     let delay = resp
         .headers()
@@ -46,7 +46,7 @@ pub(super) fn defer(resp: &Response, public: bool, attempt: u32) -> Instant {
     *deadline = (*deadline).max(until);
     *deadline
 }
-pub(super) async fn wait(raw: &str, public: bool) {
+pub(crate) async fn wait(raw: &str, public: bool) {
     let Some(k) = key(raw, public) else { return };
     loop {
         let deadline = lock_or_recover(delays()).get(&k).copied();

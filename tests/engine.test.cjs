@@ -19,6 +19,7 @@ async function fixture(t){
  fs.mkdirSync(root);fs.mkdirSync(out);
  const env={...process.env,TURBO_TEST_HOME:dir};
  const hits={};
+ let payload;
 
  function track(scale,marker){
   function field(n,...pairs){const b=Buffer.alloc(n);for(const [i,v]of pairs)b.writeUInt32BE(v,i);return b;}
@@ -31,6 +32,33 @@ async function fixture(t){
  }
  const source=http.createServer((req,res)=>{
  const key=req.url.split('?')[0];hits[key]=(hits[key]||0)+1;
+ if(key.startsWith('/ranges-')){
+  payload ??= crypto.randomBytes(8*1024*1024);
+  const range=req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+  if(range && key==='/ranges-backoff' && !hits.refused){
+   hits.refused=Date.now();
+   res.writeHead(503,{'Retry-After':'1'}); return res.end();
+  }
+  if(range && hits.refused) hits.retry ??= Date.now();
+  if(range && req.headers['if-range']!=='"p1"') hits.missingValidator=true;
+  const start=Number(range?.[1]||0), end=Number(range?.[2]||payload.length-1);
+  if(range?.[2]) hits.bounded=(hits.bounded||0)+1;
+  const headers={'Content-Length':end-start+1,'Accept-Ranges':'bytes',ETag:'"p1"'};
+  if(range) headers['Content-Range']='bytes '+start+'-'+(end+(key==='/ranges-wrong'?1:0))+'/'+payload.length;
+  res.writeHead(range?206:200,headers);
+  hits.digest ??= crypto.createHash('sha256').update(payload).digest('hex');
+  let pos=start;
+  const tick=setInterval(()=>{
+   const next=Math.min(pos+32768,end+1);
+   res.write(payload.subarray(pos,next));pos=next;
+   if(pos>end){clearInterval(tick);res.end();}
+  },12);
+  res.once('close',()=>clearInterval(tick));
+  return;
+ }
+ if(key==='/probe-timeout' && req.headers.range) return;
+ if(key==='/wrong-source') return res.end(Buffer.alloc(131072,9));
+ if(key==='/progress.m3u8')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4,5,6].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
  if(key==='/live.m3u8')return res.end('#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n/s1.ts\n');
  if(key==='/two.mpd'||key==='/gap.mpd')return res.end('<MPD type="static" mediaPresentationDuration="PT4S">'+[1,2].map(n=>'<Period start="PT'+((n-1)*(key==='/gap.mpd'?3:2))+'S" duration="PT2S"><AdaptationSet mimeType="video/mp2t"><Representation id="v'+n+'" bandwidth="30000" width="640" height="480"><SegmentList timescale="1" duration="2"><SegmentURL media="/s'+n+'.ts"/></SegmentList></Representation></AdaptationSet></Period>').join('')+'</MPD>');
  if(key==='/jump.m3u8'){res.writeHead(302,{Location:'http://127.0.0.1:'+hits.blockedPort+'/blocked'});return res.end();}
@@ -147,6 +175,70 @@ test('MCP real engine download, progress, list, batch, control and directory res
  assert.equal((await rpc('download_file',{url:f.url+'/denied',save_dir:'../unsafe'})).result.isError,true);
  assert.equal((await rpc('download_file',{url:f.url+'/denied'},{TURBO_MCP_READONLY:'1'})).result.isError,true);
  assert.equal(f.hits['/denied'],undefined);
+});
+test('HLS reports progress before the last segment is dispatched and preserves order',async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/progress.m3u8',threads:1});
+ await until(async()=> (await f.api('tasks/'+id)).downloaded>0);
+ assert.equal(f.hits['/s6.ts'],undefined);
+ const done=await until(async()=>{const s=await f.api('tasks/'+id);return s.status==='finished'&&s;});
+ assert.deepEqual(fs.readFileSync(done.save_path),Buffer.concat([1,2,3,4,5,6].map(i=>Buffer.alloc(2048,i))));
+});
+test('A configured speed limit remains effective during adaptive transfer',{timeout:20000},async t=>{
+ const f=await fixture(t), start=Date.now();
+ const {id}=await f.api('tasks',{url:f.url+'/ranges-capped',threads:16,speed_limit_bps:2*1024*1024});
+ const done=await until(async()=>{const s=await f.api('tasks/'+id);if(s.status==='failed')throw Error(s.error);return s.status==='finished'&&s;});
+ assert.ok(Date.now()-start>=3950);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done.save_path)).digest('hex'),f.hits.digest);
+});
+test('Adaptive ranges survive a real pause, restart and resume without overlapping writes',{timeout:30000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/ranges-file',threads:8});
+ await until(()=>f.hits.bounded>0);
+ await f.api('tasks/'+id+'/pause',{});
+ const paused=await until(async()=>{const s=await f.api('tasks/'+id);return s.status==='paused'&&s;});
+ assert.ok(paused.resumable && paused.downloaded>0);
+ await f.stop();await f.start();
+ await f.api('tasks/'+id+'/resume',{});
+ const done=await until(async()=>{const s=await f.api('tasks/'+id);if(s.status==='failed')throw Error(s.error);return s.status==='finished'&&s;});
+ assert.equal(f.hits.missingValidator,undefined);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done.save_path)).digest('hex'),f.hits.digest);
+});
+test('Three competing downloads respect each task limit and deliver separate verified files',async t=>{
+ const f=await fixture(t);
+ const jobs=await Promise.all([1,2,3].map(threads=>f.api('tasks',{url:f.url+'/ranges-'+threads,filename:threads+'.bin',threads})));
+ const done=await Promise.all(jobs.map(({id},i)=>until(async()=>{
+  const s=await f.api('tasks/'+id);
+  if(s.status==='failed')throw Error(s.error);
+  assert.ok(s.active_threads<=i+1);
+  return s.status==='finished'&&s;
+ })));
+ assert.equal(f.hits['/ranges-1'],1);
+ assert.equal(new Set(done.map(s=>s.save_path)).size,3);
+ for(const item of done){
+  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(item.save_path)).digest('hex'),f.hits.digest);
+ }
+});
+test('Split HTTP 503 waits for Retry-After then delivers the exact file',{timeout:25000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/ranges-backoff',threads:8});
+ const done=await until(async()=>{const s=await f.api('tasks/'+id);if(s.status==='failed')throw Error(s.error);return s.status==='finished'&&s;});
+ assert.ok(f.hits.retry-f.hits.refused>=990);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done.save_path)).digest('hex'),f.hits.digest);
+});
+test('Range with invalid final byte cannot be published',async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/ranges-wrong',filename:'bad.bin',threads:4});
+ await until(async()=> (await f.api('tasks/'+id)).status==='failed');
+ assert.ok(!fs.existsSync(path.join(f.out,'bad.bin')));
+});
+test('A slow mirror probe is still available when the fastest source fails SHA-256',async t=>{
+ const f=await fixture(t);
+ const sum=crypto.createHash('sha256').update(Buffer.alloc(131072,77)).digest('hex');
+ const dest=path.join(f.out,'fallback.bin');
+ await f.cli(['get',f.url+'/wrong-source','--mirror',f.url+'/probe-timeout','--sha256',sum,'--no-proxy','-o',dest]);
+ assert.equal(f.hits['/probe-timeout'],2);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex'),sum);
 });
 test('CLI mirror selection, SHA-256, throttled retry and log privacy',{timeout:35000},async t=>{
  const f=await fixture(t);

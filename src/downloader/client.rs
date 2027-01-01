@@ -168,7 +168,7 @@ fn build_http_client_inner(
         }
     }
     let mut builder = Client::builder()
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(super::budget::limit().min(16))
         .pool_idle_timeout(std::time::Duration::from_secs(20))
         .tcp_nodelay(true)
         .referer(false)
@@ -273,7 +273,7 @@ pub(super) async fn read_bounded_bytes(
     }
     let cap = resp
         .content_length()
-        .map(|n| (n as usize).min(max_bytes).min(256 * 1024))
+        .map(|n| (n as usize).min(max_bytes).min(4 * 1024 * 1024))
         .unwrap_or(8 * 1024);
     let read_fut = async move {
         let mut buf = Vec::with_capacity(cap);
@@ -922,8 +922,15 @@ pub async fn probe_replacement_url(
 }
 
 pub(super) fn parse_content_range_bounds(header: Option<&str>) -> Option<(u64, u64, u64)> {
+    parse_file_range(header, None)
+}
+
+pub(super) fn parse_file_range(
+    header: Option<&str>,
+    known_total: Option<u64>,
+) -> Option<(u64, u64, u64)> {
     let h = header?.trim();
-    let rest = if h.len() >= 6 && h[..6].eq_ignore_ascii_case("bytes ") {
+    let rest = if h.get(..6)?.eq_ignore_ascii_case("bytes ") {
         &h[6..]
     } else {
         return None;
@@ -932,7 +939,10 @@ pub(super) fn parse_content_range_bounds(header: Option<&str>) -> Option<(u64, u
     let (start_str, end_str) = range_part.trim().split_once('-')?;
     let start = start_str.trim().parse::<u64>().ok()?;
     let end = end_str.trim().parse::<u64>().ok()?;
-    let total = total_str.trim().parse::<u64>().ok()?;
+    let total = match total_str.trim() {
+        "*" => known_total?,
+        n => n.parse::<u64>().ok()?,
+    };
     if start > end || end >= total {
         return None;
     }
