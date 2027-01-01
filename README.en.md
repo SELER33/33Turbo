@@ -5,7 +5,7 @@
 # ⚡ 33Turbo
 
 **High-Speed Multi-Connection Browser Download Manager for Windows**  
-Single-file `33Turbo.exe` (~4.4 MB, zero runtime / zero FFmpeg dependencies, no console window) · Chrome & Edge MV3 Extension
+Single-file `33Turbo.exe` (~4.8 MB, zero runtime / zero FFmpeg dependencies, no console window) · Chrome & Edge MV3 Extension
 
 [简体中文](README.md) | **English**
 
@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.4 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **v1.6.3 STB (stable)** saves directly to the local download folder by default. The extension waits for slow servers and confirms that queued jobs have been saved. You can leave files under 1 MB in the browser. Open a completed task’s folder to bring Explorer to the front and select the file.
+> **v1.6.4 STB (stable)** distributes work according to measured connection speeds. Faster connections can take on more of a slow connection’s remaining data. Video segment downloads and mirror selection also spend less time waiting.
 
 ## ✨ Preview
 
@@ -36,7 +36,7 @@ Single-file `33Turbo.exe` (~4.4 MB, zero runtime / zero FFmpeg dependencies, no 
 
 | Area | What 33Turbo Delivers |
 | :--- | :--- |
-| **🚀 Adaptive Multi-Connection** | **HTTP/1.1 true multi-connection (up to 64 sockets)** + automatic **ALPN HTTP/2 fallback** + **dynamic 40% tail work-stealing** + 302 CDN caching; scales concurrency to available system memory and honors `Retry-After` on `429`/`503` throttling |
+| **🚀 Adaptive Multi-Connection** | **HTTP/1.1 true multi-connection (up to 64 sockets)** + automatic **ALPN HTTP/2 fallback** + **throughput-based range scheduling** + 302 CDN caching; scales concurrency to available system memory and honors `Retry-After` on `429`/`503` throttling |
 | **🎬 Deep Web Media & Muxer** | Combines network responses, player events, and embedded frames (putting **currently playing videos first**), plus on-demand **Deep Scan** and extensionless HLS/DASH support; shows thumbnails, duration, resolution, FPS, codecs & size, with filtering, sorting, **per-video quality overrides**, continuous multi-period DASH assembly, AES-128 decryption, and pure-Rust lossless MP4 muxing (no FFmpeg required) |
 | **♻️ Encrypted Resume & Refresh** | Persists resume data encrypted via **Windows DPAPI**, validates with `If-Range`, pauses safely on low disk space, and reuses verified media fragments across restarts ([Streaming Resume](STREAMING-RESUME.md)); one-click **Refresh URL** recovers expired pre-signed links |
 | **📋 Queue Ordering & Clean UI** | Popup adapts to the browser's light/dark theme; supports **Pause all / Start all**, **drag-to-reorder (`⠿`) or move-to-front** across paused and waiting tasks (persisted across restarts), batch/wildcard URL import (`part_[01-10].zip`), up to 8 backup mirrors + SHA-256 verification right in the popup, 6-second speed test, and one-click standard error code copy |
@@ -81,7 +81,7 @@ Upgrading resets browser list synchronization to off. Re-enable it in Settings i
 
 1. **HTTP/1.1 Multi-Connection + ALPN HTTP/2 Fallback**: Browsers multiplex `*.githubusercontent.com` downloads onto a single HTTP/2 TCP connection, causing throughput to collapse under high RTT or packet loss. 33Turbo opens independent TCP/TLS sockets by default and automatically falls back to HTTP/2 via Windows SChannel if a server rejects HTTP/1.1.
 2. **Memory-Aware Concurrency Budget**: Scales shared-engine connection caps dynamically based on physical and available RAM (up to 64 sockets), throttling only new ranges without killing active transfers; honors `Retry-After` on HTTP `429`/`503`.
-3. **Dynamic 40% Tail Work-Stealing & Stall Recovery**: Splits **40%** off the slowest active range (`≥ 256 KiB`) whenever throughput dips, preventing 99% tail stalls; reconnects sluggish sockets at the exact downloaded byte offset.
+3. **Adaptive range scheduling** uses connection setup time, measured transfer rates and remaining bytes to decide when to split a range. Each batch adds up to four connections with at least `256 KiB` per new range. The engine pauses expansion when overall speed levels off.
 4. **CDN Racing & 302 Caching**: Caches resolved CDN endpoints and races up to 4 cookieless HTTPS backup routes on supported video hosts to pick the fastest stream.
 5. **Offset Single-File Writes & Native Windows TLS**: Writes directly via `FileExt::seek_write` into a single `.turbodl` file and trusts the Windows root certificate store (compatible with corporate proxies and Watt Toolkit / Steam++).
 
