@@ -3,9 +3,10 @@ use super::client::{
     is_presigned_url_expired, parse_presigned_url_expiry, parse_total_from_content_range,
     refresh_redirected_url, send_file, should_use_browser_handover, version_label,
 };
+use super::io_writer::DiskWriter;
 use super::storage::{
     append_log, check_disk_space, infer_filename_from_url, parse_content_disposition,
-    sanitize_filename, unique_target_path, write_all_at,
+    sanitize_filename, unique_target_path,
 };
 use super::types::{ControlSignal, DownloadRequest, SegmentState, SharedTask, SpeedLimiter};
 use super::{
@@ -18,8 +19,9 @@ use reqwest::header::{
     HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
 };
 use reqwest::{Client, StatusCode};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -49,10 +51,12 @@ pub(super) fn spawn_worker(
     };
 
     tokio::spawn(async move {
-        let mirror_idx = picked_mirror.as_ref().map(|m| m.0);
+        let mirror_idx = picked_mirror
+            .as_ref()
+            .map(|m| Arc::new(AtomicUsize::new(m.0)));
         let _guard = WorkerGuard {
             shared: shared.clone(),
-            mirror_idx,
+            mirror_idx: mirror_idx.clone(),
         };
         let mut control = ctrl_rx.clone();
         if *control.borrow() != ControlSignal::Run {
@@ -68,20 +72,21 @@ pub(super) fn spawn_worker(
             _ = control.changed() => return,
         };
         tokio::select! {_=control.changed()=>{},_=worker_run(
-            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx, picked_mirror,
+            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx, picked_mirror, mirror_idx,
         )=>{}}
     });
 }
 
 struct WorkerGuard {
     shared: Arc<Mutex<SharedTask>>,
-    mirror_idx: Option<usize>,
+    mirror_idx: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.shared.lock() {
-            if let Some(m) = self.mirror_idx {
+            if let Some(ref m_cell) = self.mirror_idx {
+                let m = m_cell.load(Ordering::Relaxed);
                 if let Some(slot) = st.mirror_pool.get_mut(m) {
                     slot.active = slot.active.saturating_sub(1);
                 }
@@ -92,87 +97,39 @@ impl Drop for WorkerGuard {
     }
 }
 
-fn write_slice_to_task(
-    bytes: &[u8],
-    shared: &Arc<Mutex<SharedTask>>,
-    file_handle: &File,
-    seg_id: usize,
-    gen: u64,
-    is_locked: &mut bool,
-) -> Result<bool, String> {
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-    let write_plan = {
-        let mut st = lock_or_recover(shared);
-        st.consecutive_failures = 0;
-        let idx = match st.find_segment_index(seg_id, gen) {
-            Some(i) => i,
-            None => return Ok(true),
-        };
-        let undone = st.segment_undone(idx);
-        if undone == 0 {
-            st.segments[idx].state = SegmentState::Finished;
-            st.wake.notify_one();
-            return Ok(true);
-        }
-        let take = (bytes.len() as u64).min(undone) as usize;
-        let offset = st.segments[idx].start + st.segments[idx].done;
-        st.segments[idx].in_flight = take as u64;
-        (offset, take)
-    };
-
-    let (offset, take) = write_plan;
-    if let Err(e) = write_all_at(file_handle, &bytes[..take], offset) {
-        let mut st = lock_or_recover(shared);
-        if let Some(idx) = st.find_segment_index(seg_id, gen) {
-            st.segments[idx].in_flight = 0;
-        }
-        st.fatal_error = Some(if matches!(e.raw_os_error(), Some(112 | 39)) {
-            "磁盘空间不足".into()
-        } else {
-            format!("写入磁盘失败: {}", e)
-        });
-        return Err(e.to_string());
-    }
-
-    let mut st = lock_or_recover(shared);
-    *is_locked = st.split_locked;
-    if let Some(idx) = st.find_segment_index(seg_id, gen) {
-        st.segments[idx].in_flight = 0;
-        let take = take as u64;
-        debug_assert!(take <= st.segment_undone(idx));
-        if st.segments[idx].done == 0 {
-            st.wake.notify_one();
-        }
-        st.segments[idx].done += take;
-        st.segments[idx].fail_count = 0;
-        st.downloaded += take;
-        if st.total_size.is_some() && st.segment_undone(idx) == 0 {
-            st.segments[idx].state = SegmentState::Finished;
-            st.wake.notify_one();
-            return Ok(true);
-        }
-        Ok(false)
-    } else {
-        Ok(true)
-    }
-}
-
-fn flush_write_buf(
+async fn flush_write_buf(
     write_buf: &mut Vec<u8>,
     shared: &Arc<Mutex<SharedTask>>,
-    file_handle: &File,
+    disk_writer: &DiskWriter,
     seg_id: usize,
     gen: u64,
     is_locked: &mut bool,
 ) -> Result<bool, String> {
-    if write_buf.is_empty() {
-        return Ok(false);
+    if !write_buf.is_empty() {
+        let data = std::mem::take(write_buf);
+        let done = disk_writer
+            .enqueue_slice(shared, data, seg_id, gen, is_locked)
+            .await?;
+        write_buf.reserve(WRITE_COALESCE_BYTES);
+        if done {
+            disk_writer.flush().await?;
+            return Ok(true);
+        }
     }
-    let res = write_slice_to_task(write_buf, shared, file_handle, seg_id, gen, is_locked);
-    write_buf.clear();
-    res
+    Ok(false)
+}
+
+async fn flush_write_buf_and_sync(
+    write_buf: &mut Vec<u8>,
+    shared: &Arc<Mutex<SharedTask>>,
+    disk_writer: &DiskWriter,
+    seg_id: usize,
+    gen: u64,
+    is_locked: &mut bool,
+) -> Result<bool, String> {
+    let done = flush_write_buf(write_buf, shared, disk_writer, seg_id, gen, is_locked).await?;
+    disk_writer.flush().await?;
+    Ok(done)
 }
 
 fn note_mirror_transient_failure(shared: &Arc<Mutex<SharedTask>>, mirror_idx: Option<usize>) {
@@ -202,31 +159,56 @@ async fn worker_run(
     limiter: Arc<SpeedLimiter>,
     ctrl_rx: watch::Receiver<ControlSignal>,
     picked_mirror: Option<(usize, String, Option<String>, Option<String>)>,
+    guard_mirror: Option<Arc<AtomicUsize>>,
 ) -> Result<(), String> {
-    let mirror_idx = picked_mirror.as_ref().map(|m| m.0);
-    let mirror_etag = picked_mirror.as_ref().and_then(|m| m.2.clone());
-    let mirror_lm = picked_mirror.as_ref().and_then(|m| m.3.clone());
+    let public_only = lock_or_recover(&shared).public_only;
+    let mut mirror_idx = picked_mirror.as_ref().map(|m| m.0);
+    let mut mirror_url = picked_mirror.as_ref().map(|m| m.1.clone());
+    let mut mirror_etag = picked_mirror.as_ref().and_then(|m| m.2.clone());
+    let mut mirror_lm = picked_mirror.as_ref().and_then(|m| m.3.clone());
+    let mut first_request = true;
+    let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+
+    'piece_loop: loop {
     let (url, start_offset, range_end, timeout_ms) = {
-        let st = lock_or_recover(&shared);
+        let mut st = lock_or_recover(&shared);
         let idx = match st.find_segment_index(seg_id, gen) {
             Some(i) => i,
             None => return Ok(()),
         };
-        let seg = &st.segments[idx];
+        let seg_start = st.segments[idx].start;
+        let seg_done = st.segments[idx].done;
+        let seg_fail_count = st.segments[idx].fail_count;
+        let start_offset = seg_start + seg_done;
         let connect_ms = st.connect_timeout_ms();
-        let timeout = (connect_ms.saturating_mul(1 + seg.fail_count as u64))
+        let timeout = (connect_ms.saturating_mul(1 + seg_fail_count as u64))
             .clamp(BASE_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS);
-        // Bound interior ranges so the response can finish cleanly and its
-        // connection can be reused. Keep signed streams open for 403 recovery.
-        let range_end = (st.supports_range == Some(true)
+        // Bound Range requests into adaptive Keep-Alive chunks (2..=8 MiB) so
+        // responses finish cleanly and Hyper reuses warm sockets without RSTs.
+        // Keep signed streams open for 403 recovery.
+        let range_end = if st.supports_range == Some(true)
             && st.url_expires_at.is_none()
-            && idx + 1 < st.segments.len())
-            .then(|| st.segment_end(idx));
-        let chosen_url = picked_mirror
-            .as_ref()
-            .map(|m| m.1.clone())
+            && (!is_first || idx + 1 < st.segments.len())
+        {
+            let seg_end = st.segment_end(idx);
+            if st.total_size.is_some() && start_offset > seg_end {
+                st.segments[idx].state = SegmentState::Finished;
+                st.wake.notify_one();
+                return Ok(());
+            }
+            if !is_first {
+                let piece_cap = st.adaptive_piece_bytes();
+                Some(seg_end.min(start_offset.saturating_add(piece_cap.saturating_sub(1))))
+            } else {
+                Some(seg_end)
+            }
+        } else {
+            None
+        };
+        let chosen_url = mirror_url
+            .clone()
             .unwrap_or_else(|| st.effective_url.clone());
-        (chosen_url, seg.start + seg.done, range_end, timeout)
+        (chosen_url, start_offset, range_end, timeout)
     };
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
@@ -299,6 +281,8 @@ async fn worker_run(
                     return Err(detail);
                 }
             }
+            super::dns::penalize_host(&url, public_only);
+            super::dns::invalidate_host(&url, public_only);
             note_mirror_transient_failure(&shared, mirror_idx);
             if try_reclaim_failed_split(&shared, seg_id, gen, &detail) {
                 return Ok(());
@@ -307,6 +291,8 @@ async fn worker_run(
             return Err(detail);
         }
         Err(_) => {
+            super::dns::penalize_host(&url, public_only);
+            super::dns::invalidate_host(&url, public_only);
             note_mirror_transient_failure(&shared, mirror_idx);
             if try_reclaim_failed_split(&shared, seg_id, gen, "connect timeout") {
                 return Ok(());
@@ -324,6 +310,7 @@ async fn worker_run(
 
     let status = resp.status();
     if matches!(status.as_u16(), 429 | 503) {
+        super::ramp::forget_origin(&url, public_only);
         let mut st = lock_or_recover(&shared);
         st.dynamic_limit = (st.dynamic_limit / 2).max(1);
         let now = Instant::now();
@@ -482,6 +469,11 @@ async fn worker_run(
     }
 
     let connect_elapsed_ms = connect_started.elapsed().as_millis() as u64;
+    if first_request {
+        if let Some(addr) = resp.remote_addr() {
+            super::dns::note_connect_ok(&url, public_only, addr.ip(), connect_elapsed_ms);
+        }
+    }
     let resp_protocol = version_label(resp.version());
     let final_url = resp.url().to_string();
     let content_length = resp.content_length();
@@ -507,7 +499,7 @@ async fn worker_run(
         .map(|s| s.to_string());
 
     // Handle initial response metadata OR validate Range 206 response for split/resumed workers.
-    let file_handle: Arc<File> = {
+    let disk_writer: Arc<DiskWriter> = {
         let mut st = lock_or_recover(&shared);
         if super::flow::html(&resp) {
             let target = req
@@ -581,8 +573,10 @@ async fn worker_run(
                 return Err("range identity changed".into());
             }
         }
-        st.connect_total_ms += connect_elapsed_ms;
-        st.connect_count += 1;
+        if first_request {
+            st.connect_total_ms += connect_elapsed_ms;
+            st.connect_count += 1;
+        }
         if st.negotiated_protocol.is_none() || resp_protocol == "HTTP/2" {
             st.negotiated_protocol = Some(resp_protocol);
         }
@@ -687,7 +681,9 @@ async fn worker_run(
                 }
             }
             let arc_file = Arc::new(file);
-            st.file = Some(arc_file.clone());
+            let dw = DiskWriter::spawn(arc_file.clone(), shared.clone());
+            st.file = Some(arc_file);
+            st.disk_writer = Some(dw.clone());
             st.temp_path = Some(temp_path);
             st.final_path = Some(final_path);
             st.filename = final_filename;
@@ -698,7 +694,7 @@ async fn worker_run(
                 }
                 return Ok(());
             }
-            arc_file
+            dw
         } else {
             // Non-first range worker: verify server actually honored Range request & file total didn't change.
             if let (Some(expected_total), Some(got_total)) = (st.total_size, content_range_total) {
@@ -792,8 +788,8 @@ async fn worker_run(
                     st.supports_range = Some(true);
                 }
             }
-            match st.file.clone() {
-                Some(f) => f,
+            match st.disk_writer.clone() {
+                Some(dw) => dw,
                 None => return Ok(()),
             }
         }
@@ -806,16 +802,27 @@ async fn worker_run(
         st.split_locked
     };
 
+    let expected_piece_bytes = range_end.map(|e| e.saturating_sub(start_offset).saturating_add(1));
+    let mut chunk_bytes_read: u64 = 0;
+    let chunk_started = Instant::now();
     let mut stream = resp.bytes_stream();
     let mut last_recv = Instant::now();
-    let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+    write_buf.clear();
     let mut last_flush = Instant::now();
     let mut flushed_once = false;
 
     loop {
         if *ctrl_rx.borrow() != ControlSignal::Run {
             if *ctrl_rx.borrow() == ControlSignal::Pause {
-                let _ = flush_write_buf(&mut write_buf, &shared, &file_handle, seg_id, gen, &mut is_locked);
+                let _ = flush_write_buf_and_sync(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await;
             }
             return Ok(());
         }
@@ -836,8 +843,15 @@ async fn worker_run(
         let chunk = match chunk_res {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(Some(Err(e))) => {
-                if let Ok(true) =
-                    flush_write_buf(&mut write_buf, &shared, &file_handle, seg_id, gen, &mut is_locked)
+                if let Ok(true) = flush_write_buf_and_sync(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await
                 {
                     return Ok(());
                 }
@@ -853,22 +867,76 @@ async fn worker_run(
                 return Err(detail);
             }
             Ok(None) => {
-                if flush_write_buf(&mut write_buf, &shared, &file_handle, seg_id, gen, &mut is_locked)? {
+                if flush_write_buf_and_sync(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await?
+                {
                     return Ok(());
                 }
+                drop(stream);
                 // Stream reached EOF
-                let mut st = lock_or_recover(&shared);
-                if st.total_size.is_none() {
-                    st.unknown_size_done = true;
-                    if let Some(idx) = st.find_segment_index(seg_id, gen) {
-                        st.segments[idx].state = SegmentState::Finished;
+                let should_continue = {
+                    let mut st = lock_or_recover(&shared);
+                    if st.total_size.is_none() {
+                        st.unknown_size_done = true;
+                        if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                            st.segments[idx].state = SegmentState::Finished;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                    let Some(idx) = st.find_segment_index(seg_id, gen) else {
+                        return Ok(());
+                    };
                     if st.segment_undone(idx) == 0 {
                         st.segments[idx].state = SegmentState::Finished;
                         return Ok(());
+                    }
+                    if !is_first
+                        && expected_piece_bytes == Some(chunk_bytes_read)
+                        && chunk_bytes_read > 0
+                    {
+                        let elapsed = chunk_started.elapsed().as_secs_f64();
+                        if chunk_bytes_read >= 64 * 1024 && elapsed >= 0.02 {
+                            let bps = (chunk_bytes_read as f64 / elapsed) as u64;
+                            st.last_per_stream_bps = if st.last_per_stream_bps == 0 {
+                                bps
+                            } else {
+                                st.last_per_stream_bps.saturating_mul(7) / 10
+                                    + bps.saturating_mul(3) / 10
+                            };
+                            if let Some(m) = mirror_idx {
+                                st.note_mirror_rate(m, bps);
+                            }
+                        }
+                        if let Some(m) = mirror_idx {
+                            if let Some((best_idx, best_bps)) = st.fastest_healthy_mirror(Some(m)) {
+                                let (cur_healthy, cur_bps) = st
+                                    .mirror_pool
+                                    .get(m)
+                                    .map(|s| (s.healthy, s.ewma_bps))
+                                    .unwrap_or((false, 0));
+                                if !cur_healthy || cur_bps.saturating_mul(4) < best_bps {
+                                    if let Some((new_idx, new_url, new_etag, new_lm)) =
+                                        st.swap_mirror(m, best_idx)
+                                    {
+                                        mirror_idx = Some(new_idx);
+                                        mirror_url = Some(new_url);
+                                        mirror_etag = new_etag;
+                                        mirror_lm = new_lm;
+                                        if let Some(ref cell) = guard_mirror {
+                                            cell.store(new_idx, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        true
                     } else {
                         st.segments[idx].state = SegmentState::Error;
                         st.segments[idx].fail_count += 1;
@@ -876,17 +944,31 @@ async fn worker_run(
                         st.last_error = Some("连接提前 EOF，等待接力续传".to_string());
                         return Err("连接提前 EOF，等待接力续传".to_string());
                     }
+                };
+                if should_continue {
+                    first_request = false;
+                    continue 'piece_loop;
                 }
                 return Ok(());
             }
             Err(_) => {
                 if !write_buf.is_empty() {
-                    if flush_write_buf(&mut write_buf, &shared, &file_handle, seg_id, gen, &mut is_locked)? {
+                    if flush_write_buf(
+                        &mut write_buf,
+                        &shared,
+                        &disk_writer,
+                        seg_id,
+                        gen,
+                        &mut is_locked,
+                    )
+                    .await?
+                    {
                         return Ok(());
                     }
                     last_flush = Instant::now();
                     continue;
                 }
+                let _ = disk_writer.flush().await;
                 note_mirror_transient_failure(&shared, mirror_idx);
                 mark_segment_error(
                     &shared,
@@ -905,6 +987,7 @@ async fn worker_run(
 
         let elapsed_ms = last_recv.elapsed().as_millis() as u64;
         let chunk_len = chunk.len();
+        chunk_bytes_read += chunk_len as u64;
         // The outer select in spawn_worker already handles cancellation.
         let unlimited = limiter.unlimited();
         if !unlimited {
@@ -912,7 +995,10 @@ async fn worker_run(
         }
 
         if write_buf.is_empty() && (!flushed_once || !unlimited || chunk_len >= WRITE_COALESCE_BYTES) {
-            if write_slice_to_task(&chunk, &shared, &file_handle, seg_id, gen, &mut is_locked)? {
+            if disk_writer
+                .enqueue_slice(&shared, chunk.to_vec(), seg_id, gen, &mut is_locked)
+                .await?
+            {
                 return Ok(());
             }
             flushed_once = true;
@@ -924,7 +1010,16 @@ async fn worker_run(
                 || write_buf.len() >= WRITE_COALESCE_BYTES
                 || last_flush.elapsed() >= WRITE_COALESCE_MAX_WAIT
             {
-                if flush_write_buf(&mut write_buf, &shared, &file_handle, seg_id, gen, &mut is_locked)? {
+                if flush_write_buf(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await?
+                {
                     return Ok(());
                 }
                 flushed_once = true;
@@ -937,7 +1032,15 @@ async fn worker_run(
         // Trigger slow-stream circuit breaker AFTER persisting the already-received bytes so nothing is wasted!
         // Skip aggressive slow-stream disconnects when split_locked (URL expired -> reconnecting would fail with 403!).
         if !is_locked && elapsed_ms > SLOW_CIRCUIT_MIN_MS && elapsed_ms > chunk_len as u64 {
-            let _ = flush_write_buf(&mut write_buf, &shared, &file_handle, seg_id, gen, &mut is_locked);
+            let _ = flush_write_buf_and_sync(
+                &mut write_buf,
+                &shared,
+                &disk_writer,
+                seg_id,
+                gen,
+                &mut is_locked,
+            )
+            .await;
             mark_segment_error(
                 &shared,
                 seg_id,
@@ -947,6 +1050,7 @@ async fn worker_run(
             );
             return Err("slow stream circuit breaker".to_string());
         }
+    }
     }
 }
 
@@ -971,6 +1075,7 @@ fn try_reclaim_failed_split(
             st.segments[idx - 1].state,
             SegmentState::Downloading | SegmentState::Connecting
         )
+        && st.segments[idx - 1].in_flight < st.segment_undone(idx - 1)
     {
         st.segments.remove(idx);
         st.split_cooldown_until = Some(Instant::now() + Duration::from_secs(3));

@@ -261,10 +261,12 @@ pub(super) struct MirrorSlot {
     pub(super) active: usize,
     pub(super) failures: u32,
     pub(super) healthy: bool,
+    pub(super) ewma_bps: u64,
 }
 
 pub(super) struct SharedTask {
     pub(super) wake: Arc<tokio::sync::Notify>,
+    pub(super) public_only: bool,
     pub(super) original_url: String,
     pub(super) effective_url: String,
     pub(super) url_expires_at: Option<Instant>,
@@ -286,6 +288,7 @@ pub(super) struct SharedTask {
     pub(super) segments: Vec<Segment>,
     pub(super) next_segment_id: usize,
     pub(super) active_workers: usize,
+    pub(super) last_per_stream_bps: u64,
     pub(super) connect_total_ms: u64,
     pub(super) connect_count: u64,
     pub(super) consecutive_failures: usize,
@@ -293,6 +296,7 @@ pub(super) struct SharedTask {
     pub(super) last_error: Option<String>,
     pub(super) fatal_error: Option<String>,
     pub(super) file: Option<Arc<File>>,
+    pub(super) disk_writer: Option<Arc<super::io_writer::DiskWriter>>,
     pub(super) temp_path: Option<PathBuf>,
     pub(super) final_path: Option<PathBuf>,
     pub(super) filename: String,
@@ -311,12 +315,38 @@ impl SharedTask {
         let chosen = if is_first && self.mirror_pool[0].healthy {
             0
         } else {
-            self.mirror_pool
+            let max_ewma = self
+                .mirror_pool
+                .iter()
+                .filter(|m| m.healthy)
+                .map(|m| m.ewma_bps)
+                .max()
+                .unwrap_or(0);
+            let idle_threshold = max_ewma / 4;
+            let warm_idle = self
+                .mirror_pool
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.healthy)
-                .min_by_key(|(i, m)| (m.active, m.failures, *i))
-                .map(|(i, _)| i)?
+                .filter(|(_, m)| m.healthy && m.active == 0 && m.ewma_bps >= idle_threshold)
+                .max_by_key(|(i, m)| (m.ewma_bps >> m.failures.min(4), std::cmp::Reverse(*i)))
+                .map(|(i, _)| i);
+            warm_idle.or_else(|| {
+                self.mirror_pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.healthy)
+                    .max_by_key(|(i, m)| {
+                        let weight = (m.ewma_bps.max(64 * 1024) / (m.active as u64 + 1))
+                            >> m.failures.min(4);
+                        (
+                            weight,
+                            std::cmp::Reverse(m.active),
+                            std::cmp::Reverse(m.failures),
+                            std::cmp::Reverse(*i),
+                        )
+                    })
+                    .map(|(i, _)| i)
+            })?
         };
         let slot = &mut self.mirror_pool[chosen];
         slot.active += 1;
@@ -325,6 +355,47 @@ impl SharedTask {
             slot.url.clone(),
             slot.etag.clone(),
             slot.last_modified.clone(),
+        ))
+    }
+
+    pub(super) fn note_mirror_rate(&mut self, idx: usize, bps: u64) {
+        if let Some(slot) = self.mirror_pool.get_mut(idx) {
+            slot.ewma_bps = if slot.ewma_bps == 0 {
+                bps
+            } else {
+                slot.ewma_bps.saturating_mul(7) / 10 + bps.saturating_mul(3) / 10
+            };
+            slot.failures = slot.failures.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn fastest_healthy_mirror(&self, exclude_idx: Option<usize>) -> Option<(usize, u64)> {
+        self.mirror_pool
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| m.healthy && Some(*i) != exclude_idx)
+            .max_by_key(|(_, m)| m.ewma_bps)
+            .map(|(i, m)| (i, m.ewma_bps))
+    }
+
+    pub(super) fn swap_mirror(
+        &mut self,
+        old_idx: usize,
+        new_idx: usize,
+    ) -> Option<(usize, String, Option<String>, Option<String>)> {
+        if old_idx == new_idx || !self.mirror_pool.get(new_idx)?.healthy {
+            return None;
+        }
+        if let Some(old_slot) = self.mirror_pool.get_mut(old_idx) {
+            old_slot.active = old_slot.active.saturating_sub(1);
+        }
+        let new_slot = &mut self.mirror_pool[new_idx];
+        new_slot.active += 1;
+        Some((
+            new_idx,
+            new_slot.url.clone(),
+            new_slot.etag.clone(),
+            new_slot.last_modified.clone(),
         ))
     }
 
@@ -368,6 +439,19 @@ impl SharedTask {
 
     pub(super) fn connect_timeout_ms(&self) -> u64 {
         self.setup_ms().max(BASE_CONNECT_TIMEOUT_MS)
+    }
+
+    pub(super) fn adaptive_piece_bytes(&self) -> u64 {
+        const MIN_PIECE: u64 = 2 * 1024 * 1024;
+        const DEFAULT_PIECE: u64 = 4 * 1024 * 1024;
+        const MAX_PIECE: u64 = 8 * 1024 * 1024;
+        if self.last_per_stream_bps == 0 {
+            DEFAULT_PIECE
+        } else {
+            self.last_per_stream_bps
+                .saturating_mul(2)
+                .clamp(MIN_PIECE, MAX_PIECE)
+        }
     }
 
     pub(super) fn find_segment_index(&self, seg_id: usize, gen: u64) -> Option<usize> {
@@ -478,6 +562,90 @@ impl SpeedLimiter {
         }
     }
 }
+#[test]
+fn mirror_pick_prefers_ewma_weighted_and_warms_idle_peers() {
+    let mut st = SharedTask {
+        wake: Arc::new(tokio::sync::Notify::new()),
+        public_only: false,
+        original_url: "https://a.example/file.bin".into(),
+        effective_url: "https://a.example/file.bin".into(),
+        url_expires_at: None,
+        split_locked: false,
+        dynamic_limit: 8,
+        retry_until: None,
+        throttled_until: None,
+        split_cooldown_until: None,
+        last_url_refresh_at: None,
+        total_size: Some(10 * 1024 * 1024),
+        supports_range: Some(true),
+        use_handover: false,
+        http2_fallback: false,
+        request_http2_fallback: false,
+        negotiated_protocol: None,
+        etag: None,
+        last_modified: None,
+        downloaded: 0,
+        segments: Vec::new(),
+        next_segment_id: 1,
+        active_workers: 0,
+        last_per_stream_bps: 0,
+        connect_total_ms: 0,
+        connect_count: 0,
+        consecutive_failures: 0,
+        total_failures: 0,
+        last_error: None,
+        fatal_error: None,
+        file: None,
+        disk_writer: None,
+        temp_path: None,
+        final_path: None,
+        filename: "file.bin".into(),
+        unknown_size_done: false,
+        mirror_pool: vec![
+            MirrorSlot {
+                url: "https://fast.example/f".into(),
+                etag: None,
+                last_modified: None,
+                active: 0,
+                failures: 0,
+                healthy: true,
+                ewma_bps: 10 * 1024 * 1024,
+            },
+            MirrorSlot {
+                url: "https://mid.example/f".into(),
+                etag: None,
+                last_modified: None,
+                active: 0,
+                failures: 0,
+                healthy: true,
+                ewma_bps: 4 * 1024 * 1024,
+            },
+            MirrorSlot {
+                url: "https://slow.example/f".into(),
+                etag: None,
+                last_modified: None,
+                active: 0,
+                failures: 0,
+                healthy: true,
+                ewma_bps: 512 * 1024,
+            },
+        ],
+    };
+
+    // First worker picks slot 0; second warms idle slot 1 (>= 25% of max_ewma)
+    assert_eq!(st.pick_mirror(true).unwrap().0, 0);
+    assert_eq!(st.pick_mirror(false).unwrap().0, 1);
+    // Slot 2 is < 25% of max_ewma (512 KiB < 2.5 MiB), so 3rd worker stacks on slot 0 (10/2=5 MiB > 4/2=2 MiB)
+    assert_eq!(st.pick_mirror(false).unwrap().0, 0);
+    assert_eq!(st.fastest_healthy_mirror(Some(2)), Some((0, 10 * 1024 * 1024)));
+    st.note_mirror_rate(2, 12 * 1024 * 1024);
+    assert!(st.mirror_pool[2].ewma_bps > 3 * 1024 * 1024);
+    let swapped = st.swap_mirror(0, 2).unwrap();
+    assert_eq!(swapped.0, 2);
+    assert_eq!(st.mirror_pool[0].active, 1);
+    assert_eq!(st.mirror_pool[2].active, 1);
+}
+
 #[tokio::test]
 async fn large_fragment_with_shared_limit_finishes() {
     let a = SpeedLimiter::new(0, 1048576);

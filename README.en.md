@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.8 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **v1.6.5 STB (stable)** accelerates high-RTT weak-network ramping (immediate Wave 1 expansion on `Accept-Ranges: bytes`, RTT-aware settle/sampling windows, freed-slot replenishment), adds 256 KiB per-worker write coalescing and NTFS sparse pre-allocation, cached multi-IP CDN dispersion, and verified multi-mirror striped downloads.
+> **v1.6.5 STB (stable)** keeps Wave 1 as a single `Range` probe to stay safe under `503` limits, then fans out multi-segment Wave 2+ (`2 → 8 → 16 → 24 → 32`) with a 600s origin concurrency cache and freed-slot replenishment; adds a dedicated async `DiskWriter` with 128 KiB / 16 ms write coalescing, adaptive bounded Keep-Alive range pulls (`2–8 MiB`), a 60s idle pool, up to 32 concurrent HLS/DASH segments with async non-`fsync` segment storage, a 60s DNS cache with failure penalties and IPv4/IPv6 latency preference, and SHA-256/prefix-verified EWMA rate-weighted multi-mirror striping.
 
 ## ✨ Preview
 
@@ -81,7 +81,7 @@ Upgrading resets browser list synchronization to off. Re-enable it in Settings i
 
 1. **HTTP/1.1 Multi-Connection + ALPN HTTP/2 Fallback**: Browsers multiplex `*.githubusercontent.com` downloads onto a single HTTP/2 TCP connection, causing throughput to collapse under high RTT or packet loss. 33Turbo opens independent TCP/TLS sockets by default and automatically falls back to HTTP/2 via Windows SChannel if a server rejects HTTP/1.1.
 2. **Memory-Aware Concurrency Budget**: Scales shared-engine connection caps dynamically based on physical and available RAM (up to 64 sockets), throttling only new ranges without killing active transfers; honors `Retry-After` on HTTP `429`/`503`.
-3. **Adaptive range scheduling** uses connection setup time, measured transfer rates and remaining bytes to decide when to split a range. Each batch adds up to four connections with at least `256 KiB` per new range. The engine pauses expansion when overall speed levels off.
+3. **Adaptive range scheduling** keeps Wave 1 as a single `Range` probe, then fans out Wave 2+ (`2 → 8 → 16 → 24 → 32`, at least `256 KiB` per range) using connection setup latency, measured rates, and a 600s origin cache, paired with a dedicated async `DiskWriter` and bounded Keep-Alive range pulls (`2–8 MiB`). Expansion pauses when aggregate speed plateaus while freed slots replenish immediately.
 4. **CDN Racing & 302 Caching**: Caches resolved CDN endpoints and races up to 4 cookieless HTTPS backup routes on supported video hosts to pick the fastest stream.
 5. **Offset Single-File Writes & Native Windows TLS**: Writes directly via `FileExt::seek_write` into a single `.turbodl` file and trusts the Windows root certificate store (compatible with corporate proxies and Watt Toolkit / Steam++).
 

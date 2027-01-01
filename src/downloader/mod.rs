@@ -5,6 +5,7 @@ mod dns;
 mod dual;
 pub(crate) mod flow;
 mod hls;
+mod io_writer;
 pub(crate) mod media;
 mod mp4mux;
 mod ramp;
@@ -248,8 +249,10 @@ async fn run_http_download_inner(
         let use_ho =
             should_use_browser_handover(cp.browser_handover, cp.handover_max_bytes, cp.total_size)
                 && cp.final_path.to_string_lossy().contains(".turbodl-staging");
+        let arc_file = Arc::new(file);
         let st = SharedTask {
             wake: wake.clone(),
+            public_only: cfg.public_only,
             original_url,
             effective_url: cp.effective_url,
             url_expires_at: exp,
@@ -271,20 +274,25 @@ async fn run_http_download_inner(
             segments: restored_segs,
             next_segment_id: next_id.max(1),
             active_workers: 0,
+            last_per_stream_bps: 0,
             connect_total_ms: 0,
             connect_count: 0,
             consecutive_failures: 0,
             total_failures: 0,
             last_error: None,
             fatal_error: None,
-            file: Some(Arc::new(file)),
+            file: Some(arc_file.clone()),
+            disk_writer: None,
             temp_path: Some(cp.temp_path),
             final_path: Some(cp.final_path),
             filename: cp.filename,
             unknown_size_done: false,
             mirror_pool: Vec::new(),
         };
-        (Arc::new(Mutex::new(st)), false)
+        let shared = Arc::new(Mutex::new(st));
+        let dw = io_writer::DiskWriter::spawn(arc_file, shared.clone());
+        lock_or_recover(&shared).disk_writer = Some(dw);
+        (shared, false)
     } else {
         let initial_name = req
             .filename
@@ -302,6 +310,7 @@ async fn run_http_download_inner(
                     active: 0,
                     failures: 0,
                     healthy: true,
+                    ewma_bps: m.score.max(0.0) as u64,
                 })
                 .collect()
         } else {
@@ -310,6 +319,7 @@ async fn run_http_download_inner(
         let striped = !mirror_pool.is_empty();
         let st = SharedTask {
             wake: wake.clone(),
+            public_only: cfg.public_only,
             original_url,
             effective_url: req.url.clone(),
             url_expires_at: initial_expiry,
@@ -340,6 +350,7 @@ async fn run_http_download_inner(
             }],
             next_segment_id: 1,
             active_workers: 0,
+            last_per_stream_bps: 0,
             connect_total_ms: 0,
             connect_count: 0,
             consecutive_failures: 0,
@@ -347,6 +358,7 @@ async fn run_http_download_inner(
             last_error: None,
             fatal_error: None,
             file: None,
+            disk_writer: None,
             temp_path: None,
             final_path: None,
             filename: initial_name,
@@ -387,7 +399,7 @@ async fn run_http_download_inner(
     let mut last_downloaded: u64 = lock_or_recover(&shared).downloaded;
     let initial_bytes = last_downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
-    let mut ramp = ramp::Ramp::default();
+    let mut ramp = ramp::Ramp::for_origin(&req.url, cfg.public_only);
     let rate_cap = [req.speed_limit_bps, cfg.speed_limit_bps]
         .into_iter().filter(|&v| v != 0).min();
     let max_failures = (max_threads * 2).max(16);
@@ -453,6 +465,10 @@ async fn run_http_download_inner(
             let _ = workers.send(ctrl);
         }
         if ctrl == ControlSignal::Cancel {
+            let dw = lock_or_recover(&shared).disk_writer.take();
+            if let Some(dw) = dw {
+                dw.close_and_join().await;
+            }
             cleanup_temp_file(&shared);
             delete_checkpoint_disk(&task_id);
             let mut snap = lock_or_recover(&snapshot_lock);
@@ -469,12 +485,19 @@ async fn run_http_download_inner(
             {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            let cp_opt = {
-                let mut st = lock_or_recover(&shared);
-                if let Some(f) = st.file.take() {
+            let dw = lock_or_recover(&shared).disk_writer.take();
+            if let Some(dw) = dw {
+                dw.close_and_join().await;
+            }
+            let file_to_sync = lock_or_recover(&shared).file.take();
+            if let Some(f) = file_to_sync {
+                let _ = tokio::task::spawn_blocking(move || {
                     let _ = f.sync_data();
-                    drop(f);
-                }
+                })
+                .await;
+            }
+            let cp_opt = {
+                let st = lock_or_recover(&shared);
                 build_checkpoint(&st)
             };
             if let Some(ref cp) = cp_opt {
@@ -581,7 +604,8 @@ async fn run_http_download_inner(
 
         // Sync UI/API snapshot & evaluate scheduling decisions under lock.
         let mut to_spawn: Vec<(usize, u64, bool)> = Vec::new();
-        let outcome: Option<Result<PathBuf, String>> = {
+        let mut finish_ready = false;
+        let mut outcome: Option<Result<PathBuf, String>> = {
             let mut st = lock_or_recover(&shared);
 
             // Update snapshot
@@ -610,37 +634,8 @@ async fn run_http_download_inner(
                 Some(Err(err))
             } else if st.is_complete() {
                 if st.active_workers == 0 {
-                    let final_path = st.final_path.clone();
-                    let temp_path = st.temp_path.clone();
-                    let covered = st.total_size.is_none_or(|total| {
-                        total == 0
-                            || (st.segments.first().is_some_and(|s| s.start == 0)
-                                && st.segments.iter().enumerate().all(|(i, s)| {
-                                    s.start.checked_add(s.done)
-                                        == Some(st.segments.get(i + 1).map_or(total, |n| n.start))
-                                })
-                                && st.downloaded == total)
-                    });
-                    let sync_result = st
-                        .file
-                        .take()
-                        .map(|f| {
-                            f.sync_data()?;
-                            if !covered || f.metadata()?.len() != st.downloaded {
-                                return Err(std::io::Error::other(
-                                    "文件长度或下载分段不完整，请重新下载",
-                                ));
-                            }
-                            Ok(())
-                        })
-                        .transpose();
-                    if let Err(e) = sync_result {
-                        Some(Err(format!("磁盘写入失败，保留断点: {e}")))
-                    } else if let (Some(_tmp), Some(fin)) = (temp_path, final_path) {
-                        Some(Ok(fin))
-                    } else {
-                        Some(Err("未能创建目标文件".to_string()))
-                    }
+                    finish_ready = true;
+                    None
                 } else {
                     // Wait for all worker tasks to drop their cloned Arc<File> before renaming on Windows.
                     None
@@ -796,6 +791,59 @@ async fn run_http_download_inner(
             }
         };
 
+        if finish_ready {
+            let dw = lock_or_recover(&shared).disk_writer.take();
+            if let Some(dw) = dw {
+                dw.close_and_join().await;
+            }
+            let (final_path, temp_path, covered, downloaded, file_to_sync, fatal_err) = {
+                let mut st = lock_or_recover(&shared);
+                let covered = st.total_size.is_none_or(|total| {
+                    total == 0
+                        || (st.segments.first().is_some_and(|s| s.start == 0)
+                            && st.segments.iter().enumerate().all(|(i, s)| {
+                                s.start.checked_add(s.done)
+                                    == Some(st.segments.get(i + 1).map_or(total, |n| n.start))
+                            })
+                            && st.downloaded == total)
+                });
+                (
+                    st.final_path.clone(),
+                    st.temp_path.clone(),
+                    covered,
+                    st.downloaded,
+                    st.file.take(),
+                    st.fatal_error.clone(),
+                )
+            };
+            if let Some(err) = fatal_err {
+                outcome = Some(Err(err));
+            } else {
+                let sync_result = if let Some(f) = file_to_sync {
+                    tokio::task::spawn_blocking(move || {
+                        f.sync_data()?;
+                        if !covered || f.metadata()?.len() != downloaded {
+                            return Err(std::io::Error::other(
+                                "文件长度或下载分段不完整，请重新下载",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = sync_result {
+                    outcome = Some(Err(format!("磁盘写入失败，保留断点: {e}")));
+                } else if let (Some(_tmp), Some(fin)) = (temp_path, final_path) {
+                    outcome = Some(Ok(fin));
+                } else {
+                    outcome = Some(Err("未能创建目标文件".to_string()));
+                }
+            }
+        }
+
         if let Some(res) = outcome {
             let res = if let Ok(fin) = res {
                 let tmp = lock_or_recover(&shared)
@@ -854,6 +902,13 @@ async fn run_http_download_inner(
                     let st = lock_or_recover(&shared);
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
+                    if st.downloaded >= 1024 * 1024 && st.supports_range == Some(true) {
+                        ramp::remember_origin(
+                            &req.url,
+                            cfg.public_only,
+                            ramp.proven_workers().max(st.active_workers),
+                        );
+                    }
                     if req.sha256.is_some() {
                         crate::mirrors::note_rate(
                             &req.url,
@@ -878,12 +933,19 @@ async fn run_http_download_inner(
                 Err(e) => {
                     append_log(&format!("[{}] FAILED url={} err={}", task_id, req.url, e));
                     // Preserve partial .turbodl + checkpoint on disk if any bytes were downloaded so user can resume or replace URL!
-                    let saved_cp = {
-                        let mut st = lock_or_recover(&shared);
-                        if let Some(f) = st.file.take() {
+                    let dw = lock_or_recover(&shared).disk_writer.take();
+                    if let Some(dw) = dw {
+                        dw.close_and_join().await;
+                    }
+                    let file_to_sync = lock_or_recover(&shared).file.take();
+                    if let Some(f) = file_to_sync {
+                        let _ = tokio::task::spawn_blocking(move || {
                             let _ = f.sync_data();
-                            drop(f);
-                        }
+                        })
+                        .await;
+                    }
+                    let saved_cp = {
+                        let st = lock_or_recover(&shared);
                         if st.downloaded > 0 {
                             build_checkpoint(&st)
                         } else {

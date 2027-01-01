@@ -723,7 +723,7 @@ pub(super) async fn run_hls_single_track(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| cfg.default_user_agent.clone());
-    let concurrency = req.max_threads.clamp(1, 16).min(super::budget::share());
+    let concurrency = req.max_threads.clamp(1, 32).min(super::budget::share());
     let limiter = Arc::new(SpeedLimiter::new(req.speed_limit_bps, cfg.speed_limit_bps));
 
     {
@@ -1186,11 +1186,22 @@ pub(super) async fn run_hls_single_track(
                     }
                 };
 
-                if let Err(e) = super::media::store(&seg_path, &cache_key, &plain) {
-                    last_err = format!("写入缓存分片失败: {e}");
-                    break;
-                }
-                bytes_c.fetch_add(plain.len() as u64, Ordering::Relaxed);
+                let store_path = seg_path.clone();
+                let store_key = cache_key.clone();
+                let store_res = tokio::task::spawn_blocking(move || {
+                    super::media::store(&store_path, &store_key, &plain)
+                        .map(|()| plain.len() as u64)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                let stored_len = match store_res {
+                    Ok(n) => n,
+                    Err(e) => {
+                        last_err = format!("写入缓存分片失败: {e}");
+                        break;
+                    }
+                };
+                bytes_c.fetch_add(stored_len, Ordering::Relaxed);
                 done_c.fetch_add(1, Ordering::Relaxed);
                 lock_or_recover(&states_c)[seg.index] = SegmentState::Finished;
                 return;
@@ -1374,46 +1385,58 @@ pub(super) async fn run_hls_single_track(
     let temp_out = seg_dir.join(format!("output.{}.tmp", uuid::Uuid::new_v4()));
 
     {
-        let out_file =
-            File::create(&temp_out).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        let out_tmp = temp_out.clone();
+        let seg_dir_c = seg_dir.clone();
+        let init_c = init_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let out_file =
+                File::create(&out_tmp).map_err(|e| format!("创建合并输出文件失败: {}", e))?;
+            let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+            let mut copy_buf = vec![0u8; 512 * 1024];
 
-        let mut expected_len = 0_u64;
-        let mut append_file = |src: &Path| -> Result<(), String> {
-            let f =
-                File::open(src).map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
-            let len = f.metadata().map_err(|e| e.to_string())?.len();
-            if len == 0 { return Err("视频缺少片段，无法完整保存。请重试。".into()); }
-            expected_len += len;
-            let mut reader = f;
-            loop {
-                let n = reader
-                    .read(&mut copy_buf)
-                    .map_err(|e| format!("读取分片 IO 错误: {}", e))?;
-                if n == 0 {
-                    break;
+            let mut expected_len = 0_u64;
+            let mut append_file = |src: &Path| -> Result<(), String> {
+                let f = File::open(src)
+                    .map_err(|e| format!("读取分片失败 ({}): {}", src.display(), e))?;
+                let len = f.metadata().map_err(|e| e.to_string())?.len();
+                if len == 0 {
+                    return Err("视频缺少片段，无法完整保存。请重试。".into());
                 }
-                writer
-                    .write_all(&copy_buf[..n])
-                    .map_err(|e| format!("写入合并文件失败: {}", e))?;
+                expected_len += len;
+                let mut reader = f;
+                loop {
+                    let n = reader
+                        .read(&mut copy_buf)
+                        .map_err(|e| format!("读取分片 IO 错误: {}", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer
+                        .write_all(&copy_buf[..n])
+                        .map_err(|e| format!("写入合并文件失败: {}", e))?;
+                }
+                Ok(())
+            };
+
+            if let Some(ref ip) = init_c {
+                append_file(ip)?;
+            }
+            for idx in 0..seg_count {
+                let sp = seg_dir_c.join(format!("{:06}.seg", idx));
+                append_file(&sp)?;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("刷新合并文件失败: {}", e))?;
+            if expected_len == 0
+                || fs::metadata(&out_tmp).map_err(|e| e.to_string())?.len() != expected_len
+            {
+                return Err("视频缺少片段，无法完整保存。请重试。".into());
             }
             Ok(())
-        };
-
-        if let Some(ref ip) = init_path {
-            append_file(ip)?;
-        }
-        for idx in 0..seg_count {
-            let sp = seg_dir.join(format!("{:06}.seg", idx));
-            append_file(&sp)?;
-        }
-        writer
-            .flush()
-            .map_err(|e| format!("刷新合并文件失败: {}", e))?;
-        if expected_len == 0 || fs::metadata(&temp_out).map_err(|e| e.to_string())?.len() != expected_len {
-            return Err("视频缺少片段，无法完整保存。请重试。".into());
-        }
+        })
+        .await
+        .map_err(|e| format!("合并分片任务异常: {}", e))??;
     }
 
     if *ctrl_rx.borrow() != ControlSignal::Run {

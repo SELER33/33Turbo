@@ -74,6 +74,7 @@ The Windows engine suite mixes paused and queued tasks, moves them across states
 
 ## v1.6.5 STB
 
-- `ramp.rs` 单元测试验证 `Accept-Ranges: bytes` 首波 `1 -> 4` 快扩、2 秒短冷却以及槽位释放时低于 `proven_workers` 的即时补位。
-- `dns.rs` 单元测试验证多 IP 轮询分散且保留完整 IPv4 优先回退列表，以及 `public_only` 拒绝回环地址。
+- `ramp.rs` 单元测试验证首波保持单 `Range` 探测（规避 `503 Retry-After` 并发撞限）、确认 `206` 后二波多段直扩 `2 -> 8`（段起点严格递增）、2 秒短冷却、槽位释放即刻补位，以及同源 600s 并发缓存（上限 8，遇 `429`/`503` 清除）。
+- `dns.rs` 单元测试验证多 IP 轮询分散且保留完整 IPv4 优先回退列表、故障 IP 120s 降权兜底、IPv6 延迟明显更优（>15 ms）时切换优先级、缓存失效清理，以及 `public_only` 拒绝回环地址。
+- `types.rs` 单元测试验证多镜像 EWMA 吞吐加权调度、健康空闲镜像预热与 `swap_mirror` 切换。
 - 引擎端到端测试新增双镜像联合分片（确认双源均承接 Range 分片并通过 SHA-256 校验）与尾部篡改镜像自动隔离回退验证。

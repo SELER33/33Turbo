@@ -40,6 +40,22 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     result
 }
+pub fn atomic_fast(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
 pub fn manifest_key(manifest: &[u8], init: Option<&Path>, stable: bool) -> Result<String, String> {
     let mut key = hash(manifest);
     if !stable {
@@ -68,8 +84,8 @@ pub fn store(p: &Path, key: &str, data: &[u8]) -> io::Result<()> {
         super::storage::check_disk_space(dir, data.len() as u64, 0, false)
             .map_err(io::Error::other)?;
     }
-    atomic(p, data)?;
-    atomic(&receipt(p), format!("{key} {}", hash(data)).as_bytes())
+    atomic_fast(p, data)?;
+    atomic_fast(&receipt(p), format!("{key} {}", hash(data)).as_bytes())
 }
 pub fn valid(p: &Path, key: &str) -> Option<u64> {
     let m = p.symlink_metadata().ok()?;

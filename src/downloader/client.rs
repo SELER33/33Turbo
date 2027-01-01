@@ -169,7 +169,7 @@ fn build_http_client_inner(
     }
     let mut builder = Client::builder()
         .pool_max_idle_per_host(super::budget::limit().min(32))
-        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .pool_idle_timeout(std::time::Duration::from_secs(60))
         .tcp_nodelay(true)
         .referer(false)
         .redirect(if follow_redirects && cfg.public_only {

@@ -3,7 +3,50 @@
 //! trigger false plateau freezes on high-latency links.
 use super::types::{Segment, SegmentState, SharedTask};
 use super::MIN_SPLIT_SIZE;
+use crate::security::lock_or_recover;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const ORIGIN_CACHE_TTL: Duration = Duration::from_secs(600);
+const ORIGIN_CACHE_MAX_ENTRIES: usize = 128;
+
+type OriginCache = Mutex<HashMap<(bool, String), (Instant, usize)>>;
+
+fn origin_cache() -> &'static OriginCache {
+    static CACHE: OnceLock<OriginCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn origin_key(url: &str, public_only: bool) -> Option<(bool, String)> {
+    Some((
+        public_only,
+        url::Url::parse(url).ok()?.origin().ascii_serialization(),
+    ))
+}
+
+pub(super) fn remember_origin(url: &str, public_only: bool, proven_workers: usize) {
+    let Some(key) = origin_key(url, public_only) else {
+        return;
+    };
+    let clamped = proven_workers.clamp(1, 32);
+    let now = Instant::now();
+    let mut map = lock_or_recover(origin_cache());
+    if map.len() >= ORIGIN_CACHE_MAX_ENTRIES {
+        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ORIGIN_CACHE_TTL);
+        if map.len() >= ORIGIN_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(key, (now, clamped));
+}
+
+pub(super) fn forget_origin(url: &str, public_only: bool) {
+    let Some(key) = origin_key(url, public_only) else {
+        return;
+    };
+    lock_or_recover(origin_cache()).remove(&key);
+}
 
 #[derive(Default)]
 pub(super) struct Ramp {
@@ -11,10 +54,34 @@ pub(super) struct Ramp {
     previous: Option<(usize, u64)>,
     hold_until: Option<Instant>,
     proven_workers: usize,
+    origin_seeded: bool,
     skew_probe_used: bool,
 }
 
 impl Ramp {
+    pub(super) fn for_origin(url: &str, public_only: bool) -> Self {
+        let mut ramp = Self::default();
+        if let Some(key) = origin_key(url, public_only) {
+            let now = Instant::now();
+            let mut map = lock_or_recover(origin_cache());
+            if let Some((ts, hint)) = map.get(&key).copied() {
+                if now.saturating_duration_since(ts) < ORIGIN_CACHE_TTL {
+                    let capped = hint.clamp(1, 8);
+                    if capped >= 2 {
+                        ramp.proven_workers = capped;
+                        ramp.origin_seeded = true;
+                    }
+                } else {
+                    map.remove(&key);
+                }
+            }
+        }
+        ramp
+    }
+
+    pub(super) fn proven_workers(&self) -> usize {
+        self.proven_workers
+    }
     fn growing(&mut self, now: Instant, active: usize, rate: u64, uneven: bool) -> bool {
         if let Some((old_count, old_rate)) = self.previous.take() {
             // Less than 12% gain (or half the ideal gain for a small increment)
@@ -51,20 +118,24 @@ impl Ramp {
             self.sample = None;
             return;
         }
+        if active >= 2 {
+            self.origin_seeded = false;
+        }
         let setup_ms = st.setup_ms().max(5);
         let proven_target = self.proven_workers.max(1).min(max_threads);
 
         // Path A: When a worker finishes early and releases a slot below the
-        // already-proven concurrency level, immediately replenish it from the
-        // largest remaining tails (even during a plateau hold).
+        // already-proven concurrency level (or warm origin cache once Range 206
+        // is confirmed at active >= 2), immediately replenish it from the largest tails.
         if st.supports_range == Some(true)
+            && (!self.origin_seeded || active >= 2)
             && active < proven_target
             && !st
                 .segments
                 .iter()
                 .any(|s| matches!(s.state, SegmentState::Connecting | SegmentState::Pending))
         {
-            let slots = (proven_target - active).min(4);
+            let slots = (proven_target - active).min(8);
             let per_stream = self
                 .sample
                 .as_ref()
@@ -96,68 +167,7 @@ impl Ramp {
                 })
                 .collect();
             candidates.sort_unstable_by(|a, b| b.cmp(a));
-            if slots > 1 && candidates.len() < slots {
-                // When fewer downloading segments remain than freed slots (e.g. one
-                // slow segment left with a large tail), divide the largest tail evenly.
-                if let Some(&(tail_size, seg_idx)) = candidates.first() {
-                    let minimum = MIN_SPLIT_SIZE
-                        .max(per_stream.saturating_mul(setup_ms) / 1000)
-                        .max(per_stream / 20);
-                    let remaining = st
-                        .segment_undone(seg_idx)
-                        .saturating_sub(st.segments[seg_idx].in_flight);
-                    let extra_parts = (tail_size / minimum).min((slots + 1 - candidates.len()) as u64) as usize;
-                    if extra_parts >= 2 {
-                        let available = remaining.saturating_sub(per_stream.saturating_mul(setup_ms) / 1000);
-                        let chunk = available / (extra_parts + 1) as u64;
-                        if chunk >= minimum {
-                            let end = st.segment_end(seg_idx);
-                            for p in (1..=extra_parts).rev() {
-                                let start = end + 1 - chunk * p as u64;
-                                let id = st.next_segment_id;
-                                st.next_segment_id += 1;
-                                st.segments.insert(
-                                    seg_idx + 1,
-                                    Segment {
-                                        id,
-                                        start,
-                                        done: 0,
-                                        in_flight: 0,
-                                        state: SegmentState::Pending,
-                                        fail_count: 0,
-                                        next_retry_at: None,
-                                        generation: 0,
-                                    },
-                                );
-                                pending.push((id, 0, false));
-                            }
-                            self.sample = None;
-                            return;
-                        }
-                    }
-                }
-            }
-            candidates.truncate(slots);
-            candidates.sort_unstable_by_key(|&(_, i)| std::cmp::Reverse(i));
-            for (size, i) in candidates {
-                let start = st.segment_end(i) + 1 - size;
-                let id = st.next_segment_id;
-                st.next_segment_id += 1;
-                st.segments.insert(
-                    i + 1,
-                    Segment {
-                        id,
-                        start,
-                        done: 0,
-                        in_flight: 0,
-                        state: SegmentState::Pending,
-                        fail_count: 0,
-                        next_retry_at: None,
-                        generation: 0,
-                    },
-                );
-                pending.push((id, 0, false));
-            }
+            subdivide_top_candidates(st, &candidates, slots, per_stream, setup_ms, pending);
             if !pending.is_empty() {
                 self.sample = None;
                 return;
@@ -245,15 +255,91 @@ impl Ramp {
             })
             .collect();
         candidates.sort_unstable_by(|a, b| b.cmp(a));
-        candidates.truncate(slots);
-        // Insert at descending indices so earlier entries cannot shift.
-        candidates.sort_unstable_by_key(|&(_, i)| std::cmp::Reverse(i));
-        for (size, i) in candidates {
-            let start = st.segment_end(i) + 1 - size;
+        if active >= 2 && st.supports_range == Some(true) {
+            subdivide_top_candidates(st, &candidates, slots, per_stream, setup_ms, pending);
+        } else {
+            candidates.truncate(slots);
+            // Insert at descending indices so earlier entries cannot shift.
+            candidates.sort_unstable_by_key(|&(_, i)| std::cmp::Reverse(i));
+            for (size, i) in candidates {
+                let start = st.segment_end(i) + 1 - size;
+                let id = st.next_segment_id;
+                st.next_segment_id += 1;
+                st.segments.insert(
+                    i + 1,
+                    Segment {
+                        id,
+                        start,
+                        done: 0,
+                        in_flight: 0,
+                        state: SegmentState::Pending,
+                        fail_count: 0,
+                        next_retry_at: None,
+                        generation: 0,
+                    },
+                );
+                pending.push((id, 0, false));
+            }
+        }
+        if !pending.is_empty() {
+            self.previous = Some((active, rate));
+            self.sample = None;
+        }
+    }
+}
+
+/// Shared by Path A (freed-slot replenishment) and Path B (Wave 2+ multi-segment fan-out).
+/// Allocates up to `slots` new splits across the largest eligible tails while keeping
+/// every piece >= `minimum` and leaving `setup_ms` of lead work for the live stream.
+fn subdivide_top_candidates(
+    st: &mut SharedTask,
+    candidates: &[(u64, usize)],
+    slots: usize,
+    per_stream: u64,
+    setup_ms: u64,
+    pending: &mut Vec<(usize, u64, bool)>,
+) {
+    if candidates.is_empty() || slots == 0 {
+        return;
+    }
+    let lead = per_stream.saturating_mul(setup_ms) / 1000;
+    let minimum = MIN_SPLIT_SIZE.max(lead).max(per_stream / 20);
+    let take_n = candidates.len().min(slots);
+    let mut plan: Vec<(usize, u64, u64, usize)> = candidates[..take_n]
+        .iter()
+        .map(|&(tail_size, seg_idx)| {
+            let remaining = st
+                .segment_undone(seg_idx)
+                .saturating_sub(st.segments[seg_idx].in_flight);
+            let available = remaining.saturating_sub(lead);
+            (seg_idx, tail_size, available, 1usize)
+        })
+        .collect();
+    let mut total_splits = plan.len();
+    while total_splits < slots {
+        let best = plan
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &(_, _, available, extra))| {
+                let next_extra = extra + 1;
+                let chunk = available / (next_extra + 1) as u64;
+                (chunk >= minimum).then_some((chunk, k))
+            })
+            .max_by_key(|&(chunk, _)| chunk);
+        let Some((_, k)) = best else { break };
+        plan[k].3 += 1;
+        total_splits += 1;
+    }
+    // Insert at descending segment indices so earlier entries cannot shift.
+    plan.sort_unstable_by_key(|&(seg_idx, _, _, _)| std::cmp::Reverse(seg_idx));
+    for (seg_idx, tail_size, available, extra) in plan {
+        let end = st.segment_end(seg_idx);
+        if extra == 1 {
+            let start = end + 1 - tail_size;
             let id = st.next_segment_id;
             st.next_segment_id += 1;
             st.segments.insert(
-                i + 1,
+                seg_idx + 1,
                 Segment {
                     id,
                     start,
@@ -266,10 +352,29 @@ impl Ramp {
                 },
             );
             pending.push((id, 0, false));
-        }
-        if !pending.is_empty() {
-            self.previous = Some((active, rate));
-            self.sample = None;
+        } else {
+            let chunk = available / (extra + 1) as u64;
+            // Iterate ascending so each insert at `seg_idx + 1` pushes larger starts right,
+            // keeping `st.segments` strictly sorted by ascending `start`.
+            for p in 1..=extra {
+                let start = end + 1 - chunk * p as u64;
+                let id = st.next_segment_id;
+                st.next_segment_id += 1;
+                st.segments.insert(
+                    seg_idx + 1,
+                    Segment {
+                        id,
+                        start,
+                        done: 0,
+                        in_flight: 0,
+                        state: SegmentState::Pending,
+                        fail_count: 0,
+                        next_retry_at: None,
+                        generation: 0,
+                    },
+                );
+                pending.push((id, 0, false));
+            }
         }
     }
 }
@@ -295,6 +400,7 @@ mod tests {
     fn make_task(total: u64, setup_ms: u64, supports_range: Option<bool>) -> SharedTask {
         SharedTask {
             wake: Arc::new(tokio::sync::Notify::new()),
+            public_only: false,
             original_url: "https://example.com/file.bin".into(),
             effective_url: "https://example.com/file.bin".into(),
             url_expires_at: None,
@@ -325,6 +431,7 @@ mod tests {
             }],
             next_segment_id: 1,
             active_workers: 1,
+            last_per_stream_bps: 0,
             connect_total_ms: setup_ms,
             connect_count: 1,
             consecutive_failures: 0,
@@ -332,6 +439,7 @@ mod tests {
             last_error: None,
             fatal_error: None,
             file: None,
+            disk_writer: None,
             temp_path: None,
             final_path: Some(PathBuf::from("file.bin")),
             filename: "file.bin".into(),
@@ -395,7 +503,53 @@ mod tests {
         st.segments[0].done += 250 * 1024;
         st.segments[1].done += 250 * 1024;
         ramp.schedule(&mut st, t_sample + Duration::from_millis(120), 32, None, &mut pending);
-        assert_eq!(pending.len(), 2, "Wave 2 splits all active streams up to cap");
+        assert_eq!(pending.len(), 6, "Wave 2 fans out directly from 2 -> 8 workers on large tails");
+        assert_eq!(st.segments.len(), 8);
+        assert!(
+            st.segments.windows(2).all(|w| w[0].start < w[1].start),
+            "segments must stay strictly sorted by ascending start"
+        );
+    }
+    #[test]
+    fn origin_cache_remembers_and_forgets_and_keeps_wave_one_single() {
+        let origin = "https://origin-cache-test.example/assets/archive.zip?sig=secret";
+        forget_origin(origin, true);
+        remember_origin(origin, true, 16);
+        let mut ramp = Ramp::for_origin("https://origin-cache-test.example/other.bin", true);
+        assert_eq!(ramp.proven_workers(), 8, "origin hint must be capped at 8");
+        assert!(ramp.origin_seeded);
+
+        // Wave 1 must still emit a single Range probe for 503 safety
+        let mut st = make_task(64 * 1024 * 1024, 60, Some(true));
+        let t0 = Instant::now();
+        let mut pending = Vec::new();
+        ramp.schedule(&mut st, t0, 32, None, &mut pending);
+        assert!(pending.is_empty(), "seeded origin waits for Wave 1 before fanning out");
+
+        // Once active >= 2 confirms Range 206, Path A fans out directly up to origin hint
+        st.active_workers = 2;
+        st.segments.push(Segment {
+            id: 1,
+            start: 32 * 1024 * 1024,
+            done: 128 * 1024,
+            in_flight: 0,
+            state: SegmentState::Downloading,
+            fail_count: 0,
+            next_retry_at: None,
+            generation: 0,
+        });
+        st.next_segment_id = 2;
+        ramp.schedule(&mut st, t0 + Duration::from_millis(20), 32, None, &mut pending);
+        assert_eq!(pending.len(), 6, "after Wave 1 confirms 206, fan out 2 -> 8");
+        assert!(
+            st.segments.windows(2).all(|w| w[0].start < w[1].start),
+            "segments must stay strictly sorted by ascending start"
+        );
+
+        forget_origin("https://origin-cache-test.example/reset.bin", true);
+        let reset = Ramp::for_origin(origin, true);
+        assert_eq!(reset.proven_workers(), 0);
+        assert!(!reset.origin_seeded);
     }
     #[test]
     fn replenishes_freed_slots_below_proven_workers_during_hold() {
