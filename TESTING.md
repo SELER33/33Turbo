@@ -71,3 +71,9 @@ The Windows engine suite mixes paused and queued tasks, moves them across states
 - 断点换链校验覆盖无版本标识（同长度不同内容/同前缀）、弱 ETag、伪造强 ETag 但中段字节不一致、ETag 不一致及强 ETag / Last-Modified / SHA-256 正常匹配场景，并包含真实引擎端到端暂停→拒链→换链续传验证。
 - HLS 回归覆盖 `#EXT-X-MAP` 的 `BYTERANGE`（显式与默认 `@0`）、重复相同初始化段、不同初始化段拒绝、`#EXT-X-DISCONTINUITY` 拒绝、加密初始化段缺 IV 拒绝及带显式 IV 的 AES-128 初始化段解密与 fMP4 容器校验。
 - 双轨合流回归验证 FFmpeg 命令在 `.tmp` 输出后缀下显式携带 `-f mp4`，并在 FFmpeg 失败或输出空文件时回退至纯 Rust 合流器。
+
+## v1.6.5 STB
+
+- `ramp.rs` 单元测试验证 `Accept-Ranges: bytes` 首波 `1 -> 4` 快扩、2 秒短冷却以及槽位释放时低于 `proven_workers` 的即时补位。
+- `dns.rs` 单元测试验证多 IP 轮询分散且保留完整 IPv4 优先回退列表，以及 `public_only` 拒绝回环地址。
+- 引擎端到端测试新增双镜像联合分片（确认双源均承接 Range 分片并通过 SHA-256 校验）与尾部篡改镜像自动隔离回退验证。

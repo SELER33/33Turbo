@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.8 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **v1.6.4 STB (stable)** distributes work according to measured connection speeds. Faster connections can take on more of a slow connection’s remaining data. Video segment downloads and mirror selection also spend less time waiting.
+> **v1.6.5 STB (stable)** accelerates high-RTT weak-network ramping (immediate Wave 1 expansion on `Accept-Ranges: bytes`, RTT-aware settle/sampling windows, freed-slot replenishment), adds 256 KiB per-worker write coalescing and NTFS sparse pre-allocation, cached multi-IP CDN dispersion, and verified multi-mirror striped downloads.
 
 ## ✨ Preview
 

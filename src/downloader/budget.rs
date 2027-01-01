@@ -48,7 +48,26 @@ fn memory_limit() -> usize {
     }
     slots((m.total + (1 << 29)) >> 30, m.free >> 20)
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn memory_limit() -> usize {
+    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+        return 16;
+    };
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    match (total_kib, avail_kib) {
+        (Some(t), Some(a)) => slots((t + (1 << 19)) >> 20, a >> 10),
+        _ => 16,
+    }
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn memory_limit() -> usize {
     16
 }

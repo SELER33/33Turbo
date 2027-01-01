@@ -1,6 +1,7 @@
 pub(crate) mod budget;
 mod client;
 mod dash;
+mod dns;
 mod dual;
 pub(crate) mod flow;
 mod hls;
@@ -39,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage::{append_log, cleanup_temp_file, finalize_file, weighted_speed};
 use tokio::sync::watch;
-use types::{Segment, SharedTask, SpeedLimiter};
+use types::{MirrorSlot, Segment, SharedTask, SpeedLimiter};
 use worker::spawn_worker;
 
 /// PCL2 ModNet minimum split chunk size (256 KiB).
@@ -94,8 +95,36 @@ pub async fn run_download(
                 sources.push(url.clone());
             }
         }
+        let ranked = crate::mirrors::rank_detailed(&cfg, sources).await?;
         let mut last = String::from("没有可用的下载地址");
-        for url in crate::mirrors::rank(&cfg, sources).await? {
+        let stripe_peers = crate::mirrors::select_stripe_peers(&ranked, req.sha256.is_some());
+        if stripe_peers.len() >= 2 && *ctrl_rx.borrow() == ControlSignal::Run {
+            let mut next = req.clone();
+            next.url = stripe_peers[0].url.clone();
+            next.mirrors.clear();
+            {
+                let mut snap = lock_or_recover(&snapshot_lock);
+                snap.status = TaskStatus::Running;
+                snap.error = None;
+                snap.downloaded = 0;
+            }
+            match run_http_download_with_mirrors(
+                task_id.clone(),
+                next,
+                cfg.clone(),
+                snapshot_lock.clone(),
+                ctrl_rx.clone(),
+                None,
+                stripe_peers,
+            )
+            .await
+            {
+                Err(e) if !lock_or_recover(&snapshot_lock).resumable => last = e,
+                result => return result,
+            }
+        }
+        for cand in ranked {
+            let url = cand.url;
             if *ctrl_rx.borrow() != ControlSignal::Run {
                 return run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, None).await;
             }
@@ -127,6 +156,19 @@ pub async fn run_download(
     run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from).await
 }
 
+pub(crate) async fn run_http_download_with_mirrors(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+    mirror_peers: Vec<crate::mirrors::MirrorCandidate>,
+) -> Result<DownloadOutcome, String> {
+    run_http_download_inner(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from, mirror_peers)
+        .await
+}
+
 pub(super) async fn run_http_download(
     task_id: String,
     req: DownloadRequest,
@@ -134,6 +176,19 @@ pub(super) async fn run_http_download(
     snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
     resume_from: Option<ResumeCheckpoint>,
+) -> Result<DownloadOutcome, String> {
+    run_http_download_inner(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from, Vec::new())
+        .await
+}
+
+async fn run_http_download_inner(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+    mirror_peers: Vec<crate::mirrors::MirrorCandidate>,
 ) -> Result<DownloadOutcome, String> {
     if cfg.public_only && !crate::security::public_url(&req.url) {
         return Err("仅允许访问公网下载地址".into());
@@ -227,6 +282,7 @@ pub(super) async fn run_http_download(
             final_path: Some(cp.final_path),
             filename: cp.filename,
             unknown_size_done: false,
+            mirror_pool: Vec::new(),
         };
         (Arc::new(Mutex::new(st)), false)
     } else {
@@ -236,6 +292,22 @@ pub(super) async fn run_http_download(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| infer_filename_from_url(&req.url));
         let initial_expiry = parse_presigned_url_expiry(&req.url);
+        let mirror_pool: Vec<MirrorSlot> = if mirror_peers.len() >= 2 {
+            mirror_peers
+                .into_iter()
+                .map(|m| MirrorSlot {
+                    url: m.url,
+                    etag: m.etag,
+                    last_modified: m.last_modified,
+                    active: 0,
+                    failures: 0,
+                    healthy: true,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let striped = !mirror_pool.is_empty();
         let st = SharedTask {
             wake: wake.clone(),
             original_url,
@@ -248,7 +320,7 @@ pub(super) async fn run_http_download(
             split_cooldown_until: None,
             last_url_refresh_at: None,
             total_size: None,
-            supports_range: None,
+            supports_range: striped.then_some(true),
             use_handover: req.browser_handover,
             http2_fallback: false,
             request_http2_fallback: false,
@@ -279,6 +351,7 @@ pub(super) async fn run_http_download(
             final_path: None,
             filename: initial_name,
             unknown_size_done: false,
+            mirror_pool,
         };
         (Arc::new(Mutex::new(st)), true)
     };

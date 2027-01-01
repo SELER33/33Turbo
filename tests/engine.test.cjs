@@ -57,6 +57,25 @@ async function fixture(t){
   return;
  }
  if(key==='/probe-timeout' && req.headers.range) return;
+ if(key==='/stripe-m1'||key==='/stripe-m2'||key==='/stripe-poison'){
+  hits.stripeBuf ??= crypto.randomBytes(4*1024*1024);
+  const full = key==='/stripe-poison' ? (()=>{const c=Buffer.from(hits.stripeBuf);c[c.length-1]^=0xff;return c;})() : hits.stripeBuf;
+  hits.stripeHash ??= crypto.createHash('sha256').update(hits.stripeBuf).digest('hex');
+  const range=req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+  const start=Number(range?.[1]||0), end=Number(range?.[2]||full.length-1);
+  const headers={'Content-Length':end-start+1,'Accept-Ranges':'bytes',ETag:key==='/stripe-m2'?'"m2"':'"m1"'};
+  if(range) headers['Content-Range']='bytes '+start+'-'+end+'/'+full.length;
+  res.writeHead(range?206:200,headers);
+  let pos=start;
+  const tick=setInterval(()=>{
+   if(res.destroyed){clearInterval(tick);return;}
+   const next=Math.min(pos+65536,end+1);
+   res.write(full.subarray(pos,next));pos=next;
+   if(pos>end){clearInterval(tick);res.end();}
+  },30);
+  res.once('close',()=>clearInterval(tick));
+  return;
+ }
  if(key==='/wrong-source') return res.end(Buffer.alloc(131072,9));
  if(key==='/progress.m3u8')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4,5,6].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
  if(key==='/live.m3u8')return res.end('#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n/s1.ts\n');
@@ -613,4 +632,27 @@ test('replace-url rejects missing validator and resumes cleanly with matching st
  await f.api('tasks/'+id+'/replace-url',{url:f.url+'/repl-good'});
  const done=await until(async()=>{const row=await f.api('tasks/'+id);if(row.status==='failed')throw Error(row.error);return row.status==='finished'&&row;});
  assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(131072,0x33));
+});
+
+test('Multi-mirror striped download pulls from both healthy mirrors and verifies SHA-256', {timeout:35000}, async t=>{
+ const f=await fixture(t);
+ // First trigger one request? No, generate deterministic hash cleanly via server route probe:
+ const dest=path.join(f.out,'striped.bin');
+ // Pre-compute hash by fetching mirror list? Better: read via HTTP once before calling CLI.
+ const full=Buffer.from(await (await fetch(f.url+'/stripe-m1')).arrayBuffer());
+ const sum=crypto.createHash('sha256').update(full).digest('hex');
+ f.hits['/stripe-m1']=0; f.hits['/stripe-m2']=0;
+ await f.cli(['get',f.url+'/stripe-m1','--mirror',f.url+'/stripe-m2','--sha256',sum,'--no-proxy','-t','8','-o',dest]);
+ assert.ok(f.hits['/stripe-m1']>=2,'mirror 1 should handle probe + data range: '+f.hits['/stripe-m1']);
+ assert.ok(f.hits['/stripe-m2']>=2,'mirror 2 should handle probe + data range: '+f.hits['/stripe-m2']);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex'),sum);
+});
+
+test('Poisoned-tail mirror triggers SHA-256 quarantine and falls back to clean mirror', {timeout:35000}, async t=>{
+ const f=await fixture(t);
+ const full=Buffer.from(await (await fetch(f.url+'/stripe-m2')).arrayBuffer());
+ const sum=crypto.createHash('sha256').update(full).digest('hex');
+ const dest=path.join(f.out,'recovered.bin');
+ await f.cli(['get',f.url+'/stripe-poison','--mirror',f.url+'/stripe-m2','--sha256',sum,'--no-proxy','-t','4','-o',dest]);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex'),sum);
 });

@@ -253,6 +253,16 @@ pub(super) struct Segment {
     pub(super) generation: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct MirrorSlot {
+    pub(super) url: String,
+    pub(super) etag: Option<String>,
+    pub(super) last_modified: Option<String>,
+    pub(super) active: usize,
+    pub(super) failures: u32,
+    pub(super) healthy: bool,
+}
+
 pub(super) struct SharedTask {
     pub(super) wake: Arc<tokio::sync::Notify>,
     pub(super) original_url: String,
@@ -287,9 +297,43 @@ pub(super) struct SharedTask {
     pub(super) final_path: Option<PathBuf>,
     pub(super) filename: String,
     pub(super) unknown_size_done: bool,
+    pub(super) mirror_pool: Vec<MirrorSlot>,
 }
 
 impl SharedTask {
+    pub(super) fn pick_mirror(
+        &mut self,
+        is_first: bool,
+    ) -> Option<(usize, String, Option<String>, Option<String>)> {
+        if self.mirror_pool.is_empty() {
+            return None;
+        }
+        let chosen = if is_first && self.mirror_pool[0].healthy {
+            0
+        } else {
+            self.mirror_pool
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.healthy)
+                .min_by_key(|(i, m)| (m.active, m.failures, *i))
+                .map(|(i, _)| i)?
+        };
+        let slot = &mut self.mirror_pool[chosen];
+        slot.active += 1;
+        Some((
+            chosen,
+            slot.url.clone(),
+            slot.etag.clone(),
+            slot.last_modified.clone(),
+        ))
+    }
+
+    pub(super) fn mark_mirror_unhealthy(&mut self, idx: usize) -> bool {
+        if let Some(slot) = self.mirror_pool.get_mut(idx) {
+            slot.healthy = false;
+        }
+        self.mirror_pool.iter().any(|m| m.healthy)
+    }
     pub(super) fn segment_end(&self, idx: usize) -> u64 {
         if idx + 1 < self.segments.len() {
             self.segments[idx + 1].start.saturating_sub(1)
