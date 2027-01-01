@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.8 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **v1.6.5 STB (stable)** keeps Wave 1 as a single `Range` probe to stay safe under `503` limits, then fans out multi-segment Wave 2+ (`2 → 8 → 16 → 24 → 32`) with a 600s origin concurrency cache and freed-slot replenishment; adds a dedicated async `DiskWriter` with 128 KiB / 16 ms write coalescing, adaptive bounded Keep-Alive range pulls (`2–8 MiB`), a 60s idle pool, up to 32 concurrent HLS/DASH segments with async non-`fsync` segment storage, a 60s DNS cache with failure penalties and IPv4/IPv6 latency preference, and SHA-256/prefix-verified EWMA rate-weighted multi-mirror striping.
+> **v1.6.5-beta (pre-release)** keeps Wave 1 as a single `Range` probe to stay safe under `503` limits, then fans out multi-segment Wave 2+ (`2 → 8 → 16 → 24 → 32`) with a 600s origin concurrency cache and freed-slot replenishment; adds a dedicated async `DiskWriter` with 128 KiB / 16 ms write coalescing, adaptive bounded Keep-Alive range pulls (`2–8 MiB`), a 60s idle pool, up to 32 concurrent HLS/DASH segments with async non-`fsync` segment storage, a 60s DNS cache with failure penalties and IPv4/IPv6 latency preference, and SHA-256/prefix-verified EWMA rate-weighted multi-mirror striping.
 
 ## ✨ Preview
 

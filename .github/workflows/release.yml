@@ -78,4 +78,6 @@ jobs:
             target/release/33Turbo.exe
             target/release/SHA256SUMS.txt
             target/store/*.zip
-          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          generate_release_notes: false
