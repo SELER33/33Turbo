@@ -7,8 +7,12 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 static POOL: OnceLock<Semaphore> = OnceLock::new();
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 fn slots(total: u64, available: u64) -> usize {
+    // Small machines with several GiB genuinely free can afford the bounded
+    // write queue and more TCP windows. Keep every low-memory cap below.
     let ceiling = match total {
+        3..=4 if available >= 2048 => 24,
         0..=4 => 12,
+        5..=8 if available >= 3072 => 32,
         5..=8 => 24,
         9..=15 => 40,
         _ => 64,
@@ -48,7 +52,26 @@ fn memory_limit() -> usize {
     }
     slots((m.total + (1 << 29)) >> 30, m.free >> 20)
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn memory_limit() -> usize {
+    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+        return 16;
+    };
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    match (total_kib, avail_kib) {
+        (Some(t), Some(a)) => slots((t + (1 << 19)) >> 20, a >> 10),
+        _ => 16,
+    }
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn memory_limit() -> usize {
     16
 }
@@ -90,7 +113,11 @@ mod tests {
     #[test]
     fn memory_tiers() {
         assert_eq!(slots(32, 8000), 64);
-        assert_eq!(slots(8, 5000), 24);
+        assert_eq!(slots(8, 5000), 32);
+        assert_eq!(slots(8, 3000), 24);
+        assert_eq!(slots(4, 2100), 24);
+        assert_eq!(slots(4, 1800), 12);
+        assert_eq!(slots(8, 800), 8);
         assert_eq!(slots(16, 300), 4);
     }
     #[tokio::test]

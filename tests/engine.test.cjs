@@ -32,8 +32,54 @@ async function fixture(t){
  }
  const source=http.createServer((req,res)=>{
  const key=req.url.split('?')[0];hits[key]=(hits[key]||0)+1;
+ if(key==='/early-flush.bin'){
+  const mb=1024*1024,total=128*mb;
+  const start=Number(req.headers.range?.match(/^bytes=(\d+)-/)?.[1]||0);
+  const headers={'Content-Length':total-start,'Accept-Ranges':'bytes',ETag:'"large-v1"'};
+  if(start){
+   hits.resumeOffset=start;
+   headers['Content-Range']='bytes '+start+'-'+(total-1)+'/'+total;
+  }
+  res.writeHead(start?206:200,headers);
+  // Stall the first connection after passing the Windows background flush threshold.
+  const end=start?total:72*mb;
+  const block=Buffer.alloc(mb);
+  let pos=start;
+  function pump(){
+   if(!res.destroyed && pos<end){
+    const index=Math.floor(pos/mb);
+    block.fill(index);
+    const chunk=block.subarray(pos%mb);
+    pos+=chunk.length;
+    return res.write(chunk,pump);
+   }
+   if(start)res.end();
+  }
+  pump();
+  return;
+ }
+ if(key.startsWith('/dropped-')){
+  const count=hits[key], chunked=key==='/dropped-chunked';
+  hits.requests ??= [];
+  hits.requests.push({range:req.headers.range,time:Date.now()});
+  if(key==='/dropped-wait' && count===2){
+   res.writeHead(503,{'Retry-After':'2'});
+   return res.end();
+  }
+  const headers={ETag:key==='/dropped-changed'&&count>1?'"v2"':'"v1"'};
+  if(key!=='/dropped-silent') headers['Accept-Ranges']='none';
+  if(!chunked) headers['Content-Length']=4*1024*1024;
+  res.writeHead(200,headers);
+  if(count===1||key==='/dropped-always'){
+   res.write(Buffer.alloc(1024*1024,1));
+   return setTimeout(()=>res.destroy(),120);
+  }
+  // A second full response must never be appended to the old prefix.
+  return res.end(Buffer.alloc(chunked?512*1024:4*1024*1024,2));
+ }
  if(key.startsWith('/ranges-')){
-  payload ??= crypto.randomBytes(8*1024*1024);
+  const large=key==='/ranges-long-tail';
+  payload ??= crypto.randomBytes((large?24:8)*1024*1024);
   const range=req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
   if(range && key==='/ranges-backoff' && !hits.refused){
    hits.refused=Date.now();
@@ -49,7 +95,7 @@ async function fixture(t){
   hits.digest ??= crypto.createHash('sha256').update(payload).digest('hex');
   let pos=start;
   const tick=setInterval(()=>{
-   const next=Math.min(pos+32768,end+1);
+   const next=Math.min(pos+(large?131072:32768),end+1);
    res.write(payload.subarray(pos,next));pos=next;
    if(pos>end){clearInterval(tick);res.end();}
   },12);
@@ -57,6 +103,25 @@ async function fixture(t){
   return;
  }
  if(key==='/probe-timeout' && req.headers.range) return;
+ if(key==='/stripe-m1'||key==='/stripe-m2'||key==='/stripe-poison'){
+  hits.stripeBuf ??= crypto.randomBytes(4*1024*1024);
+  const full = key==='/stripe-poison' ? (()=>{const c=Buffer.from(hits.stripeBuf);c[c.length-1]^=0xff;return c;})() : hits.stripeBuf;
+  hits.stripeHash ??= crypto.createHash('sha256').update(hits.stripeBuf).digest('hex');
+  const range=req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+  const start=Number(range?.[1]||0), end=Number(range?.[2]||full.length-1);
+  const headers={'Content-Length':end-start+1,'Accept-Ranges':'bytes',ETag:key==='/stripe-m2'?'"m2"':'"m1"'};
+  if(range) headers['Content-Range']='bytes '+start+'-'+end+'/'+full.length;
+  res.writeHead(range?206:200,headers);
+  let pos=start;
+  const tick=setInterval(()=>{
+   if(res.destroyed){clearInterval(tick);return;}
+   const next=Math.min(pos+65536,end+1);
+   res.write(full.subarray(pos,next));pos=next;
+   if(pos>end){clearInterval(tick);res.end();}
+  },30);
+  res.once('close',()=>clearInterval(tick));
+  return;
+ }
  if(key==='/wrong-source') return res.end(Buffer.alloc(131072,9));
  if(key==='/progress.m3u8')return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+[1,2,3,4,5,6].map(i=>'#EXTINF:2,\n/s'+i+'.ts\n').join('')+'#EXT-X-ENDLIST\n');
  if(key==='/live.m3u8')return res.end('#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n/s1.ts\n');
@@ -127,8 +192,8 @@ async function fixture(t){
  await start();
  return {api,stop,start,out,root,hits,url,cli,env,port,startProc};
 }
-for(const [manifest,kind] of [['h.m3u8','hls'],['d.mpd','dash']]){
- test(kind+' restart validates cached fragments and repairs only corrupt data',{timeout:45000},async t=>{
+for(const [manifest,kind,pause] of [['h.m3u8','hls',false],['h.m3u8','hls',true],['d.mpd','dash',true]]){
+ test(kind+(pause?' pause and restart':' interrupted restart')+' validates cached fragments and repairs only corrupt data',{timeout:45000},async t=>{
  const f=await fixture(t);
  const req={url:f.url+'/'+manifest,threads:1};
  const {id}=await f.api('tasks',req);
@@ -136,7 +201,7 @@ for(const [manifest,kind] of [['h.m3u8','hls'],['d.mpd','dash']]){
  const cache=path.join(f.out,'.turbodl-'+kind+'-'+id);
  const fragments=()=>fs.existsSync(cache)?fs.readdirSync(cache).filter(x=>x.endsWith('.seg.verified')&&!x.includes('init')).sort():[];
  await until(()=>fragments().length>=2);
- if(kind==='dash'){await f.api('tasks/'+id+'/pause',{});await until(async()=> (await f.api('tasks/'+id)).status==='paused');}
+ if(pause){await f.api('tasks/'+id+'/pause',{});await until(async()=> (await f.api('tasks/'+id)).status==='paused');}
  await f.stop();
  const saved=fragments();assert.ok(saved.length>=2);
  fs.writeFileSync(path.join(cache,saved[1].replace('.verified','')),Buffer.alloc(2048,0));
@@ -191,6 +256,15 @@ test('A configured speed limit remains effective during adaptive transfer',{time
  assert.ok(Date.now()-start>=3950);
  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done.save_path)).digest('hex'),f.hits.digest);
 });
+test('Single source serves a tail larger than 8 MiB with one Range request',async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/ranges-long-tail',threads:2});
+ const done=await until(async()=>{const s=await f.api('tasks/'+id);if(s.status==='failed')throw Error(s.error);return s.status==='finished'&&s;});
+ assert.equal(f.hits['/ranges-long-tail'],2);
+ assert.equal(f.hits.bounded,undefined);
+ assert.equal(f.hits.missingValidator,undefined);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done.save_path)).digest('hex'),f.hits.digest);
+});
 test('Adaptive ranges survive a real pause, restart and resume without overlapping writes',{timeout:30000},async t=>{
  const f=await fixture(t);
  const {id}=await f.api('tasks',{url:f.url+'/ranges-file',threads:8});
@@ -203,6 +277,28 @@ test('Adaptive ranges survive a real pause, restart and resume without overlappi
  const done=await until(async()=>{const s=await f.api('tasks/'+id);if(s.status==='failed')throw Error(s.error);return s.status==='finished'&&s;});
  assert.equal(f.hits.missingValidator,undefined);
  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done.save_path)).digest('hex'),f.hits.digest);
+});
+test('Large file pauses past early flush, reopens after restart and delivers every block', {timeout:45000},async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/early-flush.bin',threads:1});
+ await until(async()=> (await f.api('tasks/'+id)).downloaded>=68*1024*1024);
+ await f.api('tasks/'+id+'/pause',{});
+ const paused=await until(async()=>{const r=await f.api('tasks/'+id);return r.status==='paused'&&r;});
+ assert.ok(paused.resumable);
+ await f.stop();await f.start();
+ await f.api('tasks/'+id+'/resume',{});
+ const done=await until(async()=>{
+  const row=await f.api('tasks/'+id);
+  if(row.status==='failed')throw Error(row.error);
+  return row.status==='finished'&&row;
+ });
+ assert.equal(f.hits['/early-flush.bin'],2);
+ assert.ok(f.hits.resumeOffset>64*1024*1024 && f.hits.resumeOffset<=paused.downloaded);
+ const actual=crypto.createHash('sha256'), expected=crypto.createHash('sha256');
+ for await(const chunk of fs.createReadStream(done.save_path))actual.update(chunk);
+ const block=Buffer.alloc(1024*1024);
+ for(let i=0;i<128;i++)expected.update(block.fill(i));
+ assert.equal(actual.digest('hex'),expected.digest('hex'));
 });
 test('Three competing downloads respect each task limit and deliver separate verified files',async t=>{
  const f=await fixture(t);
@@ -424,6 +520,54 @@ test('Extension waits for durable queue acknowledgement, deduplicates and delive
  assert.equal(f.hits['/plain'],1);assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(131072,77));
 });
 
+for(const mode of ['none','silent','chunked','changed','always']){
+ test('Interrupted body without Range support: '+mode,{timeout:20000},async t=>{
+  const f=await fixture(t);
+  const {id}=await f.api('tasks',{url:f.url+'/dropped-'+mode,threads:1});
+  const done=await until(async()=>{
+   const row=await f.api('tasks/'+id);
+   return ['finished','failed'].includes(row.status)&&row;
+  });
+  const requests=f.hits.requests;
+  assert.equal(requests.length,['silent','always'].includes(mode)?3:2);
+  assert.ok(requests[1].time-requests[0].time>=500);
+  assert.ok(!requests[0].range && !requests.at(-1).range);
+  if(mode==='silent') assert.match(requests[1].range,/^bytes=1048576-/);
+  else assert.ok(requests.every(r=>!r.range));
+  if(['changed','always'].includes(mode)){
+   assert.equal(done.status,'failed');
+   assert.equal(fs.existsSync(done.save_path),false);
+   assert.ok(!fs.readdirSync(f.out).some(x=>x.endsWith('.turbodl')));
+   return;
+  }
+  assert.equal(done.status,'finished',done.error);
+  assert.equal(done.handover_pending,false);
+  assert.equal(done.supports_range,false);
+  assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(mode==='chunked'?512*1024:4*1024*1024,2));
+ });
+}
+test('A full restart respects Retry-After and never uses a partial request',async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/dropped-wait',threads:32});
+ const row=await until(async()=>{
+  const result=await f.api('tasks/'+id);
+  if(result.status==='failed')throw Error(result.error);
+  return result.status==='finished'&&result;
+ });
+ assert.equal(f.hits.requests.length,3);
+ assert.ok(f.hits.requests.every(r=>!r.range));
+ assert.ok(f.hits.requests[2].time-f.hits.requests[1].time>=1900);
+ assert.deepEqual(fs.readFileSync(row.save_path),Buffer.alloc(4*1024*1024,2));
+});
+test('Cancel during a non-range retry wait prevents another request',async t=>{
+ const f=await fixture(t);
+ const {id}=await f.api('tasks',{url:f.url+'/dropped-always',threads:32});
+ await until(async()=> (await f.api('tasks/'+id)).retry_seconds>0);
+ await f.api('tasks/'+id+'/cancel',{});
+ await delay(850);
+ assert.equal(f.hits.requests.length,1);
+ assert.ok(!fs.readdirSync(f.out).some(x=>x.endsWith('.turbodl')));
+});
 test('Non-range server keeps a single transfer and direct output, browser retry requires failed HTTP', {timeout:25000},async t=>{
  const f=await fixture(t);
  const {id}=await f.api('tasks',{url:f.url+'/no-range',threads:32});
@@ -613,4 +757,27 @@ test('replace-url rejects missing validator and resumes cleanly with matching st
  await f.api('tasks/'+id+'/replace-url',{url:f.url+'/repl-good'});
  const done=await until(async()=>{const row=await f.api('tasks/'+id);if(row.status==='failed')throw Error(row.error);return row.status==='finished'&&row;});
  assert.deepEqual(fs.readFileSync(done.save_path),Buffer.alloc(131072,0x33));
+});
+
+test('Multi-mirror striped download pulls from both healthy mirrors and verifies SHA-256', {timeout:35000}, async t=>{
+ const f=await fixture(t);
+ // First trigger one request? No, generate deterministic hash cleanly via server route probe:
+ const dest=path.join(f.out,'striped.bin');
+ // Pre-compute hash by fetching mirror list? Better: read via HTTP once before calling CLI.
+ const full=Buffer.from(await (await fetch(f.url+'/stripe-m1')).arrayBuffer());
+ const sum=crypto.createHash('sha256').update(full).digest('hex');
+ f.hits['/stripe-m1']=0; f.hits['/stripe-m2']=0;
+ await f.cli(['get',f.url+'/stripe-m1','--mirror',f.url+'/stripe-m2','--sha256',sum,'--no-proxy','-t','8','-o',dest]);
+ assert.ok(f.hits['/stripe-m1']>=2,'mirror 1 should handle probe + data range: '+f.hits['/stripe-m1']);
+ assert.ok(f.hits['/stripe-m2']>=2,'mirror 2 should handle probe + data range: '+f.hits['/stripe-m2']);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex'),sum);
+});
+
+test('Poisoned-tail mirror triggers SHA-256 quarantine and falls back to clean mirror', {timeout:35000}, async t=>{
+ const f=await fixture(t);
+ const full=Buffer.from(await (await fetch(f.url+'/stripe-m2')).arrayBuffer());
+ const sum=crypto.createHash('sha256').update(full).digest('hex');
+ const dest=path.join(f.out,'recovered.bin');
+ await f.cli(['get',f.url+'/stripe-poison','--mirror',f.url+'/stripe-m2','--sha256',sum,'--no-proxy','-t','4','-o',dest]);
+ assert.equal(crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex'),sum);
 });

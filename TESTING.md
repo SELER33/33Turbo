@@ -1,5 +1,59 @@
 # 33Turbo 回归验证
 
+## v1.7.0 STB
+
+使用下面的优化测试构建命令。调试断言负责隔离下载配置，请勿使用日常安装的程序测速。
+
+启用门槛检查时共 14 项。新增的 `veryWeak` 用 4 MiB 文件、每连接 128 KiB/s、220 ms 响应延迟。该项只记录实测值，原有门槛不变。`BENCH_THREADS` 可在 1–64 范围内限制测试引擎，默认 32。启动时的可用内存、并发任务和服务器退避仍会限制实际连接数。
+
+### Chrome 对照
+
+可选的 `@chrome` 只支持本地普通文件。默认查找 Windows 版 Chrome，也可设置 `BENCH_CHROME` 为浏览器的绝对路径。测试使用独立临时配置与回环调试端口，退出时清理配置和下载文件。请先按下方命令构建本版和对照引擎。
+
+```powershell
+$env:GATES = '0'
+$env:ROUNDS = '3'
+$env:CASES = 'local_1GiB,weak_66_35,shared,veryWeak'
+node tests/throughput.cjs '@chrome' target/control164.exe target/bench/debug/Turbo-DL.exe > target/three.jsonl
+```
+
+各轮轮换客户端顺序。Chrome 从已启动的空白配置发起下载，计时到浏览器发出下载完成事件。引擎从创建 CLI 子进程计到退出，包含进程启动、写入、同步和最终交付。每轮额外核对文件大小和 SHA-256，外部校验在计时之后执行。
+
+### 分阶段记录
+
+- `firstRequestMs` 与 `lastCloseMs` 是从本次外部计时起点到服务端收到首个文件请求、最后一个文件响应关闭的时间。服务端的响应关闭时间可能早于客户端读完。
+- 启用调试断言且设置 `TURBO_TEST_HOME` 与 `TURBO_TEST_TIMING` 时，引擎对已知长度的 HTTP 普通文件额外输出四个阶段，只有耗时，不写入地址、路径或请求头。
+- `toLastQueueMs` 统计从引擎内部开始到最后一段数据进入队列的时间，包含接收期间的写盘等待。`drainMs` 包含剩余队列、工作线程退出和提前同步的收尾。`syncMs` 包含最终同步与长度检查。`verifyPublishMs` 包含可选哈希校验与最终文件交付。阶段计时与外部计时起点不同。
+- 断线回归使用本机服务器，覆盖明确禁止或静默忽略 Range、未知总长度、文件标识变化、重复断线、延迟重试和等待期间取消。多镜像、带有效断点的续传以及媒体分片仍使用各自的恢复逻辑。
+
+### 构建与验收
+
+依赖已缓存时使用离线构建，测试需要 Node.js 22+，并需为 1 GiB 样本和输出文件留出内存和磁盘空间。
+
+Windows PowerShell 下分别在两个源码目录执行构建，将对照组 `ff594f0` 的可执行文件复制为 1.7.0 目录的 `target/control164.exe`。最后四行仅在 1.7.0 目录运行。
+
+```powershell
+$env:RUSTFLAGS = '-C opt-level=3 -C debug-assertions=on'
+cargo build --offline --locked --target-dir target/bench
+$env:GATES = '1'
+Remove-Item Env:CASES,Env:BENCH_THREADS -ErrorAction SilentlyContinue
+$env:ROUNDS = '3'
+node tests/throughput.cjs target/control164.exe target/bench/debug/Turbo-DL.exe > target/ab.jsonl
+```
+
+Linux 上解压源码包后进入项目目录运行。下面的命令对单个引擎核验门槛，需已备好 Rust、Node.js 和 native-tls 所需的 OpenSSL 开发库。
+
+```bash
+RUSTFLAGS="-C opt-level=3 -C debug-assertions=on" cargo build --offline --locked --target-dir target/bench
+GATES=1 ROUNDS=3 node tests/throughput.cjs target/bench/debug/Turbo-DL > target/linux.jsonl
+```
+
+启用 `GATES=1` 会增加 1 GiB 本机下载和 66.35 MiB 弱网重放。脚本对最后一个可执行文件执行门槛检查，每轮交替程序顺序。标准输出逐行记录结果，标准错误输出门槛和未达标项。少于三轮、缺少必测场景、发现文件错误或未达标时返回非零退出码。未设置 `GATES` 时仍运行常规场景。
+
+单源回归检查大于 8 MiB 的末段能否用一个 Range 完成，镜像分块检查 4–64 MiB 边界。调度器测试覆盖高速限制、同源缓存补位、平台期 2/4/8 秒退避和恢复。HLS 与 DASH 都会主动暂停并重启，验证损坏分片按需重下。另保留 HLS 意外中断恢复测试。
+
+可选解码检查使用带 libx264 和 AAC 的 PyAV（本次为 19.1.0）。在未启用 Python 优化模式的环境运行 `python tests/media-playback.py target/bench/debug/Turbo-DL.exe`。脚本通过本地 HTTP 下载两组双轨分片，重新解码成品，逐帧核对时间戳、视频亮度平面摘要和音频采样数。此依赖仅供测试。
+
 ## 下载速度对照测试
 
 [查看基于 v1.6.3 STB 的三轮对照结果](docs/download-performance.md)
@@ -71,3 +125,10 @@ The Windows engine suite mixes paused and queued tasks, moves them across states
 - 断点换链校验覆盖无版本标识（同长度不同内容/同前缀）、弱 ETag、伪造强 ETag 但中段字节不一致、ETag 不一致及强 ETag / Last-Modified / SHA-256 正常匹配场景，并包含真实引擎端到端暂停→拒链→换链续传验证。
 - HLS 回归覆盖 `#EXT-X-MAP` 的 `BYTERANGE`（显式与默认 `@0`）、重复相同初始化段、不同初始化段拒绝、`#EXT-X-DISCONTINUITY` 拒绝、加密初始化段缺 IV 拒绝及带显式 IV 的 AES-128 初始化段解密与 fMP4 容器校验。
 - 双轨合流回归验证 FFmpeg 命令在 `.tmp` 输出后缀下显式携带 `-f mp4`，并在 FFmpeg 失败或输出空文件时回退至纯 Rust 合流器。
+
+## v1.6.5-beta
+
+- `ramp.rs` 单元测试验证首波保持单 `Range` 探测（规避 `503 Retry-After` 并发撞限）、确认 `206` 后二波多段直扩 `2 -> 8`（段起点严格递增）、2 秒短冷却、槽位释放即刻补位，以及同源 600s 并发缓存（上限 8，遇 `429`/`503` 清除）。
+- `dns.rs` 单元测试验证多 IP 轮询分散且保留完整 IPv4 优先回退列表、故障 IP 120s 降权兜底、IPv6 延迟明显更优（>15 ms）时切换优先级、缓存失效清理，以及 `public_only` 拒绝回环地址。
+- `types.rs` 单元测试验证多镜像 EWMA 吞吐加权调度、健康空闲镜像预热与 `swap_mirror` 切换。
+- 引擎端到端测试新增双镜像联合分片（确认双源均承接 Range 分片并通过 SHA-256 校验）与尾部篡改镜像自动隔离回退验证。

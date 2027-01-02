@@ -22,7 +22,7 @@ Single-file `33Turbo.exe` (~4.8 MB, zero runtime / zero FFmpeg dependencies, no 
 
 ---
 
-> **v1.6.4 STB (stable)** distributes work according to measured connection speeds. Faster connections can take on more of a slow connection’s remaining data. Video segment downloads and mirror selection also spend less time waiting.
+> **v1.7.0 STB (stable)** retries interrupted single-source downloads from the beginning up to twice when the server cannot resume them. A changed file validator stops the transfer. Fast downloads avoid unnecessary ranges, and slower connections can scale up after a measured gain. Windows can flush part of a large file early. The final disk sync and integrity checks still run before delivery. [Validation instructions](TESTING.md#v170-stb)
 
 ## ✨ Preview
 
@@ -81,7 +81,7 @@ Upgrading resets browser list synchronization to off. Re-enable it in Settings i
 
 1. **HTTP/1.1 Multi-Connection + ALPN HTTP/2 Fallback**: Browsers multiplex `*.githubusercontent.com` downloads onto a single HTTP/2 TCP connection, causing throughput to collapse under high RTT or packet loss. 33Turbo opens independent TCP/TLS sockets by default and automatically falls back to HTTP/2 via Windows SChannel if a server rejects HTTP/1.1.
 2. **Memory-Aware Concurrency Budget**: Scales shared-engine connection caps dynamically based on physical and available RAM (up to 64 sockets), throttling only new ranges without killing active transfers; honors `Retry-After` on HTTP `429`/`503`.
-3. **Adaptive range scheduling** uses connection setup time, measured transfer rates and remaining bytes to decide when to split a range. Each batch adds up to four connections with at least `256 KiB` per new range. The engine pauses expansion when overall speed levels off.
+3. **Adaptive range scheduling** starts with one `Range` probe and checks for a `206` response. Fast, low-latency links add at most two ranges per wave. Repeated plateaus delay further probes by 2, 4 and then 8 seconds. Single-source reads follow segment boundaries. Verified mirrors are reassessed after about four seconds of data per stream (4–64 MiB). The bounded disk writer accepts network buffers directly and coalesces smaller writes at 128 KiB or 16 ms.
 4. **CDN Racing & 302 Caching**: Caches resolved CDN endpoints and races up to 4 cookieless HTTPS backup routes on supported video hosts to pick the fastest stream.
 5. **Offset Single-File Writes & Native Windows TLS**: Writes directly via `FileExt::seek_write` into a single `.turbodl` file and trusts the Windows root certificate store (compatible with corporate proxies and Watt Toolkit / Steam++).
 

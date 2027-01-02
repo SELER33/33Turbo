@@ -10,9 +10,17 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn file_hash(path: &Path) -> io::Result<String> {
+    use io::Read;
     let mut f = fs::File::open(path)?;
     let mut h = Sha256::new();
-    io::copy(&mut f, &mut h)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
     Ok(format!("{:x}", h.finalize()))
 }
 pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -24,6 +32,22 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_data()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+pub fn atomic_fast(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
         drop(f);
         fs::rename(&tmp, path)
     })();
@@ -60,8 +84,8 @@ pub fn store(p: &Path, key: &str, data: &[u8]) -> io::Result<()> {
         super::storage::check_disk_space(dir, data.len() as u64, 0, false)
             .map_err(io::Error::other)?;
     }
-    atomic(p, data)?;
-    atomic(&receipt(p), format!("{key} {}", hash(data)).as_bytes())
+    atomic_fast(p, data)?;
+    atomic_fast(&receipt(p), format!("{key} {}", hash(data)).as_bytes())
 }
 pub fn valid(p: &Path, key: &str) -> Option<u64> {
     let m = p.symlink_metadata().ok()?;

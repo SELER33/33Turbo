@@ -219,7 +219,15 @@ fn publish(tmp: &Path, fin: &Path) -> std::io::Result<()> {
     let (a, b) = (wide(tmp), wide(fin));
     // SAFETY: both NUL-terminated buffers live until MoveFileW returns.
     if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
-        return Err(std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        // Count sharing/lock violations even if a later retry succeeds.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("TURBO_TEST_HOME").is_some()
+            && matches!(error.raw_os_error(), Some(32 | 33))
+        {
+            eprintln!("TURBO_TEST_MOVE_CONFLICT");
+        }
+        return Err(error);
     }
     Ok(())
 }

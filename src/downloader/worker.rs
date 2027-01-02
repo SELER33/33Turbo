@@ -3,9 +3,10 @@ use super::client::{
     is_presigned_url_expired, parse_presigned_url_expiry, parse_total_from_content_range,
     refresh_redirected_url, send_file, should_use_browser_handover, version_label,
 };
+use super::io_writer::DiskWriter;
 use super::storage::{
     append_log, check_disk_space, infer_filename_from_url, parse_content_disposition,
-    sanitize_filename, unique_target_path, write_all_at,
+    sanitize_filename, unique_target_path,
 };
 use super::types::{ControlSignal, DownloadRequest, SegmentState, SharedTask, SpeedLimiter};
 use super::{
@@ -18,11 +19,15 @@ use reqwest::header::{
     HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
 };
 use reqwest::{Client, StatusCode};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+const WRITE_COALESCE_BYTES: usize = 128 * 1024;
+const WRITE_COALESCE_MAX_WAIT: Duration = Duration::from_millis(16);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_worker(
@@ -36,43 +41,106 @@ pub(super) fn spawn_worker(
     limiter: Arc<SpeedLimiter>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) {
-    {
+    let picked_mirror = {
         let mut st = lock_or_recover(&shared);
         st.active_workers += 1;
         if let Some(idx) = st.find_segment_index(seg_id, gen) {
             st.segments[idx].state = SegmentState::Connecting;
         }
-    }
+        st.pick_mirror(is_first)
+    };
 
     tokio::spawn(async move {
+        let mirror_idx = picked_mirror
+            .as_ref()
+            .map(|m| Arc::new(AtomicUsize::new(m.0)));
         let _guard = WorkerGuard {
             shared: shared.clone(),
+            mirror_idx: mirror_idx.clone(),
         };
         let mut control = ctrl_rx.clone();
         if *control.borrow() != ControlSignal::Run {
             return;
         }
-        let origin = lock_or_recover(&shared).effective_url.clone();
+        let origin = picked_mirror
+            .as_ref()
+            .map(|m| m.1.clone())
+            .unwrap_or_else(|| lock_or_recover(&shared).effective_url.clone());
         tokio::select! {_=super::flow::wait(&origin,req.mcp_owner.is_some())=>{},_=control.changed()=>return}
         let _slot = tokio::select! {
             slot = super::budget::permit() => slot,
             _ = control.changed() => return,
         };
         tokio::select! {_=control.changed()=>{},_=worker_run(
-            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx,
+            seg_id, gen, is_first, client, req, ua, shared, limiter, ctrl_rx, picked_mirror, mirror_idx,
         )=>{}}
     });
 }
 
 struct WorkerGuard {
     shared: Arc<Mutex<SharedTask>>,
+    mirror_idx: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.shared.lock() {
+            if let Some(ref m_cell) = self.mirror_idx {
+                let m = m_cell.load(Ordering::Relaxed);
+                if let Some(slot) = st.mirror_pool.get_mut(m) {
+                    slot.active = slot.active.saturating_sub(1);
+                }
+            }
             st.active_workers = st.active_workers.saturating_sub(1);
             st.wake.notify_one();
+        }
+    }
+}
+
+async fn flush_write_buf(
+    write_buf: &mut Vec<u8>,
+    shared: &Arc<Mutex<SharedTask>>,
+    disk_writer: &DiskWriter,
+    seg_id: usize,
+    gen: u64,
+    is_locked: &mut bool,
+) -> Result<bool, String> {
+    if !write_buf.is_empty() {
+        let data = std::mem::take(write_buf);
+        let done = disk_writer
+            .enqueue_slice(shared, data.into(), seg_id, gen, is_locked)
+            .await?;
+        if done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn flush_write_buf_and_sync(
+    write_buf: &mut Vec<u8>,
+    shared: &Arc<Mutex<SharedTask>>,
+    disk_writer: &DiskWriter,
+    seg_id: usize,
+    gen: u64,
+    is_locked: &mut bool,
+) -> Result<bool, String> {
+    let done = flush_write_buf(write_buf, shared, disk_writer, seg_id, gen, is_locked).await?;
+    disk_writer.flush().await?;
+    Ok(done)
+}
+
+fn note_mirror_transient_failure(shared: &Arc<Mutex<SharedTask>>, mirror_idx: Option<usize>) {
+    if let Some(m) = mirror_idx {
+        let mut st = lock_or_recover(shared);
+        let should_drop = if let Some(slot) = st.mirror_pool.get_mut(m) {
+            slot.failures += 1;
+            slot.failures >= 3
+        } else {
+            false
+        };
+        if should_drop && st.mirror_pool.iter().enumerate().any(|(i, s)| i != m && s.healthy) {
+            st.mark_mirror_unhealthy(m);
         }
     }
 }
@@ -88,24 +156,45 @@ async fn worker_run(
     shared: Arc<Mutex<SharedTask>>,
     limiter: Arc<SpeedLimiter>,
     ctrl_rx: watch::Receiver<ControlSignal>,
+    picked_mirror: Option<(usize, String, Option<String>, Option<String>)>,
+    guard_mirror: Option<Arc<AtomicUsize>>,
 ) -> Result<(), String> {
+    let public_only = lock_or_recover(&shared).public_only;
+    let mut mirror_idx = picked_mirror.as_ref().map(|m| m.0);
+    let mut mirror_url = picked_mirror.as_ref().map(|m| m.1.clone());
+    let mut mirror_etag = picked_mirror.as_ref().and_then(|m| m.2.clone());
+    let mut mirror_lm = picked_mirror.as_ref().and_then(|m| m.3.clone());
+    let mut first_request = true;
+    let mut write_buf: Vec<u8> = Vec::new();
+
+    'piece_loop: loop {
     let (url, start_offset, range_end, timeout_ms) = {
-        let st = lock_or_recover(&shared);
+        let mut st = lock_or_recover(&shared);
         let idx = match st.find_segment_index(seg_id, gen) {
             Some(i) => i,
             None => return Ok(()),
         };
-        let seg = &st.segments[idx];
+        let seg_start = st.segments[idx].start;
+        let seg_done = st.segments[idx].done;
+        let seg_fail_count = st.segments[idx].fail_count;
+        let start_offset = seg_start + seg_done;
         let connect_ms = st.connect_timeout_ms();
-        let timeout = (connect_ms.saturating_mul(1 + seg.fail_count as u64))
+        let timeout = (connect_ms.saturating_mul(1 + seg_fail_count as u64))
             .clamp(BASE_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS);
-        // Bound interior ranges so the response can finish cleanly and its
-        // connection can be reused. Keep signed streams open for 403 recovery.
-        let range_end = (st.supports_range == Some(true)
-            && st.url_expires_at.is_none()
-            && idx + 1 < st.segments.len())
-            .then(|| st.segment_end(idx));
-        (st.effective_url.clone(), seg.start + seg.done, range_end, timeout)
+        if !is_first && st.total_size.is_some() && st.segment_undone(idx) == 0 {
+            st.segments[idx].state = SegmentState::Finished;
+            st.wake.notify_one();
+            return Ok(());
+        }
+        let range_end = if is_first {
+            None
+        } else {
+            st.range_end(idx, start_offset, mirror_idx.is_some())
+        };
+        let chosen_url = mirror_url
+            .clone()
+            .unwrap_or_else(|| st.effective_url.clone());
+        (chosen_url, start_offset, range_end, timeout)
     };
 
     if *ctrl_rx.borrow() != ControlSignal::Run {
@@ -129,17 +218,20 @@ async fn worker_run(
         headers.remove("referer");
     }
     headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+    if is_first && start_offset == 0 {
+        headers.remove(RANGE);
+        headers.remove("if-range");
+    }
     if !is_first || start_offset > 0 {
         let st = lock_or_recover(&shared);
-        let validator = st
-            .etag
-            .as_deref()
+        let (etag_ref, lm_ref) = if mirror_idx.is_some() {
+            (mirror_etag.as_deref(), mirror_lm.as_deref())
+        } else {
+            (st.etag.as_deref(), st.last_modified.as_deref())
+        };
+        let validator = etag_ref
             .filter(|t| t.starts_with('"'))
-            .or_else(|| {
-                st.last_modified
-                    .as_deref()
-                    .filter(|t| httpdate::parse_http_date(t).is_ok())
-            });
+            .or_else(|| lm_ref.filter(|t| httpdate::parse_http_date(t).is_ok()));
         if let Some(v) = validator.and_then(|s| HeaderValue::from_str(s).ok()) {
             headers.insert("if-range", v);
         }
@@ -179,6 +271,9 @@ async fn worker_run(
                     return Err(detail);
                 }
             }
+            super::dns::penalize_host(&url, public_only);
+            super::dns::invalidate_host(&url, public_only);
+            note_mirror_transient_failure(&shared, mirror_idx);
             if try_reclaim_failed_split(&shared, seg_id, gen, &detail) {
                 return Ok(());
             }
@@ -186,6 +281,9 @@ async fn worker_run(
             return Err(detail);
         }
         Err(_) => {
+            super::dns::penalize_host(&url, public_only);
+            super::dns::invalidate_host(&url, public_only);
+            note_mirror_transient_failure(&shared, mirror_idx);
             if try_reclaim_failed_split(&shared, seg_id, gen, "connect timeout") {
                 return Ok(());
             }
@@ -202,6 +300,7 @@ async fn worker_run(
 
     let status = resp.status();
     if matches!(status.as_u16(), 429 | 503) {
+        super::ramp::forget_origin(&url, public_only);
         let mut st = lock_or_recover(&shared);
         st.dynamic_limit = (st.dynamic_limit / 2).max(1);
         let now = Instant::now();
@@ -247,8 +346,31 @@ async fn worker_run(
         let is_auth_expired = matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED);
         let msg = format!("HTTP 错误 {}", status);
 
+        if let Some(m) = mirror_idx {
+            if matches!(
+                status,
+                StatusCode::NOT_FOUND
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::GONE
+            ) {
+                let has_other = lock_or_recover(&shared).mark_mirror_unhealthy(m);
+                if has_other {
+                    let mut st = lock_or_recover(&shared);
+                    st.last_error = Some(msg.clone());
+                    if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                        st.segments[idx].state = SegmentState::Error;
+                        st.segments[idx].next_retry_at = Some(Instant::now());
+                    }
+                    return Err(msg);
+                }
+            } else {
+                note_mirror_transient_failure(&shared, Some(m));
+            }
+        }
+
         // Handle 403/401 on a split/retry worker (very common with 60s Cloudflare R2 / 300s GitHub S3 pre-signed URLs):
-        if is_auth_expired && !is_first {
+        if is_auth_expired && !is_first && mirror_idx.is_none() {
             // 1) Try refreshing a fresh signed URL from permanent `original_url` (e.g. GitHub release redirect)
             let can_refresh = {
                 let mut st = lock_or_recover(&shared);
@@ -337,6 +459,11 @@ async fn worker_run(
     }
 
     let connect_elapsed_ms = connect_started.elapsed().as_millis() as u64;
+    if first_request {
+        if let Some(addr) = resp.remote_addr() {
+            super::dns::note_connect_ok(&url, public_only, addr.ip(), connect_elapsed_ms);
+        }
+    }
     let resp_protocol = version_label(resp.version());
     let final_url = resp.url().to_string();
     let content_length = resp.content_length();
@@ -362,7 +489,7 @@ async fn worker_run(
         .map(|s| s.to_string());
 
     // Handle initial response metadata OR validate Range 206 response for split/resumed workers.
-    let file_handle: Arc<File> = {
+    let disk_writer: Arc<DiskWriter> = {
         let mut st = lock_or_recover(&shared);
         if super::flow::html(&resp) {
             let target = req
@@ -391,56 +518,126 @@ async fn worker_run(
                         | "bin"
                 )
             }) {
+                if let Some(m) = mirror_idx {
+                    if st.mark_mirror_unhealthy(m) {
+                        if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                            st.segments[idx].state = SegmentState::Error;
+                            st.segments[idx].next_retry_at = Some(Instant::now());
+                        }
+                        return Err("mirror returned HTML".into());
+                    }
+                }
                 st.fatal_error = Some("网站返回了网页，请先登录或回原网页重新下载".into());
                 return Err("unexpected HTML".into());
             }
         }
-        if !is_first
-            && (st
-                .etag
-                .as_ref()
+        // Full restart of an interrupted non-range stream. The scheduler has
+        // drained the old writer. Keep the filename reservation and validators.
+        let restarting = is_first && st.file.is_some() && st.supports_range == Some(false);
+        if restarting && (status != StatusCode::OK
+            || resp.headers().contains_key(CONTENT_RANGE)
+            || st.total_size.is_some_and(|size| Some(size) != content_length)
+            || (st.etag.is_some() && st.etag != resp_etag)
+            || (st.last_modified.is_some() && st.last_modified != resp_last_mod))
+        {
+            st.fatal_error = Some("网站上的文件可能已更新，请重新下载".into());
+            return Err("inconsistent full restart".into());
+        }
+        if !is_first {
+            let (exp_etag, exp_lm) = if let Some(m) = mirror_idx {
+                let slot = &st.mirror_pool[m];
+                (slot.etag.as_ref(), slot.last_modified.as_ref())
+            } else {
+                (st.etag.as_ref(), st.last_modified.as_ref())
+            };
+            let identity_changed = exp_etag
                 .zip(resp_etag.as_ref())
                 .is_some_and(|(a, b)| a != b)
-                || st
-                    .last_modified
-                    .as_ref()
+                || exp_lm
                     .zip(resp_last_mod.as_ref())
                     .is_some_and(|(a, b)| a != b)
                 || (status == StatusCode::OK
                     && st.downloaded > 0
                     && (start_offset == 0
-                        || st
-                            .etag
-                            .as_ref()
-                            .is_some_and(|v| !v.starts_with("W/") && resp_etag.is_none())
-                        || (st.last_modified.is_some() && resp_last_mod.is_none()))))
-        {
-            st.fatal_error = Some("网站上的文件可能已更新，请重新下载".into());
-            return Err("range identity changed".into());
+                        || exp_etag.is_some_and(|v| !v.starts_with("W/") && resp_etag.is_none())
+                        || (exp_lm.is_some() && resp_last_mod.is_none())));
+            if identity_changed {
+                if let Some(m) = mirror_idx {
+                    if st.mark_mirror_unhealthy(m) {
+                        if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                            st.segments[idx].state = SegmentState::Error;
+                            st.segments[idx].next_retry_at = Some(Instant::now());
+                        }
+                        return Err("mirror identity changed".into());
+                    }
+                }
+                st.fatal_error = Some("网站上的文件可能已更新，请重新下载".into());
+                return Err("range identity changed".into());
+            }
         }
-        st.connect_total_ms += connect_elapsed_ms;
-        st.connect_count += 1;
+        if first_request {
+            st.connect_total_ms += connect_elapsed_ms;
+            st.connect_count += 1;
+        }
         if st.negotiated_protocol.is_none() || resp_protocol == "HTTP/2" {
             st.negotiated_protocol = Some(resp_protocol);
         }
 
-        if final_url != st.effective_url {
+        if mirror_idx.is_none() && final_url != st.effective_url {
             st.effective_url = final_url.clone();
             st.url_expires_at = parse_presigned_url_expiry(&final_url);
         }
 
-        if is_first && st.file.is_none() {
-            // A host explicitly refusing byte ranges must keep its original stream.
-            if resp.headers().get("accept-ranges").and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
-            {
-                st.supports_range = Some(false);
-                st.split_locked = true;
-                st.dynamic_limit = 1;
+        if restarting {
+            // Unknown-length bodies may be shorter on a subsequent request.
+            // Known-length files retain their allocation, but every byte must
+            // be written again before coverage and length checks can pass.
+            if st.total_size.is_none() {
+                if let Some(file) = st.file.as_ref() {
+                    if let Err(e) = file.set_len(0) {
+                        st.fatal_error = Some(format!("无法重新写入临时文件: {e}"));
+                        return Err(e.to_string());
+                    }
+                }
+                st.total_size = content_length;
             }
-            st.total_size = content_length;
             st.etag = resp_etag;
             st.last_modified = resp_last_mod;
+            match st.disk_writer.clone() {
+                Some(dw) => dw,
+                None => return Ok(()),
+            }
+        } else if is_first && st.file.is_none() {
+            // A host explicitly refusing byte ranges must keep its original stream;
+            // conversely, Accept-Ranges: bytes lets Wave 1 ramp immediately without a blind probe.
+            if let Some(ar) = resp
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+            {
+                if ar.eq_ignore_ascii_case("none") && mirror_idx.is_none() {
+                    st.supports_range = Some(false);
+                    st.split_locked = true;
+                    st.dynamic_limit = 1;
+                } else if ar.eq_ignore_ascii_case("bytes") {
+                    st.supports_range = Some(true);
+                }
+            }
+            st.total_size = content_length;
+            if let Some(m) = mirror_idx {
+                if let Some(slot) = st.mirror_pool.get_mut(m) {
+                    if slot.etag.is_none() {
+                        slot.etag = resp_etag;
+                    }
+                    if slot.last_modified.is_none() {
+                        slot.last_modified = resp_last_mod;
+                    }
+                }
+            } else {
+                st.etag = resp_etag;
+                st.last_modified = resp_last_mod;
+            }
             let use_ho = should_use_browser_handover(
                 req.browser_handover,
                 req.handover_max_bytes,
@@ -505,7 +702,9 @@ async fn worker_run(
                 }
             }
             let arc_file = Arc::new(file);
-            st.file = Some(arc_file.clone());
+            let dw = DiskWriter::spawn(arc_file.clone(), shared.clone());
+            st.file = Some(arc_file);
+            st.disk_writer = Some(dw.clone());
             st.temp_path = Some(temp_path);
             st.final_path = Some(final_path);
             st.filename = final_filename;
@@ -516,11 +715,20 @@ async fn worker_run(
                 }
                 return Ok(());
             }
-            arc_file
+            dw
         } else {
             // Non-first range worker: verify server actually honored Range request & file total didn't change.
             if let (Some(expected_total), Some(got_total)) = (st.total_size, content_range_total) {
                 if expected_total != got_total {
+                    if let Some(m) = mirror_idx {
+                        if st.mark_mirror_unhealthy(m) {
+                            if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                                st.segments[idx].state = SegmentState::Error;
+                                st.segments[idx].next_retry_at = Some(Instant::now());
+                            }
+                            return Err("mirror file size changed".to_string());
+                        }
+                    }
                     st.fatal_error = Some(format!(
                         "远端文件总大小已变化（原 {} B，现 {} B），已中止续传防止文件损坏",
                         expected_total, got_total
@@ -540,33 +748,66 @@ async fn worker_run(
                         && (range_end == Some(end) || end + 1 == total)
                         && content_length.is_none_or(|len| end - start + 1 == len)
                 });
+                let (exp_etag, exp_lm) = if let Some(m) = mirror_idx {
+                    let slot = &st.mirror_pool[m];
+                    (slot.etag.as_ref(), slot.last_modified.as_ref())
+                } else {
+                    (st.etag.as_ref(), st.last_modified.as_ref())
+                };
                 if status == StatusCode::PARTIAL_CONTENT
                     && (!offset_ok
-                        || st
-                            .etag
-                            .as_ref()
+                        || exp_etag
                             .zip(resp_etag.as_ref())
                             .is_some_and(|(a, b)| a != b)
-                        || st
-                            .last_modified
-                            .as_ref()
+                        || exp_lm
                             .zip(resp_last_mod.as_ref())
                             .is_some_and(|(a, b)| a != b))
                 {
+                    if let Some(m) = mirror_idx {
+                        if st.mark_mirror_unhealthy(m) {
+                            if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                                st.segments[idx].state = SegmentState::Error;
+                                st.segments[idx].next_retry_at = Some(Instant::now());
+                            }
+                            return Err("mirror range identity changed".into());
+                        }
+                    }
                     st.fatal_error = Some("远端文件版本或分段偏移变化，已停止合并".into());
                     return Err("range identity changed".into());
                 }
                 let range_rejected = status != StatusCode::PARTIAL_CONTENT;
                 if range_rejected {
+                    if let Some(m) = mirror_idx {
+                        if st.mark_mirror_unhealthy(m) {
+                            if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                                st.segments[idx].state = SegmentState::Error;
+                                st.segments[idx].next_retry_at = Some(Instant::now());
+                            }
+                            return Err("mirror rejected range".into());
+                        }
+                    }
                     st.supports_range = Some(false);
+                    st.split_locked = true;
                     // Reclaim this zero-done segment back to the preceding segment so Segment 0 finishes seamlessly.
                     if let Some(idx) = st.find_segment_index(seg_id, gen) {
                         if st.segments[idx].done == 0
                             && idx > 0
-                            && st.segments[idx - 1].state == SegmentState::Downloading
+                            && matches!(
+                                st.segments[idx - 1].state,
+                                SegmentState::Downloading
+                                    | SegmentState::Connecting
+                                    | SegmentState::Pending
+                            )
                         {
                             st.segments.remove(idx);
                             return Ok(());
+                        }
+                    }
+                    if status == StatusCode::OK && st.mirror_pool.is_empty() {
+                        if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                            st.segments[idx].state = SegmentState::Error;
+                            st.last_error = Some("网站不支持续传，将从头重试".into());
+                            return Err("full restart required".into());
                         }
                     }
                     st.fatal_error = Some("网站不再支持分段续传，请重新下载".into());
@@ -575,8 +816,8 @@ async fn worker_run(
                     st.supports_range = Some(true);
                 }
             }
-            match st.file.clone() {
-                Some(f) => f,
+            match st.disk_writer.clone() {
+                Some(dw) => dw,
                 None => return Ok(()),
             }
         }
@@ -589,11 +830,28 @@ async fn worker_run(
         st.split_locked
     };
 
+    let expected_piece_bytes = range_end.map(|e| e.saturating_sub(start_offset).saturating_add(1));
+    let mut chunk_bytes_read: u64 = 0;
+    let chunk_started = Instant::now();
     let mut stream = resp.bytes_stream();
     let mut last_recv = Instant::now();
+    write_buf.clear();
+    let mut last_flush = Instant::now();
+    let mut flushed_once = false;
 
     loop {
         if *ctrl_rx.borrow() != ControlSignal::Run {
+            if *ctrl_rx.borrow() == ControlSignal::Pause {
+                let _ = flush_write_buf_and_sync(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await;
+            }
             return Ok(());
         }
 
@@ -603,13 +861,30 @@ async fn worker_run(
         } else {
             CHUNK_READ_TIMEOUT_MS
         };
-        let chunk_res =
-            tokio::time::timeout(Duration::from_millis(read_timeout_ms), stream.next()).await;
+        let wait_dur = if !write_buf.is_empty() {
+            WRITE_COALESCE_MAX_WAIT
+        } else {
+            Duration::from_millis(read_timeout_ms)
+        };
+        let chunk_res = tokio::time::timeout(wait_dur, stream.next()).await;
 
         let chunk = match chunk_res {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(Some(Err(e))) => {
+                if let Ok(true) = flush_write_buf_and_sync(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await
+                {
+                    return Ok(());
+                }
                 let detail = format_error_chain(&e);
+                note_mirror_transient_failure(&shared, mirror_idx);
                 mark_segment_error(
                     &shared,
                     seg_id,
@@ -620,19 +895,76 @@ async fn worker_run(
                 return Err(detail);
             }
             Ok(None) => {
-                // Stream reached EOF
-                let mut st = lock_or_recover(&shared);
-                if st.total_size.is_none() {
-                    st.unknown_size_done = true;
-                    if let Some(idx) = st.find_segment_index(seg_id, gen) {
-                        st.segments[idx].state = SegmentState::Finished;
-                    }
+                if flush_write_buf_and_sync(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await?
+                {
                     return Ok(());
                 }
-                if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                drop(stream);
+                // Stream reached EOF
+                let should_continue = {
+                    let mut st = lock_or_recover(&shared);
+                    if st.total_size.is_none() {
+                        st.unknown_size_done = true;
+                        if let Some(idx) = st.find_segment_index(seg_id, gen) {
+                            st.segments[idx].state = SegmentState::Finished;
+                        }
+                        return Ok(());
+                    }
+                    let Some(idx) = st.find_segment_index(seg_id, gen) else {
+                        return Ok(());
+                    };
                     if st.segment_undone(idx) == 0 {
                         st.segments[idx].state = SegmentState::Finished;
                         return Ok(());
+                    }
+                    if !is_first
+                        && expected_piece_bytes == Some(chunk_bytes_read)
+                        && chunk_bytes_read > 0
+                    {
+                        let elapsed = chunk_started.elapsed().as_secs_f64();
+                        if chunk_bytes_read >= 64 * 1024 && elapsed >= 0.02 {
+                            let bps = (chunk_bytes_read as f64 / elapsed) as u64;
+                            st.last_per_stream_bps = if st.last_per_stream_bps == 0 {
+                                bps
+                            } else {
+                                st.last_per_stream_bps.saturating_mul(7) / 10
+                                    + bps.saturating_mul(3) / 10
+                            };
+                            if let Some(m) = mirror_idx {
+                                st.note_mirror_rate(m, bps);
+                            }
+                        }
+                        if let Some(m) = mirror_idx {
+                            if let Some((best_idx, best_bps)) = st.fastest_healthy_mirror(Some(m)) {
+                                let (cur_healthy, cur_bps) = st
+                                    .mirror_pool
+                                    .get(m)
+                                    .map(|s| (s.healthy, s.ewma_bps))
+                                    .unwrap_or((false, 0));
+                                if !cur_healthy || cur_bps.saturating_mul(4) < best_bps {
+                                    if let Some((new_idx, new_url, new_etag, new_lm)) =
+                                        st.swap_mirror(m, best_idx)
+                                    {
+                                        mirror_idx = Some(new_idx);
+                                        mirror_url = Some(new_url);
+                                        mirror_etag = new_etag;
+                                        mirror_lm = new_lm;
+                                        if let Some(ref cell) = guard_mirror {
+                                            cell.store(new_idx, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        true
                     } else {
                         st.segments[idx].state = SegmentState::Error;
                         st.segments[idx].fail_count += 1;
@@ -640,10 +972,32 @@ async fn worker_run(
                         st.last_error = Some("连接提前 EOF，等待接力续传".to_string());
                         return Err("连接提前 EOF，等待接力续传".to_string());
                     }
+                };
+                if should_continue {
+                    first_request = false;
+                    continue 'piece_loop;
                 }
                 return Ok(());
             }
             Err(_) => {
+                if !write_buf.is_empty() {
+                    if flush_write_buf(
+                        &mut write_buf,
+                        &shared,
+                        &disk_writer,
+                        seg_id,
+                        gen,
+                        &mut is_locked,
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                    last_flush = Instant::now();
+                    continue;
+                }
+                let _ = disk_writer.flush().await;
+                note_mirror_transient_failure(&shared, mirror_idx);
                 mark_segment_error(
                     &shared,
                     seg_id,
@@ -660,59 +1014,48 @@ async fn worker_run(
         }
 
         let elapsed_ms = last_recv.elapsed().as_millis() as u64;
+        let chunk_len = chunk.len();
+        chunk_bytes_read += chunk_len as u64;
         // The outer select in spawn_worker already handles cancellation.
-        if !limiter.unlimited() {
-            limiter.acquire(chunk.len()).await;
+        let unlimited = limiter.unlimited();
+        if !unlimited {
+            limiter.acquire(chunk_len).await;
         }
 
-        let write_plan = {
-            let mut st = lock_or_recover(&shared);
-            st.consecutive_failures = 0;
-            let idx = match st.find_segment_index(seg_id, gen) {
-                Some(i) => i,
-                None => return Ok(()),
-            };
-            let undone = st.segment_undone(idx);
-            if undone == 0 {
-                st.segments[idx].state = SegmentState::Finished;
+        if write_buf.is_empty() && (!flushed_once || !unlimited || chunk_len >= 64 * 1024) {
+            // Transfer ownership of the network buffer to the bounded writer.
+            if disk_writer
+                .enqueue_slice(&shared, chunk, seg_id, gen, &mut is_locked)
+                .await?
+            {
                 return Ok(());
             }
-            let take = (chunk.len() as u64).min(undone) as usize;
-            let offset = st.segments[idx].start + st.segments[idx].done;
-            st.segments[idx].in_flight = take as u64;
-            (offset, take)
-        };
-
-        let (offset, take) = write_plan;
-        if let Err(e) = write_all_at(&file_handle, &chunk[..take], offset) {
-            let mut st = lock_or_recover(&shared);
-            st.fatal_error = Some(if matches!(e.raw_os_error(), Some(112 | 39)) {
-                "磁盘空间不足".into()
-            } else {
-                format!("写入磁盘失败: {}", e)
-            });
-            return Err(e.to_string());
-        }
-
-        {
-            let mut st = lock_or_recover(&shared);
-            is_locked = st.split_locked;
-            if let Some(idx) = st.find_segment_index(seg_id, gen) {
-                st.segments[idx].in_flight = 0;
-                let take = take as u64;
-                debug_assert!(take <= st.segment_undone(idx));
-                if st.segments[idx].done == 0 {
-                    st.wake.notify_one();
-                }
-                st.segments[idx].done += take;
-                st.segments[idx].fail_count = 0;
-                st.downloaded += take;
-                if st.total_size.is_some() && st.segment_undone(idx) == 0 {
-                    st.segments[idx].state = SegmentState::Finished;
+            flushed_once = true;
+            last_flush = Instant::now();
+        } else {
+            if write_buf.is_empty() {
+                write_buf.reserve(WRITE_COALESCE_BYTES);
+            }
+            write_buf.extend_from_slice(&chunk);
+            if !flushed_once
+                || !unlimited
+                || write_buf.len() >= WRITE_COALESCE_BYTES
+                || last_flush.elapsed() >= WRITE_COALESCE_MAX_WAIT
+            {
+                if flush_write_buf(
+                    &mut write_buf,
+                    &shared,
+                    &disk_writer,
+                    seg_id,
+                    gen,
+                    &mut is_locked,
+                )
+                .await?
+                {
                     return Ok(());
                 }
-            } else {
-                return Ok(());
+                flushed_once = true;
+                last_flush = Instant::now();
             }
         }
 
@@ -720,16 +1063,26 @@ async fn worker_run(
         last_recv = Instant::now();
         // Trigger slow-stream circuit breaker AFTER persisting the already-received bytes so nothing is wasted!
         // Skip aggressive slow-stream disconnects when split_locked (URL expired -> reconnecting would fail with 403!).
-        if !is_locked && elapsed_ms > SLOW_CIRCUIT_MIN_MS && elapsed_ms > take as u64 {
+        if !is_locked && elapsed_ms > SLOW_CIRCUIT_MIN_MS && elapsed_ms > chunk_len as u64 {
+            let _ = flush_write_buf_and_sync(
+                &mut write_buf,
+                &shared,
+                &disk_writer,
+                seg_id,
+                gen,
+                &mut is_locked,
+            )
+            .await;
             mark_segment_error(
                 &shared,
                 seg_id,
                 gen,
-                format!("慢速熔断 ({} B / {} ms)", take, elapsed_ms),
+                format!("慢速熔断 ({} B / {} ms)", chunk_len, elapsed_ms),
                 false,
             );
             return Err("slow stream circuit breaker".to_string());
         }
+    }
     }
 }
 
@@ -754,6 +1107,7 @@ fn try_reclaim_failed_split(
             st.segments[idx - 1].state,
             SegmentState::Downloading | SegmentState::Connecting
         )
+        && st.segments[idx - 1].in_flight < st.segment_undone(idx - 1)
     {
         st.segments.remove(idx);
         st.split_cooldown_until = Some(Instant::now() + Duration::from_secs(3));

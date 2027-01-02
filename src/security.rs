@@ -454,7 +454,7 @@ pub fn is_same_origin(a: &Url, b: &Url) -> bool {
         }
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     if is_private_or_local_ip(ip) {
         return false;
     }
@@ -503,7 +503,10 @@ pub fn public_url(raw: &str) -> bool {
         None => false,
     }
 }
+#[cfg(test)]
+#[allow(dead_code)]
 pub struct PublicDns;
+#[cfg(test)]
 impl reqwest::dns::Resolve for PublicDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {

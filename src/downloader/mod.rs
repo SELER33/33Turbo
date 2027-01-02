@@ -1,9 +1,11 @@
 pub(crate) mod budget;
 mod client;
 mod dash;
+mod dns;
 mod dual;
 pub(crate) mod flow;
 mod hls;
+mod io_writer;
 pub(crate) mod media;
 mod mp4mux;
 mod ramp;
@@ -39,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage::{append_log, cleanup_temp_file, finalize_file, weighted_speed};
 use tokio::sync::watch;
-use types::{Segment, SharedTask, SpeedLimiter};
+use types::{MirrorSlot, Segment, SharedTask, SpeedLimiter};
 use worker::spawn_worker;
 
 /// PCL2 ModNet minimum split chunk size (256 KiB).
@@ -56,6 +58,8 @@ const EXPIRY_SPLIT_MARGIN_SECS: u64 = 8;
 /// Per-segment max retry count & initial probe max retries (prevents infinite tight retry storms).
 const MAX_SEGMENT_RETRIES: u32 = 10;
 const MAX_INITIAL_PROBE_FAILS: usize = 8;
+// Full requests can be expensive. This counter must survive successful writes.
+const MAX_FULL_RESTARTS: u32 = 2;
 
 /// Default handover size threshold: 1 GiB (files > 1 GiB write directly to target dir when enabled).
 pub const DEFAULT_HANDOVER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -94,8 +98,36 @@ pub async fn run_download(
                 sources.push(url.clone());
             }
         }
+        let ranked = crate::mirrors::rank_detailed(&cfg, sources).await?;
         let mut last = String::from("没有可用的下载地址");
-        for url in crate::mirrors::rank(&cfg, sources).await? {
+        let stripe_peers = crate::mirrors::select_stripe_peers(&ranked, req.sha256.is_some());
+        if stripe_peers.len() >= 2 && *ctrl_rx.borrow() == ControlSignal::Run {
+            let mut next = req.clone();
+            next.url = stripe_peers[0].url.clone();
+            next.mirrors.clear();
+            {
+                let mut snap = lock_or_recover(&snapshot_lock);
+                snap.status = TaskStatus::Running;
+                snap.error = None;
+                snap.downloaded = 0;
+            }
+            match run_http_download_with_mirrors(
+                task_id.clone(),
+                next,
+                cfg.clone(),
+                snapshot_lock.clone(),
+                ctrl_rx.clone(),
+                None,
+                stripe_peers,
+            )
+            .await
+            {
+                Err(e) if !lock_or_recover(&snapshot_lock).resumable => last = e,
+                result => return result,
+            }
+        }
+        for cand in ranked {
+            let url = cand.url;
             if *ctrl_rx.borrow() != ControlSignal::Run {
                 return run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, None).await;
             }
@@ -127,6 +159,19 @@ pub async fn run_download(
     run_http_download(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from).await
 }
 
+pub(crate) async fn run_http_download_with_mirrors(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+    mirror_peers: Vec<crate::mirrors::MirrorCandidate>,
+) -> Result<DownloadOutcome, String> {
+    run_http_download_inner(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from, mirror_peers)
+        .await
+}
+
 pub(super) async fn run_http_download(
     task_id: String,
     req: DownloadRequest,
@@ -134,6 +179,19 @@ pub(super) async fn run_http_download(
     snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
     resume_from: Option<ResumeCheckpoint>,
+) -> Result<DownloadOutcome, String> {
+    run_http_download_inner(task_id, req, cfg, snapshot_lock, ctrl_rx, resume_from, Vec::new())
+        .await
+}
+
+async fn run_http_download_inner(
+    task_id: String,
+    req: DownloadRequest,
+    cfg: AppConfig,
+    snapshot_lock: Arc<Mutex<ProgressSnapshot>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    resume_from: Option<ResumeCheckpoint>,
+    mirror_peers: Vec<crate::mirrors::MirrorCandidate>,
 ) -> Result<DownloadOutcome, String> {
     if cfg.public_only && !crate::security::public_url(&req.url) {
         return Err("仅允许访问公网下载地址".into());
@@ -193,8 +251,10 @@ pub(super) async fn run_http_download(
         let use_ho =
             should_use_browser_handover(cp.browser_handover, cp.handover_max_bytes, cp.total_size)
                 && cp.final_path.to_string_lossy().contains(".turbodl-staging");
+        let arc_file = Arc::new(file);
         let st = SharedTask {
             wake: wake.clone(),
+            public_only: cfg.public_only,
             original_url,
             effective_url: cp.effective_url,
             url_expires_at: exp,
@@ -216,19 +276,25 @@ pub(super) async fn run_http_download(
             segments: restored_segs,
             next_segment_id: next_id.max(1),
             active_workers: 0,
+            last_per_stream_bps: 0,
             connect_total_ms: 0,
             connect_count: 0,
             consecutive_failures: 0,
             total_failures: 0,
             last_error: None,
             fatal_error: None,
-            file: Some(Arc::new(file)),
+            file: Some(arc_file.clone()),
+            disk_writer: None,
             temp_path: Some(cp.temp_path),
             final_path: Some(cp.final_path),
             filename: cp.filename,
             unknown_size_done: false,
+            mirror_pool: Vec::new(),
         };
-        (Arc::new(Mutex::new(st)), false)
+        let shared = Arc::new(Mutex::new(st));
+        let dw = io_writer::DiskWriter::spawn(arc_file, shared.clone());
+        lock_or_recover(&shared).disk_writer = Some(dw);
+        (shared, false)
     } else {
         let initial_name = req
             .filename
@@ -236,8 +302,26 @@ pub(super) async fn run_http_download(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| infer_filename_from_url(&req.url));
         let initial_expiry = parse_presigned_url_expiry(&req.url);
+        let mirror_pool: Vec<MirrorSlot> = if mirror_peers.len() >= 2 {
+            mirror_peers
+                .into_iter()
+                .map(|m| MirrorSlot {
+                    url: m.url,
+                    etag: m.etag,
+                    last_modified: m.last_modified,
+                    active: 0,
+                    failures: 0,
+                    healthy: true,
+                    ewma_bps: m.score.max(0.0) as u64,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let striped = !mirror_pool.is_empty();
         let st = SharedTask {
             wake: wake.clone(),
+            public_only: cfg.public_only,
             original_url,
             effective_url: req.url.clone(),
             url_expires_at: initial_expiry,
@@ -248,7 +332,7 @@ pub(super) async fn run_http_download(
             split_cooldown_until: None,
             last_url_refresh_at: None,
             total_size: None,
-            supports_range: None,
+            supports_range: striped.then_some(true),
             use_handover: req.browser_handover,
             http2_fallback: false,
             request_http2_fallback: false,
@@ -268,6 +352,7 @@ pub(super) async fn run_http_download(
             }],
             next_segment_id: 1,
             active_workers: 0,
+            last_per_stream_bps: 0,
             connect_total_ms: 0,
             connect_count: 0,
             consecutive_failures: 0,
@@ -275,10 +360,12 @@ pub(super) async fn run_http_download(
             last_error: None,
             fatal_error: None,
             file: None,
+            disk_writer: None,
             temp_path: None,
             final_path: None,
             filename: initial_name,
             unknown_size_done: false,
+            mirror_pool,
         };
         (Arc::new(Mutex::new(st)), true)
     };
@@ -314,10 +401,11 @@ pub(super) async fn run_http_download(
     let mut last_downloaded: u64 = lock_or_recover(&shared).downloaded;
     let initial_bytes = last_downloaded;
     let mut speed_samples: VecDeque<u64> = VecDeque::with_capacity(32);
-    let mut ramp = ramp::Ramp::default();
+    let mut ramp = ramp::Ramp::for_origin(&req.url, cfg.public_only);
     let rate_cap = [req.speed_limit_bps, cfg.speed_limit_bps]
         .into_iter().filter(|&v| v != 0).min();
     let max_failures = (max_threads * 2).max(16);
+    let mut full_restarts = 0u32;
 
     let build_checkpoint = |st: &SharedTask| -> Option<ResumeCheckpoint> {
         let temp_path = st.temp_path.clone()?;
@@ -380,6 +468,10 @@ pub(super) async fn run_http_download(
             let _ = workers.send(ctrl);
         }
         if ctrl == ControlSignal::Cancel {
+            let dw = lock_or_recover(&shared).disk_writer.take();
+            if let Some(dw) = dw {
+                dw.close_and_join().await;
+            }
             cleanup_temp_file(&shared);
             delete_checkpoint_disk(&task_id);
             let mut snap = lock_or_recover(&snapshot_lock);
@@ -396,12 +488,19 @@ pub(super) async fn run_http_download(
             {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            let cp_opt = {
-                let mut st = lock_or_recover(&shared);
-                if let Some(f) = st.file.take() {
+            let dw = lock_or_recover(&shared).disk_writer.take();
+            if let Some(dw) = dw {
+                dw.close_and_join().await;
+            }
+            let file_to_sync = lock_or_recover(&shared).file.take();
+            if let Some(f) = file_to_sync {
+                let _ = tokio::task::spawn_blocking(move || {
                     let _ = f.sync_data();
-                    drop(f);
-                }
+                })
+                .await;
+            }
+            let cp_opt = {
+                let st = lock_or_recover(&shared);
                 build_checkpoint(&st)
             };
             if let Some(ref cp) = cp_opt {
@@ -508,7 +607,8 @@ pub(super) async fn run_http_download(
 
         // Sync UI/API snapshot & evaluate scheduling decisions under lock.
         let mut to_spawn: Vec<(usize, u64, bool)> = Vec::new();
-        let outcome: Option<Result<PathBuf, String>> = {
+        let mut finish_ready = false;
+        let mut outcome: Option<Result<PathBuf, String>> = {
             let mut st = lock_or_recover(&shared);
 
             // Update snapshot
@@ -537,39 +637,58 @@ pub(super) async fn run_http_download(
                 Some(Err(err))
             } else if st.is_complete() {
                 if st.active_workers == 0 {
-                    let final_path = st.final_path.clone();
-                    let temp_path = st.temp_path.clone();
-                    let covered = st.total_size.is_none_or(|total| {
-                        total == 0
-                            || (st.segments.first().is_some_and(|s| s.start == 0)
-                                && st.segments.iter().enumerate().all(|(i, s)| {
-                                    s.start.checked_add(s.done)
-                                        == Some(st.segments.get(i + 1).map_or(total, |n| n.start))
-                                })
-                                && st.downloaded == total)
-                    });
-                    let sync_result = st
-                        .file
-                        .take()
-                        .map(|f| {
-                            f.sync_data()?;
-                            if !covered || f.metadata()?.len() != st.downloaded {
-                                return Err(std::io::Error::other(
-                                    "文件长度或下载分段不完整，请重新下载",
-                                ));
-                            }
-                            Ok(())
-                        })
-                        .transpose();
-                    if let Err(e) = sync_result {
-                        Some(Err(format!("磁盘写入失败，保留断点: {e}")))
-                    } else if let (Some(_tmp), Some(fin)) = (temp_path, final_path) {
-                        Some(Ok(fin))
-                    } else {
-                        Some(Err("未能创建目标文件".to_string()))
-                    }
+                    finish_ready = true;
+                    None
                 } else {
                     // Wait for all worker tasks to drop their cloned Arc<File> before renaming on Windows.
+                    None
+                }
+            } else if st.file.is_some()
+                && st.mirror_pool.is_empty()
+                && (st.supports_range == Some(false) || st.total_size.is_none())
+                && st.segments.iter().any(|s| s.state == SegmentState::Error)
+            {
+                // No safe offset exists. Wait for all workers and queued writes to
+                // finish before replacing the segment map. Never append a 200 body.
+                if st.active_workers > 0 || st.segments.iter().any(|s| s.in_flight != 0) {
+                    None
+                } else if full_restarts >= MAX_FULL_RESTARTS {
+                    Some(Err(
+                        "网站不支持续传，已从头重试两次仍未完成。请稍后再试。".into()
+                    ))
+                } else {
+                    let retry_at = st.segments.iter().filter_map(|s| s.next_retry_at).max();
+                    let until = *st
+                        .retry_until
+                        .get_or_insert_with(|| now + Duration::from_millis(500 << full_restarts));
+                    if now >= until && retry_at.is_none_or(|t| now >= t) {
+                        full_restarts += 1;
+                        st.retry_until = None;
+                        st.supports_range = Some(false);
+                        st.split_locked = true;
+                        st.dynamic_limit = 1;
+                        st.downloaded = 0;
+                        st.unknown_size_done = false;
+                        let id = st.next_segment_id;
+                        st.next_segment_id += 1;
+                        st.segments.clear();
+                        st.segments.push(Segment {
+                            id,
+                            start: 0,
+                            done: 0,
+                            in_flight: 0,
+                            state: SegmentState::Pending,
+                            fail_count: 0,
+                            next_retry_at: None,
+                            generation: 0,
+                        });
+                        to_spawn.push((id, 0, true));
+                        last_downloaded = 0;
+                        last_saved_bytes = 0;
+                        speed_samples.clear();
+                        last_tick = now;
+                        delete_checkpoint_disk(&task_id);
+                    }
                     None
                 }
             } else if (st.file.is_none()
@@ -723,6 +842,71 @@ pub(super) async fn run_http_download(
             }
         };
 
+        #[cfg(debug_assertions)]
+        let mut timing = None;
+        if finish_ready {
+            let dw = lock_or_recover(&shared).disk_writer.take();
+            #[cfg(debug_assertions)]
+            let last_queued = dw.as_ref().and_then(|w| *lock_or_recover(&w.last_queued));
+            if let Some(dw) = dw {
+                dw.close_and_join().await;
+            }
+            let (final_path, temp_path, covered, downloaded, file_to_sync, fatal_err) = {
+                let mut st = lock_or_recover(&shared);
+                let covered = st.total_size.is_none_or(|total| {
+                    total == 0
+                        || (st.segments.first().is_some_and(|s| s.start == 0)
+                            && st.segments.iter().enumerate().all(|(i, s)| {
+                                s.start.checked_add(s.done)
+                                    == Some(st.segments.get(i + 1).map_or(total, |n| n.start))
+                            })
+                            && st.downloaded == total)
+                });
+                (
+                    st.final_path.clone(),
+                    st.temp_path.clone(),
+                    covered,
+                    st.downloaded,
+                    st.file.take(),
+                    st.fatal_error.clone(),
+                )
+            };
+            if let Some(err) = fatal_err {
+                outcome = Some(Err(err));
+            } else {
+                #[cfg(debug_assertions)]
+                let drained = Instant::now();
+                let sync_result = if let Some(f) = file_to_sync {
+                    tokio::task::spawn_blocking(move || {
+                        f.sync_data()?;
+                        if !covered || f.metadata()?.len() != downloaded {
+                            return Err(std::io::Error::other(
+                                "文件长度或下载分段不完整，请重新下载",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+                } else {
+                    Ok(())
+                };
+                #[cfg(debug_assertions)]
+                if std::env::var_os("TURBO_TEST_HOME").is_some()
+                    && std::env::var_os("TURBO_TEST_TIMING").is_some()
+                {
+                    timing = Some((last_queued, drained, Instant::now()));
+                }
+                if let Err(e) = sync_result {
+                    outcome = Some(Err(format!("磁盘写入失败，保留断点: {e}")));
+                } else if let (Some(_tmp), Some(fin)) = (temp_path, final_path) {
+                    outcome = Some(Ok(fin));
+                } else {
+                    outcome = Some(Err("未能创建目标文件".to_string()));
+                }
+            }
+        }
+
         if let Some(res) = outcome {
             let res = if let Ok(fin) = res {
                 let tmp = lock_or_recover(&shared)
@@ -753,6 +937,16 @@ pub(super) async fn run_http_download(
             };
             match res {
                 Ok(final_path) => {
+                    #[cfg(debug_assertions)]
+                    if let Some((Some(queued), drained, synced)) = timing {
+                        eprintln!(
+                            "TURBO_PHASE_US {} {} {} {}",
+                            queued.duration_since(download_started_at).as_micros(),
+                            drained.duration_since(queued).as_micros(),
+                            synced.duration_since(drained).as_micros(),
+                            synced.elapsed().as_micros()
+                        );
+                    }
                     delete_checkpoint_disk(&task_id);
                     let used_handover = lock_or_recover(&shared).use_handover;
                     let mut snap = lock_or_recover(&snapshot_lock);
@@ -781,6 +975,13 @@ pub(super) async fn run_http_download(
                     let st = lock_or_recover(&shared);
                     snap.downloaded = st.downloaded;
                     snap.total_size = st.total_size.or(Some(st.downloaded));
+                    if st.downloaded >= 1024 * 1024 && st.supports_range == Some(true) {
+                        ramp::remember_origin(
+                            &req.url,
+                            cfg.public_only,
+                            ramp.proven_workers().max(st.active_workers),
+                        );
+                    }
                     if req.sha256.is_some() {
                         crate::mirrors::note_rate(
                             &req.url,
@@ -805,12 +1006,19 @@ pub(super) async fn run_http_download(
                 Err(e) => {
                     append_log(&format!("[{}] FAILED url={} err={}", task_id, req.url, e));
                     // Preserve partial .turbodl + checkpoint on disk if any bytes were downloaded so user can resume or replace URL!
-                    let saved_cp = {
-                        let mut st = lock_or_recover(&shared);
-                        if let Some(f) = st.file.take() {
+                    let dw = lock_or_recover(&shared).disk_writer.take();
+                    if let Some(dw) = dw {
+                        dw.close_and_join().await;
+                    }
+                    let file_to_sync = lock_or_recover(&shared).file.take();
+                    if let Some(f) = file_to_sync {
+                        let _ = tokio::task::spawn_blocking(move || {
                             let _ = f.sync_data();
-                            drop(f);
-                        }
+                        })
+                        .await;
+                    }
+                    let saved_cp = {
+                        let st = lock_or_recover(&shared);
                         if st.downloaded > 0 {
                             build_checkpoint(&st)
                         } else {

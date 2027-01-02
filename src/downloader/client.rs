@@ -168,8 +168,8 @@ fn build_http_client_inner(
         }
     }
     let mut builder = Client::builder()
-        .pool_max_idle_per_host(super::budget::limit().min(16))
-        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .pool_max_idle_per_host(super::budget::limit().min(32))
+        .pool_idle_timeout(std::time::Duration::from_secs(60))
         .tcp_nodelay(true)
         .referer(false)
         .redirect(if follow_redirects && cfg.public_only {
@@ -189,19 +189,25 @@ fn build_http_client_inner(
     if http1_only {
         builder = builder.http1_only();
     } else {
-        builder = builder.http2_adaptive_window(true);
+        builder = builder
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+            .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
+            .http2_max_frame_size(Some(64 * 1024));
     }
 
     if cfg.public_only {
         builder = builder
             .no_proxy()
-            .dns_resolver(std::sync::Arc::new(crate::security::PublicDns));
+            .dns_resolver(std::sync::Arc::new(super::dns::SmartDnsResolver::new(true)));
     } else if let Some(proxy_url) = &proxy {
         let proxy = Proxy::all(proxy_url.as_str())
             .map_err(|e| format!("无效代理地址 ({}): {}", proxy_url, e))?;
         builder = builder.proxy(proxy);
     } else {
-        builder = builder.no_proxy();
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(super::dns::SmartDnsResolver::new(false)));
     }
 
     let c = builder

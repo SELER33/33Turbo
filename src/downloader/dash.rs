@@ -1265,11 +1265,22 @@ async fn download_segmented_dash_track(
                     _=lim_c.acquire(data.len())=>{},
                     _=cancelled.changed()=>return,
                 }
-                if let Err(e) = super::media::store(&seg_path, &cache_key, &data) {
-                    last_err = format!("写入 DASH 缓存分片失败: {}", e);
-                    break;
-                }
-                bytes_c.fetch_add(data.len() as u64, Ordering::Relaxed);
+                let store_path = seg_path.clone();
+                let store_key = cache_key.clone();
+                let store_res = tokio::task::spawn_blocking(move || {
+                    super::media::store(&store_path, &store_key, &data)
+                        .map(|()| data.len() as u64)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                let stored_len = match store_res {
+                    Ok(n) => n,
+                    Err(e) => {
+                        last_err = format!("写入 DASH 缓存分片失败: {}", e);
+                        break;
+                    }
+                };
+                bytes_c.fetch_add(stored_len, Ordering::Relaxed);
                 done_c.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1299,41 +1310,57 @@ async fn download_segmented_dash_track(
     if out_path.is_symlink() {
         return Err("轨道缓存路径不安全".into());
     }
-    let out_file = File::create(out_path).map_err(|e| format!("创建轨道文件失败: {}", e))?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut expected_len = 0_u64;
-    let mut append = |src: &Path| -> Result<(), String> {
-        let f = File::open(src).map_err(|e| format!("打开分片失败: {}", e))?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len();
-        if len == 0 { return Err("视频缺少片段，无法完整保存。请重试。".into()); }
-        expected_len += len;
-        let mut r = f;
-        loop {
-            let n = r
-                .read(&mut buf)
-                .map_err(|e| format!("读取分片失败: {}", e))?;
-            if n == 0 {
-                break;
+    {
+        let out_c = out_path.to_path_buf();
+        let work_c = work_dir.to_path_buf();
+        let prefix_c = prefix.to_string();
+        let init_c = init_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let out_file =
+                File::create(&out_c).map_err(|e| format!("创建轨道文件失败: {}", e))?;
+            let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+            let mut buf = vec![0u8; 512 * 1024];
+            let mut expected_len = 0_u64;
+            let mut append = |src: &Path| -> Result<(), String> {
+                let f = File::open(src).map_err(|e| format!("打开分片失败: {}", e))?;
+                let len = f.metadata().map_err(|e| e.to_string())?.len();
+                if len == 0 {
+                    return Err("视频缺少片段，无法完整保存。请重试。".into());
+                }
+                expected_len += len;
+                let mut r = f;
+                loop {
+                    let n = r
+                        .read(&mut buf)
+                        .map_err(|e| format!("读取分片失败: {}", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("写入轨道文件失败: {}", e))?;
+                }
+                Ok(())
+            };
+            if let Some(ref ip) = init_c {
+                append(ip)?;
+            }
+            for idx in 0..seg_count {
+                let sp = work_c.join(format!("{}_{:06}.seg", prefix_c, idx));
+                append(&sp)?;
             }
             writer
-                .write_all(&buf[..n])
-                .map_err(|e| format!("写入轨道文件失败: {}", e))?;
-        }
-        Ok(())
-    };
-    if let Some(ref ip) = init_path {
-        append(ip)?;
-    }
-    for idx in 0..seg_count {
-        let sp = work_dir.join(format!("{}_{:06}.seg", prefix, idx));
-        append(&sp)?;
-    }
-    writer
-        .flush()
-        .map_err(|e| format!("刷新轨道文件失败: {}", e))?;
-    if expected_len == 0 || fs::metadata(out_path).map_err(|e| e.to_string())?.len() != expected_len {
-        return Err("视频缺少片段，无法完整保存。请重试。".into());
+                .flush()
+                .map_err(|e| format!("刷新轨道文件失败: {}", e))?;
+            if expected_len == 0
+                || fs::metadata(&out_c).map_err(|e| e.to_string())?.len() != expected_len
+            {
+                return Err("视频缺少片段，无法完整保存。请重试。".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("合并轨道任务异常: {}", e))??;
     }
     Ok(())
 }
@@ -1571,7 +1598,7 @@ pub async fn run_dash_download(
         snap.protocol = Some(format!("DASH · {}", proto_label));
     }
 
-    let concurrency = req.max_threads.clamp(1, 16).min(super::budget::share());
+    let concurrency = req.max_threads.clamp(1, 32).min(super::budget::share());
     // Let either track borrow idle slots while preserving the combined task limit.
     let track_slots = Arc::new(Semaphore::new(concurrency));
     let limiter = Arc::new(SpeedLimiter::new(req.speed_limit_bps, cfg.speed_limit_bps));
